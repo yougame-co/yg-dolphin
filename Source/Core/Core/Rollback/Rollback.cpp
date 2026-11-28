@@ -62,6 +62,7 @@ namespace Rollback
 namespace
 {
 std::atomic<bool> s_in_snapshot{false};
+std::optional<bool> s_jit_keep_for_tests;
 std::atomic<bool> s_resimulating{false};
 // Whether the frame now running is rendered, for the overlay's frame meter. CPU thread only.
 bool s_frame_shown = true;
@@ -147,6 +148,19 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
   return ios ? static_cast<IOS::HLE::FS::HostFileSystem*>(ios->GetFS().get()) : nullptr;
 }
 }  // namespace
+
+bool JitKeepEnabled()
+{
+  if (s_jit_keep_for_tests)
+    return *s_jit_keep_for_tests;
+  static const bool enabled = Orca::GetEnv("ORCA_JIT_KEEP") == "1";
+  return enabled;
+}
+
+void SetJitKeepForTests(std::optional<bool> enabled)
+{
+  s_jit_keep_for_tests = enabled;
+}
 
 JitKeepVerdict DecideJitKeep(u64 saved_losses, u64 losses_now,
                              std::span<const RestoredBlock> restored,
@@ -405,11 +419,13 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   const auto start = std::chrono::steady_clock::now();
   auto& memory = system.GetMemory();
   auto& jit = system.GetJitInterface();
+  const bool keep_on = JitKeepEnabled();
   // With YG_SNAPTIME, what the load drops and what it could keep (Diag.h).
   const bool count_jit = Diag::SnapTime() && jit.GetCore();
   const std::size_t blocks_before = count_jit ? jit.GetBlockCount() : 0;
   JitKeepVerdict verdict;
-  verdict.full_load = true;
+  verdict.full_load = slot->cow_id == 0;
+  bool keep_code = false;
   std::unordered_set<u32> changed_pages;
   if (slot->cow_id != 0)
   {
@@ -422,18 +438,24 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
       return false;
     }
-    if (count_jit)
+    if (keep_on || count_jit)
     {
       verdict = DecideJitKeep(slot->jit_losses, jit.JitLosses(), restored,
                               [&jit](u32 address, u32 length) {
                                 return jit.HasCodeAt(address, length);
                               });
     }
+    // Kept, the cache is the save's plus blocks a first run compiles too, so its blocks and its
+    // learned facts all stay. Otherwise every block in a restored 4 KB block goes.
+    keep_code = keep_on && verdict.Keep();
     // MEM1 is at 0x80000000 and MEM2 at 0x90000000: both are physical | 0x80000000.
     for (const RestoredBlock& block : restored)
     {
-      jit.InvalidateICache(block.physical_address | MEM1_VIRTUAL, static_cast<u32>(RESTORE_PAGE),
-                           true);
+      if (!keep_code)
+      {
+        jit.InvalidateICache(block.physical_address | MEM1_VIRTUAL,
+                             static_cast<u32>(RESTORE_PAGE), true);
+      }
       changed_pages.insert(block.physical_address);
     }
   }
@@ -444,10 +466,11 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
       RestoreRam(system, memory.GetEXRAM(), slot->mem2, MEM2_VIRTUAL, &changed_pages);
   }
   std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
-  ForgetLearnedJitAddresses(system, changed_pages);
+  if (!keep_code)
+    ForgetLearnedJitAddresses(system, changed_pages);
   if (count_jit)
   {
-    Diag::AddJitLoad(verdict.full_load, verdict.losses_moved, verdict.code_changed, false,
+    Diag::AddJitLoad(verdict.full_load, verdict.losses_moved, verdict.code_changed, keep_code,
                      blocks_before - std::min(blocks_before, jit.GetBlockCount()));
   }
 

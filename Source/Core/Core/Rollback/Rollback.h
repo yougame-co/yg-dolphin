@@ -80,6 +80,12 @@ struct RestoredBlock
 JitKeepVerdict DecideJitKeep(u64 saved_losses, u64 losses_now,
                              std::span<const RestoredBlock> restored,
                              const std::function<bool(u32, u32)>& has_code_at);
+// ORCA_JIT_KEEP=1: a copy-on-write load keeps the compiled code when DecideJitKeep allows; 0 (the
+// default) always drops it. Host-only: not in the compatibility key, the state, hashes or
+// replays, so an Orca with it on plays one with it off.
+bool JitKeepEnabled();
+// Overrides ORCA_JIT_KEEP; nullopt goes back to it.
+void SetJitKeepForTests(std::optional<bool> enabled);
 
 // A ring of snapshots keyed by frame number. Saving overwrites the oldest slot.
 class SnapshotRing

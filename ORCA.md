@@ -124,6 +124,7 @@ game) is seat 0, controller port 1; a friend's seat is its room slot.
 | `ORCA_DIRECT` | `0`: no direct links, the relay only. Default on. |
 | `ORCA_THREAD_QOS` | `0`: no raised thread priority; `1`: also for a scripted harness run. |
 | `ORCA_JITWARM` | `0`: no JIT warm-up ([Match start](#match-start)). |
+| `ORCA_JIT_KEEP` | `1`: a rollback load keeps compiled code when no code changed (below the JIT warm-up notes in [Match start](#match-start)). Default `0` until measured. Not in the compatibility key. |
 | `ORCA_MUSIC` | `off`: start with the music off ([Music switch](#music-switch)), for harness runs. |
 | `ORCA_SHADER_WAIT_S` | Set by the app: how long boot may wait for shaders (60-900 s). |
 | `ORCA_CONTROLS` | Set by the app: the player's own controls, 92 hex ([Each player's own controls](#each-players-own-controls)). |
@@ -1398,8 +1399,14 @@ the first 600 frames' compiles; `node Tools/orca/match-start.mjs --from-frame 28
 Brawl 170) counts the frame times a player sees after the loading image.
 
 A rollback in Project+ recompiles 40-120 blocks (pages with code also hold data that changes every
-frame, and a restore drops every block in a restored page). Invalidating only changed 32-byte lines
-would keep most of them (not done).
+frame, and a restore drops every block in a restored page). With `ORCA_JIT_KEEP=1` a copy-on-write
+load keeps all compiled code when nothing compiled was lost since the save (the JIT's host-only
+loss count, bumped by every destroyed block, cache clear and learned or forgotten fact, is
+unchanged) and no restored 32-byte line holds code (`Rollback::DecideJitKeep`). The cache is then
+the save's plus blocks compiled from the same words with the same facts, which a first run compiles
+too. Otherwise, and on full-copy and keyframe loads, the load drops what it always did.
+`YG_SNAPTIME=1` logs, with the switch on or off, how many loads could keep their code, why the rest
+could not, the blocks each load drops, and the blocks compiled while re-running.
 
 ## Graphics
 

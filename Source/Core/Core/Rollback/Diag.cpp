@@ -282,13 +282,14 @@ void LogSummary()
     std::vector<float> rerun = j.rerun_compiles;
     rerun.push_back(static_cast<float>(j.compiles_since_load));
     NOTICE_LOG_FMT(ROLLBACK,
-                   "Diag JIT on ring loads: {} loads, {} kept their code; would keep {} "
-                   "({:.1f}%); fell back: code lost since the save {}, a restored line holds "
-                   "code {}, both {}, full or keyframe load {}; blocks dropped per load {}; on "
-                   "loads that could keep {}; blocks compiled while re-running, per load {}",
-                   j.loads, j.kept, j.would_keep, 100.0 * j.would_keep / j.loads, j.losses_only,
-                   j.code_only, j.both, j.full, Describe(j.dropped), Describe(j.dropped_keepable),
-                   Describe(rerun));
+                   "Diag JIT on ring loads (ORCA_JIT_KEEP={}): {} loads, {} kept their code; "
+                   "would keep {} ({:.1f}%); fell back: code lost since the save {}, a restored "
+                   "line holds code {}, both {}, full or keyframe load {}; blocks dropped per "
+                   "load {}; on loads that could keep {}; blocks compiled while re-running, per "
+                   "load {}",
+                   Rollback::JitKeepEnabled() ? 1 : 0, j.loads, j.kept, j.would_keep,
+                   100.0 * j.would_keep / j.loads, j.losses_only, j.code_only, j.both, j.full,
+                   Describe(j.dropped), Describe(j.dropped_keepable), Describe(rerun));
   }
   if (!s_snap.port_saves.empty() || !s_snap.port_loads.empty())
   {
