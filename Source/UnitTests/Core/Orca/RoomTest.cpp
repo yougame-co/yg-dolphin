@@ -3262,6 +3262,9 @@ TEST(OrcaRoom, RefusalsSayWhy)
             std::string::npos);
   EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 403) lobby_mismatch"),
             "That room is set up for a different game or mode, so your game opened its own room.");
+  EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 403) version_differs"),
+            "Your friend is playing another version of this game. Open the version from their "
+            "invite to play together.");
   EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 409)"), "That room is full");
   EXPECT_NE(RefusalReason("WebSocket connect failed: ... (HTTP 401)").find("expired"),
             std::string::npos);
@@ -3301,7 +3304,7 @@ TEST(OrcaLive, DifferentKeysAreRefusedWithAReason)
 TEST(OrcaRoom, RefusalsHaveAppCodes)
 {
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 403)"), "room_mismatch");
-  for (const std::string reason : {"host_older", "host_newer", "lobby_mismatch"})
+  for (const std::string reason : {"host_older", "host_newer", "lobby_mismatch", "version_differs"})
     EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 403) " + reason), "room_mismatch");
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 409)"), "room_full");
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 0)"), "network");

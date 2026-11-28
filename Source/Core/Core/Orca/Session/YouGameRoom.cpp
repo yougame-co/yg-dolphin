@@ -825,6 +825,12 @@ std::string RefusalReason(const std::string& connect_error)
     }
     if (connect_error.find(" host_newer") != std::string::npos)
       return "Your friend is on a newer YG Dolphin. Press Play to update, then join again.";
+    // The same YG Dolphin on both sides with different game files: another version of the game.
+    if (connect_error.find(" version_differs") != std::string::npos)
+    {
+      return "Your friend is playing another version of this game. Open the version from their "
+             "invite to play together.";
+    }
     if (connect_error.find(" lobby_mismatch") != std::string::npos)
       return "That room is set up for a different game or mode, so your game opened its own room.";
     return "The room didn't let you in: your friend's YG Dolphin, disc or save differs from yours "
