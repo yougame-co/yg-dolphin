@@ -3,8 +3,12 @@
 
 #pragma once
 
+#include <initializer_list>
+#include <utility>
+
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
+#include "Core/PowerPC/PPCAnalyst.h"
 
 class StubJit : public JitBase
 {
@@ -35,4 +39,36 @@ public:
   explicit StubBlockCache(JitBase& jit) : JitBaseBlockCache(jit) {}
 
   void WriteLinkBlock(const JitBlock::LinkData&, const JitBlock*) override {}
+};
+
+// A StubJit with a real block cache, whose blocks have no code: for tests of the cache's
+// bookkeeping.
+class StubJitWithCache : public StubJit
+{
+public:
+  explicit StubJitWithCache(Core::System& system) : StubJit(system), m_block_cache(*this) {}
+
+  JitBaseBlockCache* GetBlockCache() override { return &m_block_cache; }
+  StubBlockCache& Cache() { return m_block_cache; }
+
+  // A finished block starting at `address`, compiled from the words in `ranges` (physical
+  // [from, to) pairs), as FinalizeBlock records it.
+  JitBlock& AddBlock(u32 address, std::initializer_list<std::pair<u32, u32>> ranges)
+  {
+    JitBlock& block = *m_block_cache.AllocateBlock(address);
+    block.near_begin = block.near_end = block.far_begin = block.far_end = nullptr;
+    block.normalEntry = nullptr;
+    PPCAnalyst::CodeBlock analyzed;
+    for (const auto& [from, to] : ranges)
+    {
+      analyzed.m_physical_addresses.insert(from, to);
+      analyzed.m_num_instructions += (to - from) / 4;
+    }
+    const PPCAnalyst::CodeBuffer code_buffer(analyzed.m_num_instructions);
+    m_block_cache.FinalizeBlock(block, false, analyzed, code_buffer);
+    return block;
+  }
+
+private:
+  StubBlockCache m_block_cache;
 };

@@ -9,8 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 #include "AudioCommon/NullSoundStream.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
@@ -21,6 +19,7 @@
 #include "Core/Core.h"
 #include "Core/HW/HW.h"
 #include "Core/HW/Memmap.h"
+#include "Core/MemTools.h"
 #include "Core/Orca/Games/Brawl/BrawlModule.h"
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Profile.h"
@@ -29,7 +28,11 @@
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/UX.h"
+#include "Core/PowerPC/JitCommon/JitCache.h"
+#include "Core/PowerPC/JitInterface.h"
+#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Cow.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/Rollback/ReplayStream.h"
@@ -37,6 +40,11 @@
 #include "UICommon/UICommon.h"
 #include "VideoBackends/Null/VideoBackend.h"
 #include "VideoCommon/VideoConfig.h"
+
+#include "../StubJit.h"
+
+// After StubJit.h: gtest's TEST macro would break the x64 emitter's TEST.
+#include <gtest/gtest.h>  // NOLINT
 
 namespace
 {
@@ -136,6 +144,54 @@ protected:
   std::string m_dir, m_session;
   std::FILE* m_out = nullptr;
   bool m_wii = false, m_hw = false, m_video = false, m_cpu_thread = false;
+};
+
+// Guest code runs from MEM1 at 0x80000000 behind instruction BAT 0, as games set it up. A rollback
+// load flushes each restored 4 KB block at physical | 0x80000000, so the tests' code needs the
+// same mapping.
+constexpr u32 EA = 0x80000000;
+
+// A stub JIT with a real block cache (StubJit.h) as the system's JIT for one test, with MSR.IR on
+// and IBAT 0 mapping 0x80000000 to physical 0 for 256 MB.
+class InstalledStubJit
+{
+public:
+  explicit InstalledStubJit(Core::System& system) : m_system(system)
+  {
+    auto& ppc = system.GetPPCState();
+    m_msr = ppc.msr.Hex;
+    m_pc = ppc.pc;
+    m_ibat = {ppc.spr[SPR_IBAT0U], ppc.spr[SPR_IBAT0L]};
+    // BEPI 0x80000000, a 256 MB block, valid in supervisor and user mode; BRPN 0, read/write.
+    ppc.spr[SPR_IBAT0U] = 0x80001FFF;
+    ppc.spr[SPR_IBAT0L] = 0x00000002;
+    ppc.msr.IR = 1;
+    ppc.msr.PR = 0;
+    system.GetMMU().IBATUpdated();
+    auto jit = std::make_unique<StubJitWithCache>(system);
+    m_jit = jit.get();
+    system.GetJitInterface().SetJit(std::move(jit));
+  }
+  ~InstalledStubJit()
+  {
+    m_system.GetJitInterface().SetJit(nullptr);
+    auto& ppc = m_system.GetPPCState();
+    ppc.spr[SPR_IBAT0U] = m_ibat.first;
+    ppc.spr[SPR_IBAT0L] = m_ibat.second;
+    m_system.GetMMU().IBATUpdated();
+    ppc.msr.Hex = m_msr;
+    ppc.pc = m_pc;
+  }
+  InstalledStubJit(const InstalledStubJit&) = delete;
+  InstalledStubJit& operator=(const InstalledStubJit&) = delete;
+
+  StubJitWithCache* operator->() const { return m_jit; }
+
+private:
+  Core::System& m_system;
+  StubJitWithCache* m_jit = nullptr;
+  u32 m_msr = 0, m_pc = 0;
+  std::pair<u32, u32> m_ibat;
 };
 }  // namespace
 
@@ -411,4 +467,182 @@ TEST_F(OrcaSnapshot, UnlabeledReplayComparesFullRamUnlessViewNamesAreUsed)
   EXPECT_NE(lines.find("done fail frames=2 checked=1 mismatched=1"), std::string::npos) << lines;
   EXPECT_NE(lines.find("done ok frames=2 checked=0 mismatched=0"), std::string::npos) << lines;
   EXPECT_NE(lines.find("checksums not compared (view names)"), std::string::npos) << lines;
+}
+
+// The JIT keep decision (Rollback.h DecideJitKeep) over a real block cache: a 4 KB block of RAM
+// with code in its first two lines and data after them.
+TEST_F(OrcaSnapshot, JitKeepDecidesFromLossesAndChangedLines)
+{
+  using Rollback::Cow::LineMask;
+  InstalledStubJit jit(m_system);
+  JitInterface& jit_interface = m_system.GetJitInterface();
+  constexpr u32 PAGE = 0x8000;
+  jit->AddBlock(EA | PAGE, {{PAGE, PAGE + 0x40}});
+  const std::vector<u8> saved(LineMask::BLOCK, 0x60);
+  u64 saved_losses = JitBaseBlockCache::LossCount();
+  const auto decide = [&](const std::vector<u8>& live) {
+    std::vector<Rollback::RestoredBlock> restored;
+    // A neighbouring block that changed with no code in it never matters.
+    LineMask neighbour;
+    neighbour.bits = {~u64{0}, ~u64{0}};
+    restored.push_back({PAGE + LineMask::BLOCK, neighbour});
+    if (const LineMask lines = Rollback::Cow::DifferingLines(live.data(), saved.data());
+        lines.Any())
+    {
+      restored.push_back({PAGE, lines});
+    }
+    return Rollback::DecideJitKeep(
+        saved_losses, JitBaseBlockCache::LossCount(), restored,
+        [&](u32 address, u32 length) { return jit_interface.HasCodeAt(address, length); });
+  };
+
+  // Data changed in a 4 KB block that holds code: keep.
+  std::vector<u8> data_only = saved;
+  data_only[0x40] ^= 1;
+  data_only[0xFFF] ^= 1;
+  EXPECT_TRUE(decide(data_only).Keep());
+  // Also with blocks compiled since the save from words that did not change.
+  jit->AddBlock(EA | (PAGE + 0x100), {{PAGE + 0x100, PAGE + 0x120}});
+  EXPECT_TRUE(decide(data_only).Keep());
+
+  // A code word changed: fall back.
+  std::vector<u8> code = data_only;
+  code[0x3C] ^= 1;
+  Rollback::JitKeepVerdict verdict = decide(code);
+  EXPECT_TRUE(verdict.code_changed);
+  EXPECT_FALSE(verdict.losses_moved);
+  EXPECT_FALSE(verdict.Keep());
+  // A block compiled since the save, over a line that changed: fall back.
+  jit->AddBlock(EA | (PAGE + 0xFF0), {{PAGE + 0xFF0, PAGE + 0x1000}});
+  verdict = decide(data_only);
+  EXPECT_TRUE(verdict.code_changed);
+  EXPECT_FALSE(verdict.Keep());
+  data_only[0xFFF] ^= 1;
+  EXPECT_TRUE(decide(data_only).Keep());
+
+  // A fact learned since the save: fall back, though only data changed.
+  m_system.GetPPCState().pc = EA | (PAGE + 0x20);
+  jit_interface.CompileExceptionCheck(JitInterface::ExceptionType::PairedQuantize);
+  verdict = decide(data_only);
+  EXPECT_TRUE(verdict.losses_moved);
+  EXPECT_FALSE(verdict.code_changed);
+  EXPECT_FALSE(verdict.Keep());
+
+  // The code space cleared since the save: fall back.
+  jit->AddBlock(EA | PAGE, {{PAGE, PAGE + 0x40}});
+  saved_losses = JitBaseBlockCache::LossCount();
+  EXPECT_TRUE(decide(data_only).Keep());
+  jit->Cache().Clear();
+  verdict = decide(data_only);
+  EXPECT_TRUE(verdict.losses_moved);
+  EXPECT_FALSE(verdict.Keep());
+
+  // Nothing restored and nothing lost: keep.
+  saved_losses = JitBaseBlockCache::LossCount();
+  EXPECT_TRUE(Rollback::DecideJitKeep(saved_losses, saved_losses, {}, [](u32, u32) {
+                return true;
+              }).Keep());
+}
+
+// The gate in a real copy-on-write ring load, with the stub JIT's block at 0x80008000.
+TEST_F(OrcaSnapshot, CopyOnWriteLoadKeepsCodeOnlyWhenTheGateAllows)
+{
+  if (!EMM::IsExceptionHandlerSupported())
+    GTEST_SKIP() << "no fault handler on this platform";
+  SetSession("1");
+  InstalledStubJit jit(m_system);
+  JitInterface& jit_interface = m_system.GetJitInterface();
+  Rollback::SnapshotRing ring(4);
+  EMM::InstallExceptionHandler();
+  const Common::ScopeGuard cleanup([&] {
+    ring.Reset(m_system);
+    EMM::UninstallExceptionHandler();
+    Rollback::SetJitKeepForTests(std::nullopt);
+  });
+  constexpr u32 CODE = 0x8000;
+  u8* const ram = m_system.GetMemory().GetRAM();
+  const auto compiled = [&] { return jit_interface.HasCodeAt(CODE, 0x40); };
+  const auto compile = [&] {
+    if (!compiled())
+      jit->AddBlock(EA | CODE, {{CODE, CODE + 0x40}});
+  };
+  const auto save = [&] {
+    compile();
+    ring.Save(m_system, 10);
+  };
+  // Changes a byte at CODE + offset, loads, and checks the load put it back.
+  const auto load_after_change = [&](u32 offset) {
+    const u8 old = ram[CODE + offset];
+    ram[CODE + offset] = static_cast<u8>(old ^ 0x5A);
+    const bool loaded = ring.Load(m_system, 10);
+    EXPECT_EQ(ram[CODE + offset], old);
+    return loaded;
+  };
+
+  save();
+  ASSERT_TRUE(Rollback::Cow::IsArmedFor(&ring)) << "the ring did not go copy-on-write";
+  // Data beside the code changed: kept with the switch on...
+  Rollback::SetJitKeepForTests(true);
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_TRUE(compiled());
+  // ...and dropped with it off, as before.
+  Rollback::SetJitKeepForTests(false);
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_FALSE(compiled());
+
+  // That drop lost code, so the snapshot from before it can no longer keep any.
+  Rollback::SetJitKeepForTests(true);
+  compile();
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_FALSE(compiled());
+
+  // A code word changed: dropped.
+  save();
+  ASSERT_TRUE(load_after_change(0x10));
+  EXPECT_FALSE(compiled());
+
+  // A fact learned before the save stays with the code...
+  auto& ppc = m_system.GetPPCState();
+  ppc.pc = EA | (CODE + 0x20);
+  jit_interface.CompileExceptionCheck(JitInterface::ExceptionType::PairedQuantize);
+  save();
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_TRUE(compiled());
+  EXPECT_TRUE(jit->js.pairedQuantizeAddresses.contains(EA | (CODE + 0x20)));
+  // ...and one learned after it drops the code and the restored block's facts.
+  ppc.pc = EA | (CODE + 0x24);
+  jit_interface.CompileExceptionCheck(JitInterface::ExceptionType::SpeculativeConstants);
+  compile();
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_FALSE(compiled());
+  EXPECT_FALSE(jit->js.pairedQuantizeAddresses.contains(EA | (CODE + 0x20)));
+  EXPECT_FALSE(jit->js.noSpeculativeConstantsAddresses.contains(EA | (CODE + 0x24)));
+
+  // The code space cleared since the save: dropped.
+  save();
+  jit->Cache().Clear();
+  compile();
+  ASSERT_TRUE(load_after_change(0x800));
+  EXPECT_FALSE(compiled());
+}
+
+// A full-copy load (no session) knows only 4 KB blocks, so it drops their code as before.
+TEST_F(OrcaSnapshot, FullCopyLoadDropsCodeEvenWithTheSwitchOn)
+{
+  InstalledStubJit jit(m_system);
+  JitInterface& jit_interface = m_system.GetJitInterface();
+  Rollback::SetJitKeepForTests(true);
+  const Common::ScopeGuard reset([] { Rollback::SetJitKeepForTests(std::nullopt); });
+  constexpr u32 CODE = 0x8000;
+  u8* const ram = m_system.GetMemory().GetRAM();
+  jit->AddBlock(EA | CODE, {{CODE, CODE + 0x40}});
+  Rollback::SnapshotRing ring(3);
+  ring.Save(m_system, 5);
+  EXPECT_FALSE(Rollback::Cow::IsArmedFor(&ring));
+  const u8 old = ram[CODE + 0x800];
+  ram[CODE + 0x800] = static_cast<u8>(old ^ 0x5A);
+  ASSERT_TRUE(ring.Load(m_system, 5));
+  EXPECT_EQ(ram[CODE + 0x800], old);
+  EXPECT_FALSE(jit_interface.HasCodeAt(CODE, 0x40));
+  ring.Reset(m_system);
 }

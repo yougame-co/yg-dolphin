@@ -179,6 +179,26 @@ TEST(OrcaUndoLog, RandomRingMatchesFullCopies)
   }
 }
 
+TEST(OrcaCow, DifferingLinesMarksEachChangedLine)
+{
+  using Rollback::Cow::LineMask;
+  std::vector<u8> a(LineMask::BLOCK, 0x11);
+  std::vector<u8> b = a;
+  EXPECT_FALSE(Rollback::Cow::DifferingLines(a.data(), b.data()).Any());
+  // The first and last byte of a line, and the lines at each end of both mask words.
+  for (const u32 offset : {0u, 31u, 63 * 32 + 31u, 64 * 32u, 100 * 32 + 7u, 4095u})
+    b[offset] ^= 0xFF;
+  const LineMask mask = Rollback::Cow::DifferingLines(a.data(), b.data());
+  LineMask expected;
+  for (const u32 line : {0u, 63u, 64u, 100u, 127u})
+    expected.Set(line);
+  EXPECT_EQ(mask, expected);
+  EXPECT_EQ(mask.bits[0], (u64{1} << 63) | 1);
+  EXPECT_EQ(mask.bits[1], (u64{1} << 63) | (u64{1} << 36) | 1);
+  for (u32 line = 0; line < LineMask::LINES; ++line)
+    EXPECT_EQ(mask.Test(line), expected.Test(line)) << "line " << line;
+}
+
 // ---- The tracker over real shared memory and real write faults ----
 
 // Two areas (like MEM1 and MEM2), each mapped twice like Dolphin's RAM view and a fastmem view,
@@ -370,6 +390,54 @@ TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
     memory.View(0, 0)[0] = 1;
     memory.View(1, 1)[0] = 2;
     EXPECT_FALSE(Rollback::Cow::Has(before));
+  }
+  EMM::UninstallExceptionHandler();
+}
+
+TEST(OrcaCow, RestoreReportsTheChangedLines)
+{
+  using Rollback::Cow::LineMask;
+  if (!EMM::IsExceptionHandlerSupported())
+    GTEST_SKIP() << "no fault handler on this platform";
+  EMM::InstallExceptionHandler();
+  {
+    CowMemory memory;
+    ASSERT_TRUE(memory.Arm());
+    const u64 id = Rollback::Cow::Snapshot();
+    const std::vector<u8> at_snapshot = memory.Copy();
+    const auto flip = [&memory](int area, int view, std::size_t offset) {
+      u8* const byte = memory.View(area, view) + offset;
+      *byte = static_cast<u8>(*byte ^ 0xA5);
+    };
+    flip(0, 0, 100);              // 4 KB block 0, line 3
+    flip(0, 1, 4096 + 4095);      // block 0x1000, line 127
+    flip(1, 1, 64);               // MEM2 block 0, line 2...
+    flip(1, 0, 65);               // ...twice, through the other view
+    flip(1, 0, 3 * 4096 + 2048);  // MEM2 block 0x3000, line 64
+    // Changed and changed back: equal again, so not reported.
+    u8* const back = memory.View(0, 0) + 2 * 4096 + 7;
+    const u8 old = *back;
+    *back = static_cast<u8>(old + 1);
+    *back = old;
+
+    std::map<u32, LineMask> reported;
+    ASSERT_TRUE(Rollback::Cow::Restore(id, [&reported](u32 physical, const LineMask& lines) {
+      EXPECT_FALSE(reported.contains(physical)) << "block reported twice";
+      reported[physical] = lines;
+    }));
+    EXPECT_EQ(memory.Copy(), at_snapshot);
+    const auto lines = [](std::initializer_list<u32> set) {
+      LineMask mask;
+      for (const u32 line : set)
+        mask.Set(line);
+      return mask;
+    };
+    const std::map<u32, LineMask> expected{{0x0000, lines({3})},
+                                           {0x1000, lines({127})},
+                                           {0x10000000, lines({2})},
+                                           {0x10003000, lines({64})}};
+    EXPECT_EQ(reported, expected);
+    Rollback::Cow::Disarm(&memory);
   }
   EMM::UninstallExceptionHandler();
 }

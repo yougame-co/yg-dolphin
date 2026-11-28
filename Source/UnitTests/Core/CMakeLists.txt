@@ -171,6 +171,7 @@ else()
 endif()
 
 target_sources(PowerPCTest PRIVATE
+  PowerPC/JitCacheTest.cpp
   PowerPC/TestValues.h
   StubJit.h
 )
