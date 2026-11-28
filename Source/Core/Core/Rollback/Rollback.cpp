@@ -132,9 +132,12 @@ void ForgetLearnedJitAddresses(Core::System& system, const std::unordered_set<u3
   const auto in_changed_page = [&changed_pages](u32 address) {
     return changed_pages.contains(address & PHYSICAL_MASK & ~static_cast<u32>(RESTORE_PAGE - 1));
   };
-  std::erase_if(jit->js.fifoWriteAddresses, in_changed_page);
-  std::erase_if(jit->js.pairedQuantizeAddresses, in_changed_page);
-  std::erase_if(jit->js.noSpeculativeConstantsAddresses, in_changed_page);
+  const std::size_t forgotten = std::erase_if(jit->js.fifoWriteAddresses, in_changed_page) +
+                                std::erase_if(jit->js.pairedQuantizeAddresses, in_changed_page) +
+                                std::erase_if(jit->js.noSpeculativeConstantsAddresses,
+                                              in_changed_page);
+  if (forgotten != 0)
+    JitBaseBlockCache::NoteLoss();
 }
 
 // The NAND file system, which is always the host backend. Its journal undoes NAND writes.
@@ -144,6 +147,36 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
   return ios ? static_cast<IOS::HLE::FS::HostFileSystem*>(ios->GetFS().get()) : nullptr;
 }
 }  // namespace
+
+JitKeepVerdict DecideJitKeep(u64 saved_losses, u64 losses_now,
+                             std::span<const RestoredBlock> restored,
+                             const std::function<bool(u32, u32)>& has_code_at)
+{
+  using Cow::LineMask;
+  JitKeepVerdict verdict;
+  verdict.losses_moved = losses_now != saved_losses;
+  for (const RestoredBlock& block : restored)
+  {
+    // One query per run of changed lines.
+    for (u32 line = 0; line < LineMask::LINES && !verdict.code_changed;)
+    {
+      if (!block.lines.Test(line))
+      {
+        ++line;
+        continue;
+      }
+      u32 end = line + 1;
+      while (end < LineMask::LINES && block.lines.Test(end))
+        ++end;
+      verdict.code_changed = has_code_at(block.physical_address + line * LineMask::LINE,
+                                         (end - line) * LineMask::LINE);
+      line = end;
+    }
+    if (verdict.code_changed)
+      break;
+  }
+  return verdict;
+}
 
 u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2, std::vector<u16>* blocks)
 {
@@ -334,6 +367,7 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   }
   slot->l1_cache.assign(memory.GetL1Cache(), memory.GetL1Cache() + memory.GetL1CacheSize());
   slot->frame = frame;
+  slot->jit_losses = system.GetJitInterface().JitLosses();
 
   // NAND changes older than the oldest snapshot can never be undone, so trim them.
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
@@ -370,25 +404,37 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   // load writes no RAM in a session, since EFB copies stay on the GPU.
   const auto start = std::chrono::steady_clock::now();
   auto& memory = system.GetMemory();
+  auto& jit = system.GetJitInterface();
+  // With YG_SNAPTIME, what the load drops and what it could keep (Diag.h).
+  const bool count_jit = Diag::SnapTime() && jit.GetCore();
+  const std::size_t blocks_before = count_jit ? jit.GetBlockCount() : 0;
+  JitKeepVerdict verdict;
+  verdict.full_load = true;
   std::unordered_set<u32> changed_pages;
   if (slot->cow_id != 0)
   {
     // The undo logs of this snapshot and every newer one list exactly the pages written since.
-    std::vector<u32> changed_blocks;
-    if (!Cow::Restore(slot->cow_id, [&changed_blocks](u32 physical, u32 length) {
-          for (u32 offset = 0; offset < length; offset += static_cast<u32>(RESTORE_PAGE))
-            changed_blocks.push_back(physical + offset);
+    std::vector<RestoredBlock> restored;
+    if (!Cow::Restore(slot->cow_id, [&restored](u32 physical, const Cow::LineMask& lines) {
+          restored.push_back({physical, lines});
         }))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
       return false;
     }
-    // MEM1 is at 0x80000000 and MEM2 at 0x90000000: both are physical | 0x80000000.
-    auto& jit = system.GetJitInterface();
-    for (const u32 physical : changed_blocks)
+    if (count_jit)
     {
-      jit.InvalidateICache(physical | MEM1_VIRTUAL, static_cast<u32>(RESTORE_PAGE), true);
-      changed_pages.insert(physical);
+      verdict = DecideJitKeep(slot->jit_losses, jit.JitLosses(), restored,
+                              [&jit](u32 address, u32 length) {
+                                return jit.HasCodeAt(address, length);
+                              });
+    }
+    // MEM1 is at 0x80000000 and MEM2 at 0x90000000: both are physical | 0x80000000.
+    for (const RestoredBlock& block : restored)
+    {
+      jit.InvalidateICache(block.physical_address | MEM1_VIRTUAL, static_cast<u32>(RESTORE_PAGE),
+                           true);
+      changed_pages.insert(block.physical_address);
     }
   }
   else
@@ -399,6 +445,11 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   }
   std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
   ForgetLearnedJitAddresses(system, changed_pages);
+  if (count_jit)
+  {
+    Diag::AddJitLoad(verdict.full_load, verdict.losses_moved, verdict.code_changed, false,
+                     blocks_before - std::min(blocks_before, jit.GetBlockCount()));
+  }
 
   bool ok;
   {

@@ -33,6 +33,7 @@ namespace
 // Restore compares, copies and reports changed RAM in blocks of this size (the JIT is invalidated
 // per changed block).
 constexpr std::size_t RESTORE_BLOCK = 4096;
+static_assert(RESTORE_BLOCK == LineMask::BLOCK);
 constexpr u32 MEM2_PHYSICAL = 0x10000000u;
 constexpr std::size_t MAX_VIEWS = 64;
 // The widest single host store (AVX-512, arm64 DC ZVA).
@@ -413,7 +414,19 @@ bool Has(u64 id)
   return t.log && t.log->Has(id);
 }
 
-bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed)
+LineMask DifferingLines(const u8* a, const u8* b)
+{
+  LineMask mask;
+  for (u32 line = 0; line < LineMask::LINES; ++line)
+  {
+    if (std::memcmp(a + line * LineMask::LINE, b + line * LineMask::LINE, LineMask::LINE) != 0)
+      mask.Set(line);
+  }
+  return mask;
+}
+
+bool Restore(u64 id,
+             const std::function<void(u32 physical_address, const LineMask& lines)>& changed)
 {
   Tracker& t = T();
   std::lock_guard lock(t.lock);
@@ -427,8 +440,10 @@ bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>
     {
       if (std::memcmp(live + offset, pre_image + offset, RESTORE_BLOCK) == 0)
         continue;
+      // Before the copy: the lines that differ are what the JIT's keep test reads.
+      const LineMask lines = DifferingLines(live + offset, pre_image + offset);
       std::memcpy(live + offset, pre_image + offset, RESTORE_BLOCK);
-      changed(physical + static_cast<u32>(offset), static_cast<u32>(RESTORE_BLOCK));
+      changed(physical + static_cast<u32>(offset), lines);
     }
   });
   t.log->RewindTo(id);

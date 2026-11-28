@@ -58,6 +58,11 @@ public:
                    const std::function<void(const JitBlock&)>& f) const;
   std::size_t GetBlockCount() const;
 
+  // Orca (rollback): JitBaseBlockCache::LossCount, and whether compiled code holds an instruction
+  // in a physical range (false without a JIT).
+  u64 JitLosses() const;
+  bool HasCodeAt(u32 physical_address, u32 length) const;
+
   // Memory Utilities
   bool HandleFault(uintptr_t access_address, SContext* ctx);
   bool HandleStackFault();

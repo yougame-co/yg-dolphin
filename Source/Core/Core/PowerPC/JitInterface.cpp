@@ -210,6 +210,17 @@ std::size_t JitInterface::GetBlockCount() const
   return 0;
 }
 
+u64 JitInterface::JitLosses() const
+{
+  return JitBaseBlockCache::LossCount();
+}
+
+bool JitInterface::HasCodeAt(u32 physical_address, u32 length) const
+{
+  const JitBaseBlockCache* const cache = m_jit ? m_jit->GetBlockCache() : nullptr;
+  return cache && cache->HasCodeAt(physical_address, length);
+}
+
 bool JitInterface::HandleFault(uintptr_t access_address, SContext* ctx)
 {
   // Prevent nullptr dereference on a crash with no JIT present
@@ -344,6 +355,7 @@ void JitInterface::CompileExceptionCheck(ExceptionType type)
         return;
     }
     exception_addresses->insert(ppc_state.pc);
+    JitBaseBlockCache::NoteLoss();
 
     // Invalidate the JIT block so that it gets recompiled with the external exception check
     // included.

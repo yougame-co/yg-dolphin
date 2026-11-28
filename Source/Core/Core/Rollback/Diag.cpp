@@ -30,6 +30,7 @@
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Cow.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 namespace Rollback::Diag
@@ -94,6 +95,17 @@ struct SnapTimes
   Rollback::Cow::Counters cow_last;
   std::vector<float> ring_loads, ring_load_blocks;
 } s_snap;
+
+// Ring loads with a JIT (AddJitLoad), and compiles while re-running.
+struct JitLoads
+{
+  int loads = 0, kept = 0, would_keep = 0;
+  int losses_only = 0, code_only = 0, both = 0, full = 0;
+  std::vector<float> dropped;           // blocks dropped, per load
+  std::vector<float> dropped_keepable;  // the same, on loads that could have kept them
+  std::vector<float> rerun_compiles;    // blocks compiled before the next load, per load
+  u64 compiles_since_load = 0;
+} s_jit_loads;
 
 struct PageDiff
 {
@@ -185,6 +197,8 @@ std::string TopBuckets(const std::vector<u64>& buckets, u32 base)
 }
 }  // namespace
 
+const bool g_snaptime = s_snaptime;
+
 bool KeepThrottle()
 {
   return s_keep_throttle;
@@ -262,6 +276,20 @@ void LogSummary()
                    s_snap.ring_loads.size(), Describe(s_snap.ring_loads),
                    Describe(s_snap.ring_load_blocks));
   }
+  if (s_jit_loads.loads > 0)
+  {
+    JitLoads& j = s_jit_loads;
+    std::vector<float> rerun = j.rerun_compiles;
+    rerun.push_back(static_cast<float>(j.compiles_since_load));
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag JIT on ring loads: {} loads, {} kept their code; would keep {} "
+                   "({:.1f}%); fell back: code lost since the save {}, a restored line holds "
+                   "code {}, both {}, full or keyframe load {}; blocks dropped per load {}; on "
+                   "loads that could keep {}; blocks compiled while re-running, per load {}",
+                   j.loads, j.kept, j.would_keep, 100.0 * j.would_keep / j.loads, j.losses_only,
+                   j.code_only, j.both, j.full, Describe(j.dropped), Describe(j.dropped_keepable),
+                   Describe(rerun));
+  }
   if (!s_snap.port_saves.empty() || !s_snap.port_loads.empty())
   {
     NOTICE_LOG_FMT(ROLLBACK, "Diag session port: {} saves, ms {}; {} loads, ms {}",
@@ -333,6 +361,38 @@ void AddRingLoad(double ms, std::size_t changed_blocks)
 {
   s_snap.ring_loads.push_back(static_cast<float>(ms));
   s_snap.ring_load_blocks.push_back(static_cast<float>(changed_blocks));
+}
+
+void AddJitLoad(bool full_load, bool losses_moved, bool code_changed, bool kept,
+                std::size_t blocks_dropped)
+{
+  JitLoads& j = s_jit_loads;
+  // The compiles counted since the previous load were that load's re-run.
+  if (j.loads > 0)
+    j.rerun_compiles.push_back(static_cast<float>(j.compiles_since_load));
+  j.compiles_since_load = 0;
+  ++j.loads;
+  if (kept)
+    ++j.kept;
+  if (full_load)
+    ++j.full;
+  else if (losses_moved && code_changed)
+    ++j.both;
+  else if (losses_moved)
+    ++j.losses_only;
+  else if (code_changed)
+    ++j.code_only;
+  else
+    ++j.would_keep;
+  j.dropped.push_back(static_cast<float>(blocks_dropped));
+  if (!full_load && !losses_moved && !code_changed)
+    j.dropped_keepable.push_back(static_cast<float>(blocks_dropped));
+}
+
+void JitBlockCompiled()
+{
+  if (s_snaptime && IsResimulating())
+    ++s_jit_loads.compiles_since_load;
 }
 
 void AddPortSave(double ms)

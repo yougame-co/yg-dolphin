@@ -196,6 +196,15 @@ public:
 
   u32* GetBlockBitSet() const;
 
+  // Orca: a running count of compiled code and learned facts lost, over every block cache in the
+  // process: each destroyed block, each cache clear, each fact learned or forgotten. Equal counts
+  // at two points mean the cache only gained blocks in between. Host-only: never saved or hashed.
+  static u64 LossCount();
+  static void NoteLoss();
+  // Orca: whether a live block holds an instruction in [physical_address, physical_address +
+  // length). Exact: valid_block filters, then each block's own ranges decide.
+  bool HasCodeAt(u32 physical_address, u32 length) const;
+
 protected:
   virtual void DestroyBlock(JitBlock& block);
 

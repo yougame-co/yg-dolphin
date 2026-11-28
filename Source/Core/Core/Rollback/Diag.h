@@ -19,7 +19,10 @@ class System;
 // Opt-in measurements for rollback performance work, each enabled by an environment variable:
 //   YG_FRAMETIME=<frame>  wall time between first-pass frame boundaries from that frame on
 //   YG_THROTTLE=1         keep Dolphin's throttle in offline harness runs (normally unthrottled)
-//   YG_SNAPTIME=1         time snapshot saves and loads, and count copy-on-write faults per frame
+//   YG_SNAPTIME=1         time snapshot saves and loads, and count copy-on-write faults per frame;
+//                         also, per ring load, the JIT blocks it drops, whether its compiled code
+//                         could stay and why not (Rollback.h JitKeepVerdict), and the blocks
+//                         compiled while the frames after it re-run
 //   YG_NTCOPY=1           copy RAM into snapshots with non-temporal stores (x86-64 only)
 //   YG_PAGEDIFF=<frame>   from that frame, count 4 KB pages of RAM that differ from 1, 2 and 4
 //                         frames earlier, bucketed per 1 MB
@@ -41,6 +44,14 @@ void CopyRam(std::vector<u8>* dst, const u8* src, std::size_t size);
 void AddSnapshotSave(double state_ms, double mem1_ms, double mem2_ms);
 void AddCowSave(double state_ms, double protect_ms);
 void AddRingLoad(double ms, std::size_t changed_blocks);
+// A ring load with a JIT: its JitKeepVerdict, whether it kept the compiled code, and how many
+// blocks it dropped.
+void AddJitLoad(bool full_load, bool losses_moved, bool code_changed, bool kept,
+                std::size_t blocks_dropped);
+// True when YG_SNAPTIME is set. A plain bool so the per-compile check stays cheap.
+extern const bool g_snaptime;
+// A JIT block was compiled; counted while frames re-run.
+void JitBlockCompiled();
 void AddPortSave(double ms);
 void AddPortLoad(double ms);
 

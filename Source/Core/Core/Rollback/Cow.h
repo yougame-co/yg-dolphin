@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -72,10 +73,30 @@ bool IsArmedFor(const void* owner);
 // Takes a snapshot and opens an empty undo log for it. Returns its id (never 0).
 u64 Snapshot();
 bool Has(u64 id);
-// Puts RAM back as it was at snapshot `id`, calling changed() for each 4 KB block that differed.
-// Newer snapshots are dropped and `id` becomes the newest, with an empty log. False if `id` is
-// not held.
-bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed);
+
+// Which 32-byte lines (the PowerPC cache line) of a 4 KB block differed: line i is bit i % 64 of
+// bits[i / 64].
+struct LineMask
+{
+  static constexpr u32 LINE = 32;
+  static constexpr u32 BLOCK = 4096;
+  static constexpr u32 LINES = BLOCK / LINE;
+
+  std::array<u64, 2> bits{};
+
+  bool Test(u32 line) const { return ((bits[line / 64] >> (line % 64)) & 1) != 0; }
+  void Set(u32 line) { bits[line / 64] |= u64{1} << (line % 64); }
+  bool Any() const { return (bits[0] | bits[1]) != 0; }
+  bool operator==(const LineMask&) const = default;
+};
+// The lines of the 4 KB blocks at `a` and `b` that differ.
+LineMask DifferingLines(const u8* a, const u8* b);
+
+// Puts RAM back as it was at snapshot `id`, calling changed() for each 4 KB block that differed,
+// with the lines of it that differed. Newer snapshots are dropped and `id` becomes the newest,
+// with an empty log. False if `id` is not held.
+bool Restore(u64 id,
+             const std::function<void(u32 physical_address, const LineMask& lines)>& changed);
 // Forgets snapshot `id`; its saved pages merge into the next older snapshot's log.
 void Drop(u64 id);
 // RamChecksum (Rollback.h) of RAM as it was at snapshot `id`, rebuilt from live RAM and the logs.

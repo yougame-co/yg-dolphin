@@ -286,8 +286,10 @@ TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
       {
         const std::size_t target = rng() % ring.size();
         std::size_t changed = 0;
-        ASSERT_TRUE(Rollback::Cow::Restore(ring[target].first,
-                                           [&changed](u32, u32 length) { changed += length; }));
+        ASSERT_TRUE(Rollback::Cow::Restore(
+            ring[target].first, [&changed](u32, const Rollback::Cow::LineMask&) {
+              changed += Rollback::Cow::LineMask::BLOCK;
+            }));
         ASSERT_EQ(memory.Copy(), ring[target].second) << "step " << step;
         ring.resize(target + 1);
         hashes.resize(target + 1);
@@ -323,7 +325,7 @@ TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
     std::thread writer([&memory] { std::memset(memory.View(1, 0), 0x5a, 3 * 4096); });
     writer.join();
     ASSERT_EQ(memory.View(1, 1)[100], 0x5a);
-    ASSERT_TRUE(Rollback::Cow::Restore(before, [](u32, u32) {}));
+    ASSERT_TRUE(Rollback::Cow::Restore(before, [](u32, const Rollback::Cow::LineMask&) {}));
     EXPECT_EQ(memory.Copy(), at_before);
 
     // Snapshots with nothing written let every page go cold (read-only) again.
@@ -358,9 +360,9 @@ TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
                          9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
     std::memcpy(memory.View(1, 1) + page - 16, wide, sizeof(wide));
     EXPECT_EQ(memory.View(1, 0)[page + 15], 9);
-    ASSERT_TRUE(Rollback::Cow::Restore(cold, [](u32, u32) {}));
+    ASSERT_TRUE(Rollback::Cow::Restore(cold, [](u32, const Rollback::Cow::LineMask&) {}));
     EXPECT_EQ(memory.Copy(), at_cold);
-    ASSERT_TRUE(Rollback::Cow::Restore(before, [](u32, u32) {}));
+    ASSERT_TRUE(Rollback::Cow::Restore(before, [](u32, const Rollback::Cow::LineMask&) {}));
     EXPECT_EQ(memory.Copy(), at_before);
 
     Rollback::Cow::Disarm(&memory);

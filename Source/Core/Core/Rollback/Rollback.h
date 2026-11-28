@@ -13,12 +13,14 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "Common/Buffer.h"
 #include "Common/CommonTypes.h"
+#include "Core/Rollback/Cow.h"
 #include "InputCommon/GCPadStatus.h"
 
 namespace Core
@@ -55,6 +57,29 @@ struct MachineImage
   std::vector<u8> mem2;
   std::vector<u8> l1_cache;
 };
+
+// Whether a load can keep the JIT's compiled code. It can after a copy-on-write load when nothing
+// compiled was lost since the save (JitBaseBlockCache::LossCount is unchanged) and no restored
+// 32-byte line holds code: the cache is then the save's cache plus blocks compiled from the same
+// words with the same learned facts, which a first run compiles too. Otherwise the load drops
+// every block in each restored 4 KB block and forgets their facts.
+struct JitKeepVerdict
+{
+  bool full_load = false;     // a full-copy or keyframe load, which knows only 4 KB blocks
+  bool losses_moved = false;  // compiled code or a learned fact was lost since the save
+  bool code_changed = false;  // a restored line holds compiled code
+  bool Keep() const { return !full_load && !losses_moved && !code_changed; }
+};
+// A 4 KB block a copy-on-write restore changed, by physical address, and its changed lines.
+struct RestoredBlock
+{
+  u32 physical_address;
+  Cow::LineMask lines;
+};
+// `has_code_at(physical_address, length)` is JitInterface::HasCodeAt.
+JitKeepVerdict DecideJitKeep(u64 saved_losses, u64 losses_now,
+                             std::span<const RestoredBlock> restored,
+                             const std::function<bool(u32, u32)>& has_code_at);
 
 // A ring of snapshots keyed by frame number. Saving overwrites the oldest slot.
 class SnapshotRing
@@ -103,6 +128,8 @@ private:
     u64 nand_journal_mark = 0;  // NAND journal position at save time
     // Copy-on-write snapshot id for MEM1/MEM2, or 0 when they are copied into mem1/mem2.
     u64 cow_id = 0;
+    // JitBaseBlockCache::LossCount at save time. Host-only: not in the state, hashes or replays.
+    u64 jit_losses = 0;
   };
 
   Slot* Find(s64 frame);
