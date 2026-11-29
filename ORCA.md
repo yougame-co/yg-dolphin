@@ -2571,6 +2571,7 @@ log their raw request and the unchanged bounds after hiding the window. Unset, t
 | `perf off\|fps\|detailed` | The overlay's frame meter (frames shown in the last second and the longest; yellow under 59 fps or past 20 ms, red under 50 fps or past two frames). A frame the game itself holds in emulated time (Project+ loading between scenes) counts as the video frames it held, so the meter, `fps` and the `hi` hitch count in `orca stats` show only this machine falling behind; `hil` counts the frames a load alone made slow (`hi` + `hil` is the older builds' `hi`). |
 | `text <hex>` / `key <name>[ shift]` | Only between `orca text on` and `orca text off`: what the player types in the app's window, for the Orca screen that holds the keyboard (the Brawl Online sign-in screen; `Orca/UX/TextEntry.h` AppLine). `text` is the typed or pasted text's UTF-8 bytes in lowercase hex (at most 1024 bytes); `key` is one of tab, enter, escape, backspace, delete, left, right, up, down, home, end. Neither side logs or keeps them (they carry a password): Orca reads them on its stdin thread, wipes them there, and drops them when no screen is open. Since 0.3.995. |
 | `port-toasts on\|off` | Whether the overlay toasts players joining ports ("ada joined on port 2"). The app turns it off while its own overlay over the game is up, since Orca's on-screen "is joining on port" line already announces each join; leaves ("ada left") always toast, because nothing else announces them. The port list is still followed, so turning it on shows only later joins. Older Orca writes an unknown command to stderr and keeps toasting. |
+| `osd-top N` | The app's own overlay over Orca's window draws YouGame's button (and its hint) at the top left, in the view's top N physical pixels (DIP × the view's scale factor; 0 to 4096, 0 is nothing there): the bottom of the button's idle box, hint included, from the top of Orca's view. Dolphin's messages start below them, as below Orca's own button (`orb`). Orca ignores a value past the view's height. The app sends it when its button shows and whenever its box moves or resizes, and 0 when the button hides or its overlay closes or fails to open. Older Orca writes an unknown command to stderr. |
 | `music on\|off` | The player's Music switch ([Music switch](#music-switch)), cap `music`. |
 | `gfx <key> <value>` | A live change to one of the player's drawing-only graphics settings ([Graphics](#graphics)), cap `gfx`. |
 | `save N` / `load N` / `reset` | Refused in a session. |
@@ -2595,7 +2596,7 @@ log their raw request and the unchanged bounds after hiding the window. Unset, t
 Most commands are gated by capabilities (`caps`) that Orca and the app agree on; a later `caps` line
 replaces the whole answer. A command without its cap, or a malformed one, answers
 `unsupported <command>` (except unagreed `feedback` and `host-menu`, which are ignored). Any other line goes to stderr. Drawing
-commands (`view`, `dim`, `perf`, `port-toasts`, `chat`, `orb`, `notice`, `talk`) are host-only: never in game
+commands (`view`, `dim`, `perf`, `port-toasts`, `osd-top`, `chat`, `orb`, `notice`, `talk`) are host-only: never in game
 memory or the compatibility key.
 
 `replay` is offered only with `ORCA_REPLAY_SOURCE`, after `talk` and `rumble` and before `record`

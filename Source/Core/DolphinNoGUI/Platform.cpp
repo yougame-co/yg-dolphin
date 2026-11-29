@@ -633,6 +633,26 @@ void Platform::ProcessEmbedCommands()
       else
         Embed::Out("unsupported port-toasts");
     }
+    else if (cmd == "osd-top")
+    {
+      // The app's own overlay over Orca draws the YouGame button at the top left: Dolphin's
+      // messages start below that many of the view's physical pixels (0 frees the top).
+      std::string value;
+      in >> value;
+      int pixels = 0;
+      const auto [end, error] =
+          std::from_chars(value.data(), value.data() + value.size(), pixels);
+      std::string more;
+      if (error == std::errc{} && end == value.data() + value.size() && pixels >= 0 &&
+          pixels <= Orca::UX::OSD_TOP_MAX && !(in >> more))
+      {
+        Orca::UX::SetOsdTop(pixels);
+      }
+      else
+      {
+        Embed::Out("unsupported osd-top");
+      }
+    }
     else if (cmd == "controls")
     {
       // The player's in-game controls from the page (UX/NameTags.h): their tag gets them at the
