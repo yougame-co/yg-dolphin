@@ -103,6 +103,16 @@ void RingPort::SetPads(int frame, const Orca::Net::Pads& pads)
   for (std::size_t port = 0; port < pads.size(); ++port)
     m_pads[port] = Orca::Net::DecodePad(pads[port]);
   m_saved_since_run = -1;
+  // StretchPacing: a frame's first run starts per_frame later on the throttle's schedule. Not in
+  // a re-run, which is unthrottled and ends by restoring the reference saved before its load.
+  if (m_stretch_frames > 0 && !m_resimulating && !m_catching_up && !m_reference_before_load)
+  {
+    --m_stretch_frames;
+    auto& timing = m_system.GetCoreTiming();
+    auto reference = timing.GetThrottleReference();
+    reference.second += std::chrono::duration_cast<DT>(m_stretch_per_frame);
+    timing.SetThrottleReference(reference);
+  }
 }
 
 void RingPort::SetCatchingUp(bool catching_up)
@@ -170,7 +180,15 @@ std::string RingPort::HostCpu() const
 void RingPort::ResetPacing()
 {
   m_reference_before_load.reset();
+  // The stall or wait just gave time back; the next time-sync window measures again.
+  m_stretch_frames = 0;
   m_system.GetCoreTiming().ResetThrottleToNow();
+}
+
+void RingPort::StretchPacing(std::chrono::microseconds per_frame, int frames)
+{
+  m_stretch_per_frame = std::max(per_frame, std::chrono::microseconds{});
+  m_stretch_frames = std::max(frames, 0);
 }
 
 Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, int completed_frame,

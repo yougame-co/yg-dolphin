@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <deque>
@@ -93,6 +94,11 @@ public:
   virtual std::string HostCpu() const { return {}; }
   // After a stall: restart frame pacing from now, so the emulator doesn't race to make up the time.
   virtual void ResetPacing() = 0;
+  // Test only (Config::fine_time_sync): each of the next `frames` frames that runs for the first
+  // time takes `per_frame` longer in wall time, so a lead under one frame is given back without a
+  // visible hitch. Pacing only: nothing the game computes changes. A new call replaces what is
+  // left of the last one, and ResetPacing drops it.
+  virtual void StretchPacing(std::chrono::microseconds per_frame, int frames) {}
   // What one Save costs on this machine, smoothed, in ms (0: not measured). Picks
   // Config::snapshot_every: a full RAM copy is cheap on some machines and costly on others, where
   // it also evicts the cache the next frame needs.
@@ -229,6 +235,10 @@ struct Config
   int frame_rate = 60;
   // Request a one-frame wait (StepKind::Wait) while this player runs ahead of the others.
   bool time_sync = true;
+  // Test only: while the averaged balance is between FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD frames
+  // (Session.cpp), this player stretches its next window's frames slightly (Game::StretchPacing)
+  // instead of doing nothing. Needs time_sync.
+  bool fine_time_sync = false;
   // Deepest rollback allowed; beyond it the session stalls until inputs arrive.
   int max_rollback = 7;
   // Players exchange a state checksum every this many confirmed frames (a full RAM hash costs a few
@@ -306,6 +316,10 @@ struct Stats
   // Time-sync waits, and the last averaged (our lead - their lead) / 2, in frames.
   int waits = 0;
   double frame_advantage = 0;
+  // Time-sync windows decided, and the stretch per frame the last one asked for, in us (0: none;
+  // Config::fine_time_sync).
+  int sync_windows = 0;
+  int stretch_us = 0;
   // Slow frames this machine reported (OnLocalHitch), and the most any other player reported.
   int hitches = 0;
   int peer_hitches = 0;

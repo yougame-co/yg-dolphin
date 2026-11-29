@@ -71,6 +71,9 @@ constexpr int MAX_RTT_MS = 10000;
 // than this many frames ahead on average; anything less is jitter.
 constexpr int TIME_SYNC_FRAMES = 30;
 constexpr double TIME_SYNC_LEAD = 1.0;
+// Test only (Config::fine_time_sync): a lead above this many frames on average, up to
+// TIME_SYNC_LEAD, is given back by stretching the next TIME_SYNC_FRAMES frames instead.
+constexpr double FINE_TIME_SYNC_MIN = 0.1;
 // Input lateness. An honest packet carries its sender's inputs up to its own frame plus its delay
 // less one, whatever the link: both come from the same packet. A player whose inputs keep coming
 // after its own frame, by more than LATE_SLACK frames on average for LATE_WINDOWS windows of
@@ -1795,6 +1798,16 @@ void Session::TrackAdvantage()
     const double average = m_balance_sum / m_balance_samples;
     m_stats.frame_advantage = average;
     m_wait_pending = average > TIME_SYNC_LEAD;
+    // A lead under a frame is given back too, spread over the next window so no frame grows by
+    // more than a fraction of a ms. Local pacing only: frames, inputs and packets stay the same.
+    m_stats.stretch_us = 0;
+    if (m_config.fine_time_sync && average > FINE_TIME_SYNC_MIN && average <= TIME_SYNC_LEAD)
+    {
+      const double frame_us = 1'000'000.0 / m_config.frame_rate;
+      m_stats.stretch_us = static_cast<int>(std::lround(average * frame_us / TIME_SYNC_FRAMES));
+      m_game.StretchPacing(std::chrono::microseconds{m_stats.stretch_us}, TIME_SYNC_FRAMES);
+    }
+    ++m_stats.sync_windows;
   }
   m_balance_sum = 0;
   m_balance_samples = 0;

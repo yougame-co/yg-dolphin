@@ -50,6 +50,7 @@ public:
   std::vector<u16> BlockMap(int frame) const override;
   std::string HostCpu() const override;
   void ResetPacing() override;
+  void StretchPacing(std::chrono::microseconds per_frame, int frames) override;
   double SaveMs() const override { return m_save_ms; }
 
   // What port `port` (0-3) reports this frame. The local pad also comes from the session, so both
@@ -88,6 +89,10 @@ private:
   int m_saved_since_run = -1;
   // The throttle reference from before a rollback load, restored when the re-run ends.
   std::optional<std::pair<s64, TimePoint>> m_reference_before_load;
+  // StretchPacing: moved onto the throttle reference as each of the next m_stretch_frames frames
+  // starts its first run.
+  std::chrono::microseconds m_stretch_per_frame{};
+  int m_stretch_frames = 0;
 };
 
 // Runs one session frame boundary: reports the completed frame and the local pad, then loops on
