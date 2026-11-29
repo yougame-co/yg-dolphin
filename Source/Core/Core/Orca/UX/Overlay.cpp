@@ -1468,6 +1468,21 @@ void RepresentDuringStall(int stalled_ms)
   s_last = NowMs();
 }
 
+void RepresentDuringJoinWait()
+{
+  static double s_last = 0;
+  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
+    return;
+  const double now = NowMs();
+  if (now - s_last < 250)
+    return;
+  s_last = now;
+  AsyncRequests::GetInstance()->PushEvent([] {
+    if (g_presenter)
+      g_presenter->RepresentWaiting();
+  });
+}
+
 void InitOverlay()
 {
   s_dim = 0;

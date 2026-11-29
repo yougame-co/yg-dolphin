@@ -2931,6 +2931,9 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
     pump = PumpJoin(match, &match.join_status);
     if (pump != JoinPump::Waiting)
       break;
+    // Nothing else presents during this wait, so the join's line ("Joining ...", or that the host
+    // is playing a match) would never be drawn.
+    Orca::UX::RepresentDuringJoinWait();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   if (pump == JoinPump::Waiting)

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include "Common/ChunkFile.h"
 #include "Core/BroadcastSink.h"
@@ -1056,6 +1057,16 @@ void Presenter::RepresentLast()
       ProcessFrameDumping(m_last_xfb_ticks);
     }
   }
+}
+
+void Presenter::RepresentWaiting()
+{
+  if (!m_onscreen_ui || !g_vertex_manager->IsFlushed())
+    return;
+  // Never the last frame: a launch joiner's own boot runs unseen.
+  RcTcacheEntry last = std::exchange(m_xfb_entry, nullptr);
+  Present();
+  m_xfb_entry = std::move(last);
 }
 
 void Presenter::Present(PresentInfo* present_info, bool window_requested)

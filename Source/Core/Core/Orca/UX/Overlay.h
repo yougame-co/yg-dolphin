@@ -175,6 +175,9 @@ void ShutdownOverlay();
 // Called from the session's stall wait on the CPU thread, which blocks presenting. Once the stall
 // nears 250 ms it re-presents the last frame with the overlay, about 15 times a second. Host-only.
 void RepresentDuringStall(int stalled_ms);
+// Called from a launch join's wait on the CPU thread, before the joiner's game shows: redraws the
+// window black with the joiner's status line, 4 times a second. No redraws while hidden.
+void RepresentDuringJoinWait();
 // The app hid or showed the game. No stall redraws while hidden.
 void SetHostVisible(bool visible);
 bool HostVisible();
