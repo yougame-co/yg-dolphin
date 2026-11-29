@@ -554,7 +554,10 @@ int TestDualCore()
 
 int SessionDualCore()
 {
-  if (SessionActive() && !GetEnv("ORCA_TEST_DUAL_CORE").empty())
+  // Outside a session (tools, tests, a plain run) the engine stays single core.
+  if (!SessionActive())
+    return 0;
+  if (!GetEnv("ORCA_TEST_DUAL_CORE").empty())
     return TestDualCore();
 #ifdef ORCA_STAGING_TRIALS
   static const int dual = [] {

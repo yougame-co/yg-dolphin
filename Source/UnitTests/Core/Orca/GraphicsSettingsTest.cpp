@@ -456,3 +456,36 @@ TEST_F(OrcaGraphicsSettings, TheForcedListHoldsTheNewKeys)
   EXPECT_TRUE(Has(forced, Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING.GetLocation()));
   EXPECT_TRUE(Has(forced, Config::GFX_VSYNC.GetLocation()));
 }
+
+namespace
+{
+void SetEnvForTest(const char* name, const std::string& value)
+{
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  if (value.empty())
+    unsetenv(name);
+  else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+}  // namespace
+
+// Dual core is a session setting only: tools, tests and plain runs stay single core whatever
+// the build or the rig variable says, and a session takes the rig variable when it is set.
+TEST_F(OrcaGraphicsSettings, DualCoreOnlyInsideASession)
+{
+  const std::string old_session = Orca::GetEnv("ORCA_SESSION");
+  const std::string old_test = Orca::GetEnv("ORCA_TEST_DUAL_CORE");
+  SetEnvForTest("ORCA_SESSION", "0");
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", "sync");
+  EXPECT_EQ(Orca::SessionDualCore(), 0);
+  Boot();
+  EXPECT_FALSE(Config::Get(Config::MAIN_CPU_THREAD));
+  EXPECT_FALSE(Config::Get(Config::MAIN_SYNC_GPU));
+  SetEnvForTest("ORCA_SESSION", "1");
+  EXPECT_EQ(Orca::SessionDualCore(), 2);
+  SetEnvForTest("ORCA_SESSION", old_session);
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", old_test);
+}

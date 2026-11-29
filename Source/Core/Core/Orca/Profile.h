@@ -220,7 +220,7 @@ std::optional<PowerPC::CPUCore> TestCpuCore();
 // ORCA_TEST_DUAL_CORE in a session (rig only): 1 = dual core, 2 = dual core with Sync GPU ("sync"), 0 = unset.
 int TestDualCore();
 // What a session runs: TestDualCore() when set, else dual core in a staging trials build unless
-// YG_DUAL_CORE=0, else single core. Same values as TestDualCore().
+// YG_DUAL_CORE=0, else single core. 0 outside a session. Same values as TestDualCore().
 int SessionDualCore();
 std::optional<int> TestShaderWaitMs();
 std::string TestGateSpec();  // ORCA_TEST_GATE in a session, else empty
