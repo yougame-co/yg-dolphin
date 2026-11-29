@@ -153,7 +153,7 @@ with the same value meet):
 | `ORCA_TEST_CHAR_ORDER`, `ORCA_TEST_SET_RULES` | Run the ranked character order, or set the stock/time rules, without a real room. |
 | `ORCA_UX_TEST_NAMES`, `ORCA_UX_TEST_CONTROLS`, `ORCA_UX_TEST_PLUG_AT` | Names, controls and a plug-in frame for harness ports. |
 | `ORCA_TEST_RNG_SEED` | The seed every history's game starts from in a dev game's room ([Random numbers](#random-numbers)). |
-| `ORCA_TEST_HOLD`, `ORCA_TEST_SHADER_WAIT_MS`, `ORCA_TEST_FXC_FLAGS`, `ORCA_TEST_JITWARM_SLOW_US`, `ORCA_JITWARM_SEED`, `ORCA_JITWARM_LOG`, `ORCA_JITWARM_BUDGET_US` | Knobs for the sections that describe them. |
+| `ORCA_TEST_HOLD`, `ORCA_TEST_SHADER_WAIT_MS`, `ORCA_TEST_FXC_FLAGS`, `ORCA_TEST_JITWARM_SLOW_US`, `ORCA_JITWARM_SEED`, `ORCA_SHADER_SEED`, `ORCA_JITWARM_LOG`, `ORCA_JITWARM_BUDGET_US` | Knobs for the sections that describe them. |
 | `ORCA_UX_PROBE` | Memory watches, dumps and writes for reverse-engineering game state. |
 | `ORCA_UX_KIT_DEMO`, `ORCA_UX_SETEND_DEMO`, `ORCA_UX_OVERLAY_DEMO` | Draw overlay elements for design checks. |
 
@@ -1360,6 +1360,11 @@ Sessions force or allow (`Orca/Profile.cpp`, `Source/Core/VideoCommon/ShaderCach
 - **Compile before starting:** the ubershaders and every pipeline in `Cache/<game>.uidcache` compile
   on all cores before the first frame, the UID cache first (it is what the match draws and is far
   quicker than the ubershaders).
+- **Orca's own pipeline list** (`Data/Sys/Orca/<profile>.uidcache`, the same format, recorded from
+  reference matches): its pipelines join the player's and compile with them, so a first match
+  doesn't draw a new effect through an ubershader stand-in the driver builds at its first draw (a
+  GPU stall of 30 ms to a third of a second at the next save or present). Read only: the player's
+  own file records only what the list lacks. Not used for mods; `ORCA_SHADER_SEED=0` turns it off.
 - **EFB copy pipelines before the first frame:** no Dolphin cache or ubershader covers them, so Orca
   keeps their UIDs in `Cache/<game>.efbcopy.uidcache`.
 - **A limit on the wait:** 60 s, or the app's `ORCA_SHADER_WAIT_S`. While it waits Orca prints
