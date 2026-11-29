@@ -661,8 +661,14 @@ the live build.
   - *Granule saves.* A hot page keeps a shadow of what it held at the newest snapshot; each snapshot
     logs only the 64-byte granules that changed instead of copying the page. `YG_COW_GRANULES=0`
     copies whole pages.
-  Per-frame and granule saves are local only: they change when and how this machine is saved, not
-  what any frame computes, so players with them on and off meet.
+  - *Parallel shadow compares.* A snapshot's compares of hot pages against their shadows run on the
+    caller and up to 3 helper threads (the hardware threads minus three, at most 3), and the
+    caller logs the changed granules alone in page order, so the log is the same as on one thread.
+    On the pc4 rig (60 ms with 8 ms jitter) the compares drop from about 1.3 to 0.9 ms a save and
+    the slowest save from 35-40 to 21-22 ms. `YG_COW_DIFF_THREADS=<n>` sets the helpers (0-8);
+    `YG_COW_DIFF_THREADS=0` compares on one thread.
+  Per-frame saves, granule saves and parallel compares are local only: they change when and how
+  this machine is saved, not what any frame computes, so players with them on and off meet.
 - **Ports.** Online, SI is forced to four GameCube pads, and a port without a player reports no
   controller (bit `0x80` of byte 0, `UNPLUGGED_PAD`). Pads travel as 8 bytes (`PadCodec.h`).
 - **Inputs read where the game reads them.** `Rollback::InputOverride` supplies each poll; the

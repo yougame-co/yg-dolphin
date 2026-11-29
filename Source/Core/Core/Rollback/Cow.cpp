@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -83,6 +85,84 @@ bool GRANULE_SAVES = [] {
 #endif
 }();
 
+// Parallel shadow compares (YG_COW_DIFF_THREADS=<n>, 0-8): a snapshot's page compares are split
+// between the caller and n helper threads. The caller then logs the changed granules alone, in page
+// order, so the log is the same as with one thread. Staging builds use up to 3 helpers, leaving
+// three hardware threads for the CPU, GPU and audio threads; YG_COW_DIFF_THREADS=0 turns them off.
+const int DIFF_THREADS = [] {
+  const char* value = std::getenv("YG_COW_DIFF_THREADS");
+  if (value && *value)
+    return std::clamp(std::atoi(value), 0, 8);
+#ifdef ORCA_STAGING_TRIALS
+  return std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 3, 0, 3);
+#else
+  return 0;
+#endif
+}();
+// Below this many open pages the hand-off costs more than it saves.
+constexpr std::size_t MIN_PARALLEL_PAGES = 128;
+
+class DiffPool
+{
+public:
+  explicit DiffPool(int helpers)
+  {
+    for (int i = 0; i < helpers; ++i)
+      m_threads.emplace_back([this, i] { Run(i + 1); });
+  }
+  int Parts() const { return static_cast<int>(m_threads.size()) + 1; }
+  // Runs job(part) for every part, the caller taking part 0, and returns once all are done.
+  void RunParts(const std::function<void(int)>& job)
+  {
+    {
+      std::lock_guard lock(m_mutex);
+      m_job = &job;
+      m_pending = static_cast<int>(m_threads.size());
+      ++m_generation;
+    }
+    m_start.notify_all();
+    job(0);
+    std::unique_lock lock(m_mutex);
+    m_done.wait(lock, [this] { return m_pending == 0; });
+    m_job = nullptr;
+  }
+
+private:
+  void Run(int part)
+  {
+    u64 seen = 0;
+    for (;;)
+    {
+      const std::function<void(int)>* job;
+      {
+        std::unique_lock lock(m_mutex);
+        m_start.wait(lock, [&] { return m_generation != seen; });
+        seen = m_generation;
+        job = m_job;
+      }
+      (*job)(part);
+      std::lock_guard lock(m_mutex);
+      if (--m_pending == 0)
+        m_done.notify_one();
+    }
+  }
+
+  std::mutex m_mutex;
+  std::condition_variable m_start;
+  std::condition_variable m_done;
+  const std::function<void(int)>* m_job = nullptr;
+  int m_pending = 0;
+  u64 m_generation = 0;
+  std::vector<std::thread> m_threads;
+};
+
+// Never destroyed, like the tracker: its threads wait for work until the process ends.
+DiffPool& Pool()
+{
+  static DiffPool* const pool = new DiffPool(DIFF_THREADS);
+  return *pool;
+}
+
 struct ViewInfo
 {
   u8* base;
@@ -113,6 +193,8 @@ struct Tracker
   std::vector<u8> changed;
   std::vector<std::unique_ptr<u8[]>> shadow_blocks;
   std::vector<u8*> shadow_free;
+  // Parallel shadow compares: each open page's changed granules, by its index in open_pages.
+  std::vector<UndoLog::Granules> diffs;
   Counters counters;
   // Ids stay unique across arms, so a stale id never names another ring's snapshot.
   u64 next_id = 1;
@@ -330,30 +412,74 @@ void DropShadows(Tracker& t)
   }
 }
 
+// The granules where a shadowed page's live bytes differ from its shadow. Reads only.
+UndoLog::Granules DiffShadow(const Tracker& t, u32 page, std::size_t granule, std::size_t count)
+{
+  UndoLog::Granules diff;
+  const u8* const shadow = t.shadow[page];
+  const u8* const live = AliasOf(t, page);
+  if (std::memcmp(live, shadow, t.page_size) == 0)
+    return diff;
+  for (std::size_t g = 0; g < count; ++g)
+  {
+    if (std::memcmp(live + g * granule, shadow + g * granule, granule) != 0)
+      diff.Add(g);
+  }
+  return diff;
+}
+
+void LogShadowDiff(Tracker& t, u32 page, const UndoLog::Granules& diff, std::size_t granule)
+{
+  u8* const shadow = t.shadow[page];
+  const u8* const live = AliasOf(t, page);
+  t.counters.granules_logged += t.log->RecordGranules(page, shadow, diff);
+  diff.ForEach(
+      [&](std::size_t g) { std::memcpy(shadow + g * granule, live + g * granule, granule); });
+  t.changed[page] = 1;
+}
+
 // Granule saves: logs into the newest log what each shadowed page's changed granules held at the
 // newest snapshot (their shadow bytes) and brings the shadows up to date with live RAM.
 void FinalizeShadows(Tracker& t)
 {
   const std::size_t granule = std::min(UndoLog::GRANULE, t.page_size);
+  const std::size_t count = t.log->GranuleCount();
+  const std::size_t n = t.open_pages.size();
+  if (DIFF_THREADS > 0 && n >= MIN_PARALLEL_PAGES)
+  {
+    // The compares run on the helpers too; nothing else touches RAM meanwhile (the caller holds
+    // the lock, and a snapshot or restore runs with the GPU thread synced).
+    t.diffs.resize(n);
+    DiffPool& pool = Pool();
+    const std::size_t parts = static_cast<std::size_t>(pool.Parts());
+    pool.RunParts([&](int part) {
+      const std::size_t lo = n * static_cast<std::size_t>(part) / parts;
+      const std::size_t hi = n * (static_cast<std::size_t>(part) + 1) / parts;
+      for (std::size_t i = lo; i < hi; ++i)
+      {
+        const u32 page = t.open_pages[i];
+        t.diffs[i] = t.shadow[page] ? DiffShadow(t, page, granule, count) : UndoLog::Granules{};
+      }
+    });
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      const u32 page = t.open_pages[i];
+      if (!t.shadow[page])
+        continue;
+      ++t.counters.pages_diffed;
+      if (t.diffs[i].Any())
+        LogShadowDiff(t, page, t.diffs[i], granule);
+    }
+    return;
+  }
   for (const u32 page : t.open_pages)
   {
-    u8* const shadow = t.shadow[page];
-    if (!shadow)
+    if (!t.shadow[page])
       continue;
-    const u8* const live = AliasOf(t, page);
     ++t.counters.pages_diffed;
-    if (std::memcmp(live, shadow, t.page_size) == 0)
-      continue;
-    UndoLog::Granules diff;
-    for (std::size_t g = 0; g < t.log->GranuleCount(); ++g)
-    {
-      if (std::memcmp(live + g * granule, shadow + g * granule, granule) != 0)
-        diff.Add(g);
-    }
-    t.counters.granules_logged += t.log->RecordGranules(page, shadow, diff);
-    diff.ForEach(
-        [&](std::size_t g) { std::memcpy(shadow + g * granule, live + g * granule, granule); });
-    t.changed[page] = 1;
+    const UndoLog::Granules diff = DiffShadow(t, page, granule, count);
+    if (diff.Any())
+      LogShadowDiff(t, page, diff, granule);
   }
 }
 
