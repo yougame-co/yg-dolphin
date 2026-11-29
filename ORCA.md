@@ -1365,6 +1365,9 @@ Sessions force or allow (`Orca/Profile.cpp`, `Source/Core/VideoCommon/ShaderCach
   doesn't draw a new effect through an ubershader stand-in the driver builds at its first draw (a
   GPU stall of 30 ms to a third of a second at the next save or present). Read only: the player's
   own file records only what the list lacks. Not used for mods; `ORCA_SHADER_SEED=0` turns it off.
+  Project+ 3.2.1b ships one (`PPLUS321.uidcache`, 238 pipelines from five recorded match blocks;
+  remake it from recorded matches' `Cache/<game>.uidcache` files, merged record by record, when the
+  pipeline UID format or the shader generators change).
 - **EFB copy pipelines before the first frame:** no Dolphin cache or ubershader covers them, so Orca
   keeps their UIDs in `Cache/<game>.efbcopy.uidcache`.
 - **A limit on the wait:** 60 s, or the app's `ORCA_SHADER_WAIT_S`. While it waits Orca prints
