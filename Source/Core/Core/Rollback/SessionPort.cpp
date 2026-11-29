@@ -19,6 +19,7 @@
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
+#include "VideoCommon/Fifo.h"
 
 namespace Rollback
 {
@@ -62,6 +63,9 @@ bool RingPort::Save(int frame)
   if (m_saved_since_run == frame)
     return true;
   const auto start = std::chrono::steady_clock::now();
+  // In dual core the video thread must finish the FIFO before the machine is copied.
+  if (m_system.IsDualCoreMode())
+    m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
   const bool allocated = m_ring.Save(m_system, frame);
   double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -87,6 +91,8 @@ bool RingPort::Load(int frame)
     m_reference_before_load = m_system.GetCoreTiming().GetThrottleReference();
   m_saved_since_run = -1;
   const auto start = std::chrono::steady_clock::now();
+  if (m_system.IsDualCoreMode())
+    m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
   const bool loaded = m_ring.Load(m_system, frame);
   if (Diag::SnapTime())
   {

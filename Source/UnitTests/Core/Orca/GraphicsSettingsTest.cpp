@@ -81,7 +81,8 @@ TEST_F(OrcaGraphicsSettings, GameAffectingSettingsFromOutsideAreIgnored)
   CommandLine(Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF, true);
   CommandLine(Config::MAIN_ENABLE_DEBUGGING, true);
   CommandLine(Config::GFX_WIDESCREEN_HACK, true);
-  CommandLine(Config::MAIN_CPU_THREAD, true);
+  // The opposite of what the session forces (dual core in a staging trials build).
+  CommandLine(Config::MAIN_CPU_THREAD, Orca::SessionDualCore() == 0);
   Ini(Config::GFX_DISABLE_FOG, true);
   Ini(Config::GFX_ENABLE_WIREFRAME, true);
   Ini(Config::GFX_TEXFMT_OVERLAY_ENABLE, true);
@@ -110,7 +111,7 @@ TEST_F(OrcaGraphicsSettings, GameAffectingSettingsFromOutsideAreIgnored)
   EXPECT_FALSE(Config::Get(Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF));
   EXPECT_FALSE(Config::Get(Config::MAIN_ENABLE_DEBUGGING));
   EXPECT_FALSE(Config::Get(Config::GFX_WIDESCREEN_HACK));
-  EXPECT_FALSE(Config::Get(Config::MAIN_CPU_THREAD));
+  EXPECT_EQ(Config::Get(Config::MAIN_CPU_THREAD), Orca::SessionDualCore() != 0);
   EXPECT_FALSE(Config::Get(Config::GFX_DISABLE_FOG));
   EXPECT_FALSE(Config::Get(Config::GFX_ENABLE_WIREFRAME));
   EXPECT_FALSE(Config::Get(Config::GFX_TEXFMT_OVERLAY_ENABLE));

@@ -4,6 +4,7 @@
 #include "Core/Rollback/Cow.h"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -55,8 +56,32 @@ int EnvHeat(const char* name, int fallback)
   const char* value = std::getenv(name);
   return value && *value ? std::clamp(std::atoi(value), 0, 255) : fallback;
 }
-const u8 HEAT_AFTER_FAULT = static_cast<u8>(EnvHeat("YG_COW_FAULT_HEAT", 64));
-const u8 HEAT_WHILE_CHANGING = static_cast<u8>(EnvHeat("YG_COW_HEAT", 255));
+// Staging builds save every frame (OnlineMatch.cpp SessionConfig), where a page left unwritten for
+// three snapshots is better protected again; YG_CONFIRMED_SAVE_EVERY=0 there keeps the release heat.
+#ifdef ORCA_STAGING_TRIALS
+const bool SHORT_HEAT = [] {
+  const char* value = std::getenv("YG_CONFIRMED_SAVE_EVERY");
+  return !(value && value[0] == '0');
+}();
+#else
+const bool SHORT_HEAT = false;
+#endif
+const u8 HEAT_AFTER_FAULT = static_cast<u8>(EnvHeat("YG_COW_FAULT_HEAT", SHORT_HEAT ? 3 : 64));
+const u8 HEAT_WHILE_CHANGING = static_cast<u8>(EnvHeat("YG_COW_HEAT", SHORT_HEAT ? 3 : 255));
+
+// Granule saves (YG_COW_GRANULES=1). A hot page keeps a shadow copy of what it held at the newest
+// snapshot instead of a whole-page copy in the log. Each snapshot compares the page with its shadow
+// and logs only the granules (UndoLog::GRANULE bytes) that changed, so a page where one word moved
+// costs 64 bytes, not the page.
+// Staging builds have them on unless YG_COW_GRANULES=0.
+bool GRANULE_SAVES = [] {
+  const char* value = std::getenv("YG_COW_GRANULES");
+#ifdef ORCA_STAGING_TRIALS
+  return !(value && value[0] == '0');
+#else
+  return value && value[0] == '1';
+#endif
+}();
 
 struct ViewInfo
 {
@@ -81,6 +106,13 @@ struct Tracker
   // snapshot.
   std::vector<u8> heat;
   std::vector<u8> fault_recorded;
+  // Granule saves: per page, its shadow (null when it has none) and whether it changed since the
+  // newest snapshot. A shadowed page is open; with the newest log's granules for it, its shadow
+  // gives what it held at the newest snapshot.
+  std::vector<u8*> shadow;
+  std::vector<u8> changed;
+  std::vector<std::unique_ptr<u8[]>> shadow_blocks;
+  std::vector<u8*> shadow_free;
   Counters counters;
   // Ids stay unique across arms, so a stale id never names another ring's snapshot.
   u64 next_id = 1;
@@ -239,7 +271,13 @@ void SettleOpenPages(Tracker& t, bool measure)
   for (const u32 page : t.open_pages)
   {
     // Pages saved by a fault keep the heat the fault gave them.
-    if (measure && !t.fault_recorded[page])
+    if (measure && t.shadow[page])
+    {
+      t.heat[page] =
+          t.changed[page] ? HEAT_WHILE_CHANGING :
+                            static_cast<u8>(t.heat[page] > 0 ? t.heat[page] - 1 : 0);
+    }
+    else if (measure && !t.fault_recorded[page])
     {
       const u8* const pre_image = t.log->NewestPreImage(page);
       const bool changed =
@@ -248,20 +286,157 @@ void SettleOpenPages(Tracker& t, bool measure)
           changed ? HEAT_WHILE_CHANGING : static_cast<u8>(t.heat[page] > 0 ? t.heat[page] - 1 : 0);
     }
     t.fault_recorded[page] = 0;
-    (t.heat[page] > 0 ? hot : cold).push_back(page);
+    t.changed[page] = 0;
+    if (t.heat[page] > 0)
+    {
+      hot.push_back(page);
+    }
+    else
+    {
+      if (t.shadow[page])
+      {
+        t.shadow_free.push_back(t.shadow[page]);
+        t.shadow[page] = nullptr;
+      }
+      cold.push_back(page);
+    }
   }
   std::sort(cold.begin(), cold.end());
   Reprotect(t, cold);
   t.open_pages = std::move(hot);
 }
 
-// Saves the hot pages into the newest log now, since they stay writable and will not fault.
+u8* TakeShadow(Tracker& t)
+{
+  if (t.shadow_free.empty())
+  {
+    constexpr std::size_t BLOCK = 64;
+    t.shadow_blocks.push_back(std::make_unique<u8[]>(BLOCK * t.page_size));
+    for (std::size_t i = 0; i < BLOCK; ++i)
+      t.shadow_free.push_back(t.shadow_blocks.back().get() + i * t.page_size);
+  }
+  u8* const buffer = t.shadow_free.back();
+  t.shadow_free.pop_back();
+  return buffer;
+}
+
+void DropShadows(Tracker& t)
+{
+  for (u8*& buffer : t.shadow)
+  {
+    if (buffer)
+      t.shadow_free.push_back(buffer);
+    buffer = nullptr;
+  }
+}
+
+// Granule saves: logs into the newest log what each shadowed page's changed granules held at the
+// newest snapshot (their shadow bytes) and brings the shadows up to date with live RAM.
+void FinalizeShadows(Tracker& t)
+{
+  const std::size_t granule = std::min(UndoLog::GRANULE, t.page_size);
+  for (const u32 page : t.open_pages)
+  {
+    u8* const shadow = t.shadow[page];
+    if (!shadow)
+      continue;
+    const u8* const live = AliasOf(t, page);
+    ++t.counters.pages_diffed;
+    if (std::memcmp(live, shadow, t.page_size) == 0)
+      continue;
+    UndoLog::Granules diff;
+    for (std::size_t g = 0; g < t.log->GranuleCount(); ++g)
+    {
+      if (std::memcmp(live + g * granule, shadow + g * granule, granule) != 0)
+        diff.Add(g);
+    }
+    t.counters.granules_logged += t.log->RecordGranules(page, shadow, diff);
+    diff.ForEach(
+        [&](std::size_t g) { std::memcpy(shadow + g * granule, live + g * granule, granule); });
+    t.changed[page] = 1;
+  }
+}
+
+// Saves the hot pages for the newest snapshot now, since they stay writable and will not fault:
+// a whole copy in the newest log, or with granule saves a shadow for each hot page without one.
 void CopyHotPages(Tracker& t)
 {
   for (const u32 page : t.open_pages)
   {
-    if (t.log->Record(page, AliasOf(t, page)))
+    if (!GRANULE_SAVES)
+    {
+      if (t.log->Record(page, AliasOf(t, page)))
+        ++t.counters.pages_copied;
+    }
+    else if (!t.shadow[page])
+    {
+      t.shadow[page] = TakeShadow(t);
+      std::memcpy(t.shadow[page], AliasOf(t, page), t.page_size);
       ++t.counters.pages_copied;
+    }
+  }
+}
+
+// What `page` held at a snapshot where no log has it: live bytes, or for a shadowed page (whose
+// live bytes may have moved since) its shadow.
+const u8* BaseOf(const Tracker& t, std::size_t page)
+{
+  return t.shadow[page] ? t.shadow[page] : AliasOf(t, page);
+}
+
+// For pages [first, end), a pointer to each one's bytes at snapshot `id` (which must be held).
+// Pages with only some granules logged are built in `scratch`.
+void PagesAt(const Tracker& t, u64 id, std::size_t first, std::size_t end,
+             std::vector<const u8*>* out, std::vector<u8>* scratch)
+{
+  struct Piece
+  {
+    u32 page;
+    const u8* data;
+    UndoLog::Granules granules;
+  };
+  std::vector<Piece> pieces;
+  t.log->ForEachPreImage(id, [&](std::size_t page, const u8* data, const UndoLog::Granules& g) {
+    if (page >= first && page < end)
+      pieces.push_back(Piece{static_cast<u32>(page), data, g});
+  });
+  out->assign(end - first, nullptr);
+  // A piece holding every granule is its page's only one; the rest are built over the base.
+  std::vector<std::size_t> slot(end - first, SIZE_MAX);
+  std::size_t built = 0;
+  for (const Piece& piece : pieces)
+  {
+    if (!(piece.granules == t.log->AllGranules()) && slot[piece.page - first] == SIZE_MAX)
+      slot[piece.page - first] = built++;
+  }
+  scratch->resize(built * t.page_size);
+  for (std::size_t i = first; i < end; ++i)
+  {
+    if (slot[i - first] != SIZE_MAX)
+    {
+      u8* const at = scratch->data() + slot[i - first] * t.page_size;
+      std::memcpy(at, BaseOf(t, i), t.page_size);
+      (*out)[i - first] = at;
+    }
+  }
+  const std::size_t granule = std::min(UndoLog::GRANULE, t.page_size);
+  for (const Piece& piece : pieces)
+  {
+    const std::size_t i = piece.page - first;
+    if (slot[i] == SIZE_MAX)
+    {
+      (*out)[i] = piece.data;
+      continue;
+    }
+    u8* const at = scratch->data() + slot[i] * t.page_size;
+    piece.granules.ForEach([&](std::size_t g) {
+      std::memcpy(at + g * granule, piece.data + g * granule, granule);
+    });
+  }
+  for (std::size_t i = first; i < end; ++i)
+  {
+    if (!(*out)[i - first])
+      (*out)[i - first] = BaseOf(t, i);
   }
 }
 
@@ -272,7 +447,8 @@ bool OpenPage(Tracker& t, std::size_t v, std::size_t page)
   const u64 bit = u64{1} << v;
   if (t.open_in[page] & bit)
     return false;
-  if (t.log->Record(page, AliasOf(t, page)))
+  // A shadowed page's writes are found by comparing it with its shadow.
+  if (!t.shadow[page] && t.log->Record(page, AliasOf(t, page)))
   {
     ++t.counters.pages_recorded;
     t.fault_recorded[page] = 1;
@@ -306,6 +482,10 @@ void ResetLocked(Tracker& t)
   t.open_pages.clear();
   t.heat.clear();
   t.fault_recorded.clear();
+  t.shadow.clear();
+  t.changed.clear();
+  t.shadow_free.clear();
+  t.shadow_blocks.clear();
   t.log.reset();
 }
 }  // namespace
@@ -349,6 +529,8 @@ bool Arm(const void* owner, const std::vector<Area>& areas, const std::vector<Vi
   t.open_pages.reserve(pages);
   t.heat.assign(pages, 0);
   t.fault_recorded.assign(pages, 0);
+  t.shadow.assign(pages, nullptr);
+  t.changed.assign(pages, 0);
   t.owner = owner;
   // The handler must be installed and s_armed set before any page is protected.
   EMM::InstallCowFallbackHandler();
@@ -413,6 +595,8 @@ u64 Snapshot()
   if (!t.log)
     return 0;
   t.log->Reserve(t.open_pages.size() + RESERVE_PAGES);
+  // The newest log is complete only once the shadowed pages' changes are in it.
+  FinalizeShadows(t);
   SettleOpenPages(t, true);
   const u64 id = t.log->Open();
   CopyHotPages(t);
@@ -432,17 +616,32 @@ bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>
   std::lock_guard lock(t.lock);
   if (!t.log || !t.log->Has(id))
     return false;
+  // Shadows catch up first, so the logs hold every change and each shadow equals live RAM; the
+  // restore then writes shadows and live RAM alike.
+  FinalizeShadows(t);
   // Writes go through the private mapping, so protection does not matter here.
-  t.log->ForEachPreImage(id, [&](std::size_t page, const u8* pre_image) {
+  const std::size_t granule = std::min(UndoLog::GRANULE, t.page_size);
+  const std::size_t granules_per_block = std::max<std::size_t>(1, RESTORE_BLOCK / granule);
+  t.log->ForEachPreImage(id, [&](std::size_t page, const u8* pre_image,
+                                 const UndoLog::Granules& granules) {
     u8* const live = AliasOf(t, page);
+    u8* const shadow = t.shadow[page];
     const u32 physical = PhysicalOf(t, page);
-    for (std::size_t offset = 0; offset < t.page_size; offset += RESTORE_BLOCK)
-    {
-      if (std::memcmp(live + offset, pre_image + offset, RESTORE_BLOCK) == 0)
-        continue;
-      std::memcpy(live + offset, pre_image + offset, RESTORE_BLOCK);
-      changed(physical + static_cast<u32>(offset), static_cast<u32>(RESTORE_BLOCK));
-    }
+    std::size_t block_changed = SIZE_MAX;
+    granules.ForEach([&](std::size_t g) {
+      const std::size_t offset = g * granule;
+      if (std::memcmp(live + offset, pre_image + offset, granule) == 0)
+        return;
+      std::memcpy(live + offset, pre_image + offset, granule);
+      if (shadow)
+        std::memcpy(shadow + offset, pre_image + offset, granule);
+      const std::size_t block = g / granules_per_block;
+      if (block == block_changed)
+        return;
+      block_changed = block;
+      const std::size_t block_size = std::min(RESTORE_BLOCK, t.page_size);
+      changed(physical + static_cast<u32>(block * block_size), static_cast<u32>(block_size));
+    });
   });
   t.log->RewindTo(id);
   // `id`'s log is now empty: save the hot pages into it and re-protect the rest.
@@ -471,8 +670,9 @@ std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks)
   std::lock_guard lock(t.lock);
   if (!t.log || !t.log->Has(id))
     return std::nullopt;
-  std::vector<const u8*> pre_images(t.log->PageCount(), nullptr);
-  t.log->ForEachPreImage(id, [&](std::size_t page, const u8* data) { pre_images[page] = data; });
+  std::vector<const u8*> pages;
+  std::vector<u8> scratch;
+  PagesAt(t, id, 0, t.log->PageCount(), &pages, &scratch);
 
   // Must hash the same bytes in the same order as Rollback::RamChecksum over MEM1 and MEM2.
   XXH3_state_t* const state = XXH3_createState();
@@ -490,8 +690,7 @@ std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks)
       const std::size_t count = t.areas[a].size / t.page_size;
       for (std::size_t i = 0; i < count; ++i)
       {
-        const u8* const pre_image = pre_images[first + i];
-        const u8* const data = pre_image ? pre_image : t.areas[a].alias + i * t.page_size;
+        const u8* const data = pages[first + i];
         if (i % pages_per_block == 0)
           XXH3_64bits_reset(block_state);
         XXH3_64bits_update(state, data, t.page_size);
@@ -512,8 +711,9 @@ std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks)
     std::size_t run = 0;  // live pages not yet hashed
     for (std::size_t i = 0; i <= count; ++i)
     {
-      const u8* const pre_image = i < count ? pre_images[first + i] : nullptr;
-      if (i < count && !pre_image)
+      const u8* const live = i < count ? t.areas[a].alias + i * t.page_size : nullptr;
+      const u8* const data = i < count ? pages[first + i] : nullptr;
+      if (i < count && data == live)
       {
         ++run;
         continue;
@@ -523,8 +723,8 @@ std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks)
         XXH3_64bits_update(state, t.areas[a].alias + (i - run) * t.page_size, run * t.page_size);
         run = 0;
       }
-      if (pre_image)
-        XXH3_64bits_update(state, pre_image, t.page_size);
+      if (data)
+        XXH3_64bits_update(state, data, t.page_size);
     }
   }
   const u64 hash = XXH3_64bits_digest(state);
@@ -536,8 +736,8 @@ namespace
 {
 // One batch of the worker checksum: pages [*page, end) of area *area, as they were at snapshot
 // `id`, into both hashes in Checksum's order. Under the lock: no write, restore or drop lands
-// mid-batch, and a page without a pre-image in a log at or after `id` is read-only everywhere,
-// so its live bytes are its bytes at `id`. False if `id` is gone.
+// mid-batch, and a page without a pre-image in a log at or after `id` is read-only everywhere
+// (its live bytes are its bytes at `id`) or shadowed (its shadow's are). False if `id` is gone.
 bool HashBatch(Tracker& t, u64 id, std::size_t* area, std::size_t* page, XXH3_state_t* state,
                XXH3_state_t* block_state, std::vector<u16>* blocks, bool* finished)
 {
@@ -555,16 +755,13 @@ bool HashBatch(Tracker& t, u64 id, std::size_t* area, std::size_t* page, XXH3_st
   const std::size_t count = t.areas[*area].size / t.page_size;
   const std::size_t begin = *page;
   const std::size_t end = std::min(count, begin + batch);
-  std::vector<const u8*> pre_images(end - begin, nullptr);
-  t.log->ForEachPreImage(id, [&](std::size_t p, const u8* data) {
-    if (p >= first + begin && p < first + end)
-      pre_images[p - first - begin] = data;
-  });
+  std::vector<const u8*> pages;
+  std::vector<u8> scratch;
+  PagesAt(t, id, first + begin, first + end, &pages, &scratch);
   const std::size_t pages_per_block = std::max<std::size_t>(1, RAM_BLOCK_SIZE / t.page_size);
   for (std::size_t i = begin; i < end; ++i)
   {
-    const u8* const pre_image = pre_images[i - begin];
-    const u8* const data = pre_image ? pre_image : t.areas[*area].alias + i * t.page_size;
+    const u8* const data = pages[i - begin];
     if (i % pages_per_block == 0)
       XXH3_64bits_reset(block_state);
     XXH3_64bits_update(state, data, t.page_size);
@@ -652,6 +849,14 @@ ChecksumProgress TakeChecksum(u64 id, ChecksumResult* result)
   return ChecksumProgress::Done;
 }
 
+void SetGranuleSavesForTest(bool on)
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  if (!t.owner)
+    GRANULE_SAVES = on;
+}
+
 void SetChecksumBatchForTest(std::size_t pages, std::function<void()> between_batches)
 {
   Tracker& t = T();
@@ -664,6 +869,7 @@ bool HandleFault(uintptr_t address)
 {
   if (!s_armed.load(std::memory_order_acquire))
     return false;
+  const auto fault_start = std::chrono::steady_clock::now();
   Tracker& t = T();
   std::lock_guard lock(t.lock);
   // Tracking stopped while we waited for the lock and every page is writable again, so retry the
@@ -688,6 +894,9 @@ bool HandleFault(uintptr_t address)
         (in_page < MAX_ACCESS && index > 0 && OpenPage(t, v, view.first_page + index - 1)))
     {
       ++t.counters.faults;
+      t.counters.fault_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - fault_start)
+                                                  .count());
       return true;
     }
     // Already writable with no protected neighbour: another thread opened it while we waited, so
@@ -744,6 +953,9 @@ void OnMappingsChanged(Core::System& system)
   // New views start writable, so protect everything again. Pages already in the newest log just
   // fault once more to reopen.
   t.views = std::move(rebuilt);
+  // Protected pages are tracked by faults again, so the shadows hand their changes to the log.
+  FinalizeShadows(t);
+  DropShadows(t);
   if (!built || !ProtectAll(t))
   {
     // Untracked writes could follow, so no snapshot can be trusted.

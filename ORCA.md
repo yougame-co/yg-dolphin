@@ -648,6 +648,21 @@ the live build.
   lead between 0.1 and 1 frame, by stretching each of the next 30 frames by under 0.6 ms on the
   throttle. It paces this machine only and changes nothing on the wire. `YG_TIMESYNC_FINE=0` turns
   it off in a staging build, for a comparison.
+- **Staging trials** (staging builds only, `ORCA_STAGING_TRIALS`), each with its own off switch for
+  a comparison:
+  - *Dual core.* Sessions run the CPU thread with Dolphin's deterministic GPU thread
+    (`fake-completion`); each snapshot save and load waits for the video thread first. Dual core is
+    in the compatibility key (`thread=`), so dual and single core players never meet.
+    `YG_DUAL_CORE=0` runs single core.
+  - *Per-frame saves.* Online matches also save a confirmed frame every frame
+    (`confirmed_snapshot_every`), so each save copies one frame's writes, not a second's; a page left
+    unwritten for 3 snapshots is protected again (the release heat is 64/255).
+    `YG_CONFIRMED_SAVE_EVERY=0` turns both off.
+  - *Granule saves.* A hot page keeps a shadow of what it held at the newest snapshot; each snapshot
+    logs only the 64-byte granules that changed instead of copying the page. `YG_COW_GRANULES=0`
+    copies whole pages.
+  Per-frame and granule saves are local only: they change when and how this machine is saved, not
+  what any frame computes, so players with them on and off meet.
 - **Ports.** Online, SI is forced to four GameCube pads, and a port without a player reports no
   controller (bit `0x80` of byte 0, `UNPLUGGED_PAD`). Pads travel as 8 bytes (`PadCodec.h`).
 - **Inputs read where the game reads them.** `Rollback::InputOverride` supplies each poll; the

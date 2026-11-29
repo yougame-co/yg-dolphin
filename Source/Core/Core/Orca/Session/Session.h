@@ -251,6 +251,9 @@ struct Config
   // always saved. A rollback loads the newest snapshot at or before the first wrong frame, trading
   // up to k - 1 extra re-run frames for k times fewer snapshots.
   int snapshot_every = 0;
+  // Test only: also save a confirmed frame once it is this many frames past the newest snapshot (0:
+  // never). Keeps the always-saved checksum frames' snapshots small when nothing is predicted.
+  int confirmed_snapshot_every = 0;
 
   // Drop-in play. Defaults: every seat below `seats` plugged in and live from frame 0 (a match both
   // players start together), with nothing logged.

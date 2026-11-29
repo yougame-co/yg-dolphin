@@ -3341,6 +3341,36 @@ TEST(OrcaSessionSparse, SavesDropByKUnderConstantPrediction)
   }
 }
 
+// Inputs always arrive in time, so nothing is predicted: without confirmed_snapshot_every only the
+// checksum frames are saved; with it, a confirmed frame every n frames too, and the game is the same.
+TEST(OrcaSessionSparse, ConfirmedSavesKeepCadence)
+{
+  std::array<u64, 2> final_state{};
+  std::array<double, 2> per_frame{};
+  for (const int n : {0, 6})
+  {
+    SCOPED_TRACE(::testing::Message() << "confirmed saves every " << n);
+    Config config;
+    config.confirmed_snapshot_every = n;
+    config.max_delay = config.input_delay;
+    Match match(config, 0, 0);
+    match.Play(3000);
+    ExpectClean(match);
+    const Stats& stats = match.a->session.GetStats();
+    EXPECT_EQ(stats.rollbacks, 0);
+    EXPECT_GT(stats.checksums_matched, 40);
+    const int i = n == 0 ? 0 : 1;
+    per_frame[i] = static_cast<double>(stats.saves) / match.a->session.CurrentFrame();
+    const auto late = match.a->game.m_history.find(2800);
+    ASSERT_NE(late, match.a->game.m_history.end());
+    final_state[i] = late->second;
+  }
+  EXPECT_LT(per_frame[0], 1.5 / Config{}.checksum_every);
+  EXPECT_GT(per_frame[1], 0.9 / 6);
+  EXPECT_LT(per_frame[1], 1.0 / 6 + 1.5 / Config{}.checksum_every);
+  EXPECT_EQ(final_state[1], final_state[0]);
+}
+
 // The first wrong frame falls between two snapshots: the rollback loads the newest snapshot before
 // it and re-runs the frames in between with the inputs they had, which come out the same. Checked
 // against a game run straight with the right inputs.

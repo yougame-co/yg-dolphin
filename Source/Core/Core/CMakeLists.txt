@@ -1007,6 +1007,24 @@ if(ORCA_FINE_TIME_SYNC)
                ORCA_FINE_TIME_SYNC)
   message(STATUS "Orca: fine time sync is on in online matches (staging)")
 endif()
+# Faster sessions, tried in staging builds before any release: sessions run dual core (Orca/Profile.cpp
+# SessionDualCore), online matches save a confirmed frame every frame with short page heat
+# (Rollback/OnlineMatch.cpp, Rollback/Cow.cpp), and hot pages log only the granules that changed
+# (Rollback/Cow.cpp). Each has its own off switch (ORCA.md "Staging trials"). A packaging or pinned
+# release key without ORCA_STAGING_BUILD=1 refuses it.
+option(ORCA_STAGING_TRIALS "Dual core, per-frame saves and granule saves (staging only)" OFF)
+if("$ENV{ORCA_STAGING_BUILD}" STREQUAL "1")
+  set(ORCA_STAGING_TRIALS ON)
+endif()
+if(ORCA_STAGING_TRIALS)
+  if(NOT "$ENV{ORCA_STAGING_BUILD}" STREQUAL "1" AND
+     (ORCA_MACOS_BUNDLE OR NOT "${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL ""))
+    message(FATAL_ERROR "ORCA_STAGING_TRIALS=ON is for staging builds (ORCA_STAGING_BUILD=1) only")
+  endif()
+  set_property(SOURCE Orca/Profile.cpp Rollback/OnlineMatch.cpp Rollback/Cow.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS ORCA_STAGING_TRIALS)
+  message(STATUS "Orca: dual core, per-frame saves and granule saves are on (staging)")
+endif()
 # The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
 if(WIN32)
   target_link_libraries(core PRIVATE bcrypt psapi advapi32)

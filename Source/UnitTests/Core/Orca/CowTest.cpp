@@ -47,7 +47,8 @@ struct FakeMemory
   // What a load does: pre-images back, then the log rewinds.
   void Restore(u64 id)
   {
-    log.ForEachPreImage(id, [this](std::size_t page, const u8* data) {
+    log.ForEachPreImage(id, [this](std::size_t page, const u8* data,
+                                   const Rollback::UndoLog::Granules&) {
       std::memcpy(&bytes[page * PAGE], data, PAGE);
     });
     ASSERT_TRUE(log.RewindTo(id));
@@ -56,7 +57,8 @@ struct FakeMemory
   std::vector<u8> Rebuilt(u64 id) const
   {
     std::vector<u8> copy = bytes;
-    log.ForEachPreImage(id, [&copy](std::size_t page, const u8* data) {
+    log.ForEachPreImage(id, [&copy](std::size_t page, const u8* data,
+                                    const Rollback::UndoLog::Granules&) {
       std::memcpy(&copy[page * PAGE], data, PAGE);
     });
     return copy;
@@ -181,6 +183,146 @@ TEST(OrcaUndoLog, RandomRingMatchesFullCopies)
   }
 }
 
+// Pages with granule entries, as granule saves make them: "hot" pages keep a shadow of what they
+// held at the newest snapshot and log only their changed granules at the next one; the other
+// pages log whole pre-images on their first write. A random ring of saves, drops and loads
+// matches full copies, and so does what each snapshot rebuilds to.
+struct ShadowMemory
+{
+  static constexpr std::size_t SPAGE = 4 * Rollback::UndoLog::GRANULE;
+  static constexpr std::size_t G = Rollback::UndoLog::GRANULE;
+
+  explicit ShadowMemory(std::size_t pages)
+      : bytes(pages * SPAGE), shadow(pages), log(SPAGE, pages)
+  {
+  }
+
+  bool Hot(std::size_t page) const { return page % 3 == 0; }
+
+  void Write(std::size_t page, std::size_t offset, u8 value)
+  {
+    if (!Hot(page))
+      log.Record(page, &bytes[page * SPAGE]);
+    bytes[page * SPAGE + offset] = value;
+  }
+
+  void Finalize()
+  {
+    for (std::size_t page = 0; page < shadow.size(); ++page)
+    {
+      if (!Hot(page))
+        continue;
+      Rollback::UndoLog::Granules diff;
+      for (std::size_t g = 0; g < SPAGE / G; ++g)
+      {
+        if (std::memcmp(&bytes[page * SPAGE + g * G], &shadow[page][g * G], G) != 0)
+          diff.Add(g);
+      }
+      log.RecordGranules(page, shadow[page].data(), diff);
+      std::memcpy(shadow[page].data(), &bytes[page * SPAGE], SPAGE);
+    }
+  }
+
+  u64 Save()
+  {
+    Finalize();
+    const u64 id = log.Open();
+    for (std::size_t page = 0; page < shadow.size(); ++page)
+    {
+      if (Hot(page))
+        std::memcpy(shadow[page].data(), &bytes[page * SPAGE], SPAGE);
+    }
+    return id;
+  }
+
+  void Restore(u64 id)
+  {
+    Finalize();
+    log.ForEachPreImage(id, [this](std::size_t page, const u8* data,
+                                   const Rollback::UndoLog::Granules& granules) {
+      granules.ForEach([&](std::size_t g) {
+        std::memcpy(&bytes[page * SPAGE + g * G], data + g * G, G);
+        if (Hot(page))
+          std::memcpy(&shadow[page][g * G], data + g * G, G);
+      });
+    });
+    ASSERT_TRUE(log.RewindTo(id));
+  }
+
+  // Without catching up first: hot pages start from their shadows.
+  std::vector<u8> Rebuilt(u64 id) const
+  {
+    std::vector<u8> copy = bytes;
+    for (std::size_t page = 0; page < shadow.size(); ++page)
+    {
+      if (Hot(page))
+        std::memcpy(&copy[page * SPAGE], shadow[page].data(), SPAGE);
+    }
+    log.ForEachPreImage(id, [&copy](std::size_t page, const u8* data,
+                                    const Rollback::UndoLog::Granules& granules) {
+      granules.ForEach(
+          [&](std::size_t g) { std::memcpy(&copy[page * SPAGE + g * G], data + g * G, G); });
+    });
+    return copy;
+  }
+
+  std::vector<u8> bytes;
+  std::vector<std::array<u8, SPAGE>> shadow;
+  Rollback::UndoLog log;
+};
+
+TEST(OrcaUndoLog, GranuleEntriesMatchFullCopies)
+{
+  constexpr std::size_t PAGES = 24;
+  constexpr std::size_t RING = 6;
+  ShadowMemory memory(PAGES);
+  for (auto& s : memory.shadow)
+    s.fill(0);
+  std::mt19937 rng(4321);
+  std::vector<std::pair<u64, std::vector<u8>>> ring;  // oldest first
+  for (int step = 0; step < 4000; ++step)
+  {
+    const int writes = static_cast<int>(rng() % 10);
+    for (int w = 0; w < writes; ++w)
+      memory.Write(rng() % PAGES, rng() % ShadowMemory::SPAGE, static_cast<u8>(rng()));
+    const u32 action = rng() % 10;
+    if (action < 6 || ring.empty())
+    {
+      if (ring.size() == RING)
+      {
+        memory.log.Drop(ring.front().first);
+        ring.erase(ring.begin());
+      }
+      ring.emplace_back(memory.Save(), memory.bytes);
+    }
+    else if (action < 7)
+    {
+      // Drop the newest without catching up: its shadowed changes then belong to the one before.
+      memory.log.Drop(ring.back().first);
+      ring.pop_back();
+      if (ring.empty())
+        ring.emplace_back(memory.Save(), memory.bytes);
+    }
+    else if (action < 8 && ring.size() > 2)
+    {
+      // Drop one in the middle, so granule entries merge into an older log's.
+      const std::size_t middle = 1 + rng() % (ring.size() - 2);
+      memory.log.Drop(ring[middle].first);
+      ring.erase(ring.begin() + static_cast<std::ptrdiff_t>(middle));
+    }
+    else
+    {
+      const std::size_t target = rng() % ring.size();
+      memory.Restore(ring[target].first);
+      ASSERT_EQ(memory.bytes, ring[target].second) << "step " << step;
+      ring.resize(target + 1);
+    }
+    for (const auto& [id, bytes] : ring)
+      ASSERT_EQ(memory.Rebuilt(id), bytes) << "step " << step << " snapshot " << id;
+    ASSERT_EQ(memory.log.SnapshotCount(), ring.size());
+  }
+}
+
 // ---- The tracker over real shared memory and real write faults ----
 
 // Two areas (like MEM1 and MEM2), each mapped twice like Dolphin's RAM view and a fastmem view,
@@ -268,10 +410,12 @@ private:
   std::array<std::array<u8*, 3>, 2> m_views{};
 };
 
-TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
+void WriteFaultsRestoreAndChecksum(bool granules)
 {
   if (!EMM::IsExceptionHandlerSupported())
     GTEST_SKIP() << "no fault handler on this platform";
+  Rollback::Cow::SetGranuleSavesForTest(granules);
+  Common::ScopeGuard granules_off([] { Rollback::Cow::SetGranuleSavesForTest(false); });
   EMM::InstallExceptionHandler();
   {
     CowMemory memory;
@@ -378,10 +522,12 @@ TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
 // batches: writes on its own thread, a newer snapshot, a restore to a newer snapshot, and a drop of
 // the very snapshot it hashes. It still matches that snapshot's checksum and block map, the drop
 // lands when it ends, and rewinding the snapshot away abandons it.
-TEST(OrcaCow, WorkerChecksumMatchesTheSnapshotWhileRamMoves)
+void WorkerChecksumMatchesTheSnapshotWhileRamMoves(bool granules)
 {
   if (!EMM::IsExceptionHandlerSupported())
     GTEST_SKIP() << "no fault handler on this platform";
+  Rollback::Cow::SetGranuleSavesForTest(granules);
+  Common::ScopeGuard granules_off([] { Rollback::Cow::SetGranuleSavesForTest(false); });
   EMM::InstallExceptionHandler();
   {
     CowMemory memory;
@@ -453,5 +599,26 @@ TEST(OrcaCow, WorkerChecksumMatchesTheSnapshotWhileRamMoves)
     Rollback::Cow::Disarm(&memory);
   }
   EMM::UninstallExceptionHandler();
+}
+
+TEST(OrcaCow, WriteFaultsRestoreAndChecksum)
+{
+  WriteFaultsRestoreAndChecksum(false);
+}
+
+// Granule saves: hot pages keep shadows and log only their changed granules.
+TEST(OrcaCow, GranuleSavesWriteFaultsRestoreAndChecksum)
+{
+  WriteFaultsRestoreAndChecksum(true);
+}
+
+TEST(OrcaCow, WorkerChecksumMatchesTheSnapshotWhileRamMoves)
+{
+  WorkerChecksumMatchesTheSnapshotWhileRamMoves(false);
+}
+
+TEST(OrcaCow, GranuleSavesWorkerChecksumMatchesTheSnapshotWhileRamMoves)
+{
+  WorkerChecksumMatchesTheSnapshotWhileRamMoves(true);
 }
 }  // namespace

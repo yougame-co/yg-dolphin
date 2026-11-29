@@ -24,6 +24,7 @@
 #include "Common/FileUtil.h"
 #include "Common/Hash.h"
 #include "Common/IOFile.h"
+#include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
 #ifdef USE_RETRO_ACHIEVEMENTS
 #include "Core/Config/AchievementSettings.h"
@@ -75,7 +76,13 @@ void ForEachUniversalSetting(F&& f)
 {
   // CPU and timing. Each host uses its own JIT (JitArm64 on Mac, Jit64 on PC); both compute the
   // same game (see MAIN_ACCURATE_NANS below and Online.cpp CompatibilityKey).
-  f(Config::MAIN_CPU_THREAD, false);
+  // Dual core is in the compatibility key (thread=), so a dual core session never meets a single
+  // core one.
+  f(Config::MAIN_CPU_THREAD, SessionDualCore() != 0);
+  f(Config::MAIN_SYNC_GPU, SessionDualCore() == 2);
+  // Dual core needs the deterministic GPU thread to compute the same on every machine.
+  f(Config::MAIN_GPU_DETERMINISM_MODE,
+    std::string(SessionDualCore() != 0 ? "fake-completion" : "auto"));
   f(Config::MAIN_CPU_CORE, TestCpuCore().value_or(PowerPC::DefaultCPUCore()));
   f(Config::MAIN_OVERCLOCK_ENABLE, false);
   f(Config::MAIN_OVERCLOCK, 1.0f);
@@ -537,12 +544,37 @@ std::optional<u32> TestFxcFlags()
   return static_cast<u32>(std::strtoul(value.c_str(), nullptr, 16));
 }
 
+int TestDualCore()
+{
+  const std::string value = GetEnv("ORCA_TEST_DUAL_CORE");
+  if (!SessionActive() || value.empty())
+    return 0;
+  return value == "sync" ? 2 : value == "1" ? 1 : 0;
+}
+
+int SessionDualCore()
+{
+  if (SessionActive() && !GetEnv("ORCA_TEST_DUAL_CORE").empty())
+    return TestDualCore();
+#ifdef ORCA_STAGING_TRIALS
+  static const int dual = [] {
+    const bool on = GetEnv("YG_DUAL_CORE") != "0";
+    NOTICE_LOG_FMT(CORE, "Orca: sessions run {} (staging build)",
+                   on ? "dual core" : "single core (YG_DUAL_CORE=0)");
+    return on ? 1 : 0;
+  }();
+  return dual;
+#else
+  return 0;
+#endif
+}
+
 bool TestOverridesActive()
 {
   return TestPads() != 0 || TestSkipRender() || TestNetDelayMs().has_value() ||
          TestBlackoutConfig().has_value() ||
          TestSnapshotEvery() != 0 || TestFullSnapshots() || TestNoAfp() ||
-         TestCpuCore().has_value() || !TestGateSpec().empty() || !TestQueueSpec().empty() ||
+         TestCpuCore().has_value() || TestDualCore() != 0 || !TestGateSpec().empty() || !TestQueueSpec().empty() ||
          !TestCharOrderSpec().empty() || !TestQueuePickSpec().empty();
 }
 

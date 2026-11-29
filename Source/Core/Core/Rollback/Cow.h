@@ -103,6 +103,8 @@ enum class ChecksumProgress
 ChecksumProgress TakeChecksum(u64 id, ChecksumResult* result);
 // Tests: pages per worker batch (0: the default), and a call on the worker between batches.
 void SetChecksumBatchForTest(std::size_t pages, std::function<void()> between_batches);
+// Tests: granule saves on or off (YG_COW_GRANULES=1 sets the default). Only while disarmed.
+void SetGranuleSavesForTest(bool on);
 
 // Called first by the fault handlers. True if `address` is a protected page of tracked RAM; the
 // page is then saved and made writable so the faulting write can be retried.
@@ -120,8 +122,11 @@ void StopTracking();
 struct Counters
 {
   u64 faults = 0;
+  u64 fault_ns = 0;  // in the handler, after the OS delivered the fault (rig trace)
   u64 pages_recorded = 0;  // saved by faults
-  u64 pages_copied = 0;    // hot pages copied up front
+  u64 pages_copied = 0;    // hot pages copied up front (with granule saves: shadows made)
+  u64 pages_diffed = 0;    // shadowed pages compared with their shadows (granule saves)
+  u64 granules_logged = 0;  // granules those comparisons logged
   u64 pages_reprotected = 0;
   u64 remaps = 0;  // mapping changes while armed
 };

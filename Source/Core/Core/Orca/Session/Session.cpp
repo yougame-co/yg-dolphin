@@ -1871,7 +1871,12 @@ bool Session::NeedsSnapshot(int frame) const
   // A rollback only targets a frame that ran on a guess, which is past the newest confirmed one, so
   // the state at the start of a confirmed frame is never loaded.
   if (frame <= ConfirmedFrame())
-    return false;
+  {
+    if (m_config.confirmed_snapshot_every <= 0)
+      return false;
+    const auto newer = m_saved.lower_bound(frame);
+    return newer == m_saved.begin() || frame - *std::prev(newer) >= m_config.confirmed_snapshot_every;
+  }
   // Save a predicted frame once it is k frames past the newest snapshot of this history. Any
   // rollback target ran predicted, so it was saved or has a snapshot less than k frames before it
   // that is still there (only a rollback to an earlier frame drops it, and that re-runs the target

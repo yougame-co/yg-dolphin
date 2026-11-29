@@ -677,6 +677,18 @@ Orca::Net::Config SessionConfig()
   }();
   config.fine_time_sync = fine;
 #endif
+  // Saving a confirmed frame every frame keeps each save small (only what one frame wrote). Local
+  // only, like the snapshot spacing. Staging builds try it, where YG_CONFIRMED_SAVE_EVERY=0 turns
+  // it off (Cow.cpp then keeps the release page heat too).
+#ifdef ORCA_STAGING_TRIALS
+  static const int confirmed_every = [] {
+    const bool on = Orca::GetEnv("YG_CONFIRMED_SAVE_EVERY") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Per-frame saves {} (staging build)",
+                   on ? "on" : "off (YG_CONFIRMED_SAVE_EVERY=0)");
+    return on ? 1 : 0;
+  }();
+  config.confirmed_snapshot_every = confirmed_every;
+#endif
   return config;
 }
 
