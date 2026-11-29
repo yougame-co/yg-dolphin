@@ -77,6 +77,11 @@ public:
   // RamChecksum of the snapshot taken at `frame`, or nullopt if it is not in the ring. With
   // `blocks`, also fills its RAM_BLOCK_SIZE block map (see RamChecksum below).
   std::optional<u64> RamChecksum(s64 frame, std::vector<u16>* blocks = nullptr) const;
+  // The same, hashed on a worker thread for a copy-on-write snapshot (Cow::StartChecksum): the
+  // first call for `frame` starts it and returns nullopt, later calls return nullopt until it is
+  // done, then the checksum (and block map) once. Other snapshots, or when no worker can start,
+  // are hashed at once as RamChecksum.
+  std::optional<u64> RamChecksumAsync(s64 frame, std::vector<u16>* blocks);
 
   // The non-RAM state from the most recent Save, for hashing and diagnostics.
   std::span<const u8> LastState() const;
@@ -116,6 +121,9 @@ private:
   std::size_t m_next = 0;
   std::size_t m_last = 0;
   std::optional<bool> m_cow;
+  // The worker checksum in flight (RamChecksumAsync): its snapshot and frame (0, -1: none).
+  u64 m_checksum_cow_id = 0;
+  s64 m_checksum_frame = -1;
 };
 
 // XXH3 of MEM1 then MEM2: the checksum players compare to detect a desync. With `blocks`, the same

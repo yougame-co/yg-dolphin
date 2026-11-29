@@ -76,11 +76,33 @@ bool Has(u64 id);
 // Newer snapshots are dropped and `id` becomes the newest, with an empty log. False if `id` is
 // not held.
 bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed);
-// Forgets snapshot `id`; its saved pages merge into the next older snapshot's log.
+// Forgets snapshot `id`; its saved pages merge into the next older snapshot's log. While a worker
+// checksum hashes `id`, the drop waits until it ends.
 void Drop(u64 id);
 // RamChecksum (Rollback.h) of RAM as it was at snapshot `id`, rebuilt from live RAM and the logs.
 // With `blocks`, also its block map, the same as RamChecksum's.
 std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks = nullptr);
+
+// The same checksum and block map, hashed on a worker thread so the caller's frame doesn't pay
+// for all of RAM. The worker takes the lock for one batch of pages at a time, so writes, restores
+// and drops can land between batches; each batch reads each page as it was at `id` then. False
+// if `id` is not held or another worker checksum is running.
+bool StartChecksum(u64 id);
+struct ChecksumResult
+{
+  u64 hash = 0;
+  std::vector<u16> blocks;
+};
+enum class ChecksumProgress
+{
+  None,     // no worker checksum of `id` started (or its result was already taken)
+  Running,  // not done yet
+  Done,     // *result filled, handed out once
+  Abandoned,  // `id` was rewound away or tracking stopped before the worker finished
+};
+ChecksumProgress TakeChecksum(u64 id, ChecksumResult* result);
+// Tests: pages per worker batch (0: the default), and a call on the worker between batches.
+void SetChecksumBatchForTest(std::size_t pages, std::function<void()> between_batches);
 
 // Called first by the fault handlers. True if `address` is a protected page of tracked RAM; the
 // page is then saved and made writable so the faulting write can be retried.

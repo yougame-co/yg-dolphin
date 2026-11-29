@@ -278,6 +278,10 @@ void SnapshotRing::Reset(Core::System& system)
   Cow::Disarm(this);
   m_cow.reset();
   m_next = 0;
+  // A worker checksum still running is abandoned with the snapshots; a later session's frame of
+  // the same number must not take its result.
+  m_checksum_cow_id = 0;
+  m_checksum_frame = -1;
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
     nand->JournalStop();
 }
@@ -501,6 +505,35 @@ std::optional<u64> SnapshotRing::RamChecksum(s64 frame, std::vector<u16>* blocks
   if (slot->cow_id != 0)
     return Cow::Checksum(slot->cow_id, blocks);
   return Rollback::RamChecksum(slot->mem1, slot->mem2, blocks);
+}
+
+std::optional<u64> SnapshotRing::RamChecksumAsync(s64 frame, std::vector<u16>* blocks)
+{
+  if (m_checksum_cow_id != 0)
+  {
+    Cow::ChecksumResult result;
+    const Cow::ChecksumProgress progress = Cow::TakeChecksum(m_checksum_cow_id, &result);
+    if (progress == Cow::ChecksumProgress::Running)
+      return std::nullopt;
+    const s64 hashed = m_checksum_frame;
+    m_checksum_cow_id = 0;
+    m_checksum_frame = -1;
+    if (progress == Cow::ChecksumProgress::Done && hashed == frame)
+    {
+      if (blocks)
+        *blocks = std::move(result.blocks);
+      return result.hash;
+    }
+    // Abandoned, or another frame's: start over for this one.
+  }
+  const Slot* slot = Find(frame);
+  if (!slot || slot->state_size == 0)
+    return std::nullopt;
+  if (slot->cow_id == 0 || !Cow::StartChecksum(slot->cow_id))
+    return RamChecksum(frame, blocks);
+  m_checksum_cow_id = slot->cow_id;
+  m_checksum_frame = frame;
+  return std::nullopt;
 }
 
 std::span<const u8> SnapshotRing::LastState() const

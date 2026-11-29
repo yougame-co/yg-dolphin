@@ -9,6 +9,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <system_error>
+#include <thread>
 
 #include <xxh3.h>
 
@@ -39,6 +41,9 @@ constexpr std::size_t MAX_VIEWS = 64;
 constexpr std::size_t MAX_ACCESS = 64;
 // Spare page buffers kept ready at each snapshot so a fault rarely allocates.
 constexpr std::size_t RESERVE_PAGES = 512;
+// A worker checksum holds the lock for this much RAM at a time: a fault on the CPU thread waits
+// at most one batch's hashing (a few tens of microseconds), not the whole of RAM's.
+constexpr std::size_t CHECKSUM_BATCH_BYTES = 128 * 1024;
 
 // Hot pages. A fault costs far more than a page copy (~12 us vs under 1 us for 16 KB on Apple
 // Silicon), and games write mostly the same pages every frame. So a recently written page stays
@@ -80,6 +85,15 @@ struct Tracker
   Counters counters;
   // Ids stay unique across arms, so a stale id never names another ring's snapshot.
   u64 next_id = 1;
+  // The worker checksum (StartChecksum): the snapshot it hashes (0: none running), whether that
+  // snapshot was dropped meanwhile, and the last finished one's result until taken.
+  u64 job_id = 0;
+  bool job_drop_pending = false;
+  u64 done_id = 0;
+  bool done_ok = false;
+  ChecksumResult done;
+  std::size_t test_batch_pages = 0;
+  std::function<void()> test_between_batches;
 };
 
 // Never destroyed: a fault or a static destructor may still use it at exit.
@@ -442,6 +456,12 @@ void Drop(u64 id)
 {
   Tracker& t = T();
   std::lock_guard lock(t.lock);
+  // The worker still needs it: it drops it when done.
+  if (id != 0 && id == t.job_id)
+  {
+    t.job_drop_pending = true;
+    return;
+  }
   if (t.log)
     t.log->Drop(id);
 }
@@ -511,6 +531,141 @@ std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks)
   const u64 hash = XXH3_64bits_digest(state);
   XXH3_freeState(state);
   return hash;
+}
+
+namespace
+{
+// One batch of the worker checksum: pages [*page, end) of area *area, as they were at snapshot
+// `id`, into both hashes in Checksum's order. Under the lock: no write, restore or drop lands
+// mid-batch, and a page without a pre-image in a log at or after `id` is read-only everywhere,
+// so its live bytes are its bytes at `id`. False if `id` is gone.
+bool HashBatch(Tracker& t, u64 id, std::size_t* area, std::size_t* page, XXH3_state_t* state,
+               XXH3_state_t* block_state, std::vector<u16>* blocks, bool* finished)
+{
+  if (!t.log || !t.log->Has(id))
+    return false;
+  if (*area >= t.areas.size())
+  {
+    *finished = true;
+    return true;
+  }
+  const std::size_t batch = t.test_batch_pages > 0 ?
+                                t.test_batch_pages :
+                                std::max<std::size_t>(1, CHECKSUM_BATCH_BYTES / t.page_size);
+  const std::size_t first = t.area_first_page[*area];
+  const std::size_t count = t.areas[*area].size / t.page_size;
+  const std::size_t begin = *page;
+  const std::size_t end = std::min(count, begin + batch);
+  std::vector<const u8*> pre_images(end - begin, nullptr);
+  t.log->ForEachPreImage(id, [&](std::size_t p, const u8* data) {
+    if (p >= first + begin && p < first + end)
+      pre_images[p - first - begin] = data;
+  });
+  const std::size_t pages_per_block = std::max<std::size_t>(1, RAM_BLOCK_SIZE / t.page_size);
+  for (std::size_t i = begin; i < end; ++i)
+  {
+    const u8* const pre_image = pre_images[i - begin];
+    const u8* const data = pre_image ? pre_image : t.areas[*area].alias + i * t.page_size;
+    if (i % pages_per_block == 0)
+      XXH3_64bits_reset(block_state);
+    XXH3_64bits_update(state, data, t.page_size);
+    XXH3_64bits_update(block_state, data, t.page_size);
+    if (i % pages_per_block == pages_per_block - 1 || i == count - 1)
+      blocks->push_back(static_cast<u16>(XXH3_64bits_digest(block_state)));
+  }
+  *page = end;
+  if (end == count)
+  {
+    ++*area;
+    *page = 0;
+  }
+  return true;
+}
+
+void ChecksumWorker(u64 id)
+{
+  Tracker& t = T();
+  XXH3_state_t* const state = XXH3_createState();
+  XXH3_state_t* const block_state = XXH3_createState();
+  XXH3_64bits_reset(state);
+  std::vector<u16> blocks;
+  std::size_t area = 0;
+  std::size_t page = 0;
+  bool ok = true;
+  bool finished = false;
+  std::function<void()> between;
+  while (ok && !finished)
+  {
+    {
+      std::lock_guard lock(t.lock);
+      ok = HashBatch(t, id, &area, &page, state, block_state, &blocks, &finished);
+      between = t.test_between_batches;
+    }
+    if (between && ok && !finished)
+      between();
+  }
+  const u64 hash = XXH3_64bits_digest(state);
+  XXH3_freeState(block_state);
+  XXH3_freeState(state);
+
+  std::lock_guard lock(t.lock);
+  if (t.job_drop_pending && t.log && t.log->Has(id))
+    t.log->Drop(id);
+  t.job_id = 0;
+  t.job_drop_pending = false;
+  t.done_id = id;
+  t.done_ok = ok;
+  t.done.hash = ok ? hash : 0;
+  t.done.blocks = ok ? std::move(blocks) : std::vector<u16>{};
+}
+}  // namespace
+
+bool StartChecksum(u64 id)
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  if (id == 0 || t.job_id != 0 || !t.log || !t.log->Has(id))
+    return false;
+  t.job_id = id;
+  t.job_drop_pending = false;
+  if (t.done_id == id)
+    t.done_id = 0;
+  // Detached: it touches only the tracker, which is never destroyed, and stops at its next batch
+  // once `id` is gone.
+  try
+  {
+    std::thread(ChecksumWorker, id).detach();
+  }
+  catch (const std::system_error&)
+  {
+    t.job_id = 0;
+    return false;
+  }
+  return true;
+}
+
+ChecksumProgress TakeChecksum(u64 id, ChecksumResult* result)
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  if (id != 0 && t.job_id == id)
+    return ChecksumProgress::Running;
+  if (id == 0 || t.done_id != id)
+    return ChecksumProgress::None;
+  t.done_id = 0;
+  if (!t.done_ok)
+    return ChecksumProgress::Abandoned;
+  *result = std::move(t.done);
+  t.done = {};
+  return ChecksumProgress::Done;
+}
+
+void SetChecksumBatchForTest(std::size_t pages, std::function<void()> between_batches)
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  t.test_batch_pages = pages;
+  t.test_between_batches = std::move(between_batches);
 }
 
 bool HandleFault(uintptr_t address)
