@@ -1365,9 +1365,10 @@ Sessions force or allow (`Orca/Profile.cpp`, `Source/Core/VideoCommon/ShaderCach
   doesn't draw a new effect through an ubershader stand-in the driver builds at its first draw (a
   GPU stall of 30 ms to a third of a second at the next save or present). Read only: the player's
   own file records only what the list lacks. Not used for mods; `ORCA_SHADER_SEED=0` turns it off.
-  Project+ 3.2.1b ships one (`PPLUS321.uidcache`, 238 pipelines from five recorded match blocks;
-  remake it from recorded matches' `Cache/<game>.uidcache` files, merged record by record, when the
-  pipeline UID format or the shader generators change).
+  `Tools/orca/record-seeds.py --lists uidcache` records each game's list from its scripted match on
+  a fresh user folder (with a real backend: Null compiles no pipelines) and writes it there; run it
+  when the pipeline UID format or the shader generators change. Lists are recorded only by us: a
+  mod can't ship one, since its records go straight into the host's shader generators.
 - **EFB copy pipelines before the first frame:** no Dolphin cache or ubershader covers them, so Orca
   keeps their UIDs in `Cache/<game>.efbcopy.uidcache`.
 - **A limit on the wait:** 60 s, or the app's `ORCA_SHADER_WAIT_S`. While it waits Orca prints
@@ -1411,8 +1412,8 @@ M4) and ~4,100 more when the second fighter enters during the countdown.
 - **A shipped list for players without one** (`Data/Sys/Orca/RSBE01.jitwarm`, `PPLUS32.jitwarm`):
   used only when the player's own file is missing, then replaced by it. Re-record both after a change
   to the games' patches, scene detection or how the JIT splits blocks: run the reference inputs
-  (`bf-two-new.txt`, `pplus-1v1.txt`) with `ORCA_JITWARM_SEED=0 YG_SCENES=1` on a fresh user folder
-  and copy `Cache/*.jitwarm` into `Data/Sys/Orca`. ARM64 and x86-64 record the same lists.
+  (`bf-two-new.txt`, `pplus-1v1.txt`) on a fresh user folder with `Tools/orca/record-seeds.py
+  --lists jitwarm`, which writes them into `Data/Sys/Orca`. ARM64 and x86-64 record the same lists.
 - **JIT tables grow early:** Jit64's backpatch map rehashes inside a compile as it doubles (up to
   26 ms), so `JitBase::ReserveForBlocks` makes room at the match's first frame.
 - **Why it can't change the game.** A block compiled early is the block the game's first run would
