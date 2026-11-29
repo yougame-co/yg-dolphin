@@ -8,7 +8,7 @@
 #   python3 Tools/orca/record-seeds.py --engine <Orca or DolphinNoGUI> --disc <Brawl rev 2>
 #       [--launcher <Project+ Netplay Launcher.dol, sd.raw beside it>] [--backend D3D11]
 #       [--platform win32] [--games RSBE01,PPLUS32,PPLUS321] [--lists jitwarm,uidcache]
-#       [--out Data/Sys/Orca]
+#       [--out Data/Sys/Orca] [--merge]
 #
 # The pipeline list needs a real video backend (Null compiles no pipelines, so it records none): D3D11
 # or Vulkan on Windows, Metal or Vulkan on macOS. The JIT list is recorded with Null, as before. A
@@ -17,6 +17,11 @@
 # Run it for an Orca release when the games' patches, the scene detection, how the JIT splits blocks,
 # the pipeline UID format (GX_PIPELINE_UID_VERSION) or the shader generators changed. A game whose
 # record failed keeps its old list; the run exits non-zero.
+#
+# --merge adds a new pipeline recording to the list already in --out instead of replacing it, when
+# both have the same UID version: one scripted match covers fewer stages and characters than several
+# recorded blocks, so a re-record would otherwise drop pipelines the old list had. A UID version
+# change starts the list over.
 import argparse
 import os
 import re
@@ -29,6 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PUID_MAGIC = 0x44495550
+PUID_RECORD = 636  # sizeof(SerializedGXPipelineUid) at GX_PIPELINE_UID_VERSION 9
 
 # What each game plays. The JIT list covers the match start, so it stops soon after the stage shows;
 # the pipeline list plays the whole match and its results screen.
@@ -54,7 +60,22 @@ def check_uidcache(path, version):
     magic, ver = struct.unpack("<II", data[:8])
     if magic != PUID_MAGIC or ver != version:
         return f"{path.name}: header {magic:#x} version {ver}, expected PUID version {version}"
+    if (len(data) - 8) % PUID_RECORD:
+        return f"{path.name}: {len(data) - 8} bytes of records is not a whole number of {PUID_RECORD}"
     return None
+
+
+def merge_uidcache(old, new, dest, version):
+    """Writes to dest the old list's records then the new ones it lacks; returns (old, added)."""
+    def records(data):
+        body = data[8:]
+        return [body[i:i + PUID_RECORD] for i in range(0, len(body), PUID_RECORD)]
+    old_data, new_data = old.read_bytes(), new.read_bytes()
+    kept = records(old_data)
+    seen = set(kept)
+    added = [r for r in records(new_data) if r not in seen and not seen.add(r)]
+    dest.write_bytes(new_data[:8] + b"".join(kept + added))
+    return len(kept), len(added)
 
 
 def record(args, game, kind, version):
@@ -118,6 +139,8 @@ def main():
     ap.add_argument("--games", default="RSBE01,PPLUS32,PPLUS321")
     ap.add_argument("--lists", default="jitwarm,uidcache")
     ap.add_argument("--out", type=Path, default=ROOT / "Data/Sys/Orca")
+    ap.add_argument("--merge", action="store_true",
+                    help="add new pipelines to the list in --out instead of replacing it")
     ap.add_argument("--logs", type=Path, default=Path(tempfile.gettempdir()) / "orca-seed-logs")
     args = ap.parse_args()
     if args.backend == "Null" and "uidcache" in args.lists:
@@ -138,10 +161,16 @@ def main():
                 continue
             src, user = got
             dest = args.out / f"{game}.{kind}"
-            shutil.copyfile(src, dest)
+            note = ""
+            if (kind == "uidcache" and args.merge and dest.exists()
+                    and not check_uidcache(dest, version)):
+                kept, added = merge_uidcache(dest, src, dest, version)
+                note = f", merged: {kept} kept, {added} added"
+            else:
+                shutil.copyfile(src, dest)
             size = dest.stat().st_size
             print(f"{dest}: {size} bytes" +
-                  (f" ({(size - 8)} bytes of pipeline records)" if kind == "uidcache" else ""))
+                  (f" ({(size - 8) // PUID_RECORD} pipelines{note})" if kind == "uidcache" else ""))
             shutil.rmtree(user, ignore_errors=True)
     if failed:
         sys.exit(f"{len(failed)} list(s) not recorded; logs in {args.logs}")

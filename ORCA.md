@@ -1367,8 +1367,12 @@ Sessions force or allow (`Orca/Profile.cpp`, `Source/Core/VideoCommon/ShaderCach
   own file records only what the list lacks. Not used for mods; `ORCA_SHADER_SEED=0` turns it off.
   `Tools/orca/record-seeds.py --lists uidcache` records each game's list from its scripted match on
   a fresh user folder (with a real backend: Null compiles no pipelines) and writes it there; run it
-  when the pipeline UID format or the shader generators change. Lists are recorded only by us: a
-  mod can't ship one, since its records go straight into the host's shader generators.
+  when the pipeline UID format or the shader generators change, with `--merge` so a re-record adds
+  to the list instead of dropping what earlier recordings covered (one scripted match sees fewer
+  stages and characters). Lists are recorded only by us: a mod can't ship one, since its records go
+  straight into the host's shader generators. A mod's list is to be recorded the same way by
+  YouGame's check runner from its `orca/test` inputs and served signed to the host
+  (ORCA_MODS.md section 7 in the YouGame repo); the creator uploads nothing. Until then mods run without one.
 - **EFB copy pipelines before the first frame:** no Dolphin cache or ubershader covers them, so Orca
   keeps their UIDs in `Cache/<game>.efbcopy.uidcache`.
 - **A limit on the wait:** 60 s, or the app's `ORCA_SHADER_WAIT_S`. While it waits Orca prints
