@@ -640,7 +640,14 @@ the live build.
   re-run frames draw nothing.
 - **Window:** 7 frames of rollback, 3 frames of input delay by default, fixed
   ([Input delay](#input-delay)). Peers exchange a checksum every 60 frames; a mismatch is a desync,
-  which unplugs the friend rather than letting the games drift.
+  which unplugs the friend rather than letting the games drift. The hash reads that frame's
+  copy-on-write snapshot on a worker thread (`Cow::StartChecksum`), so the frame that asks doesn't
+  pay for all of RAM; `YG_COW_SYNC_CHECKSUM=1` hashes in the frame as before.
+- **Time sync.** Over each 30-frame window a player that is ahead on average by more than one frame
+  waits one frame. Fine time sync (staging builds only, `ORCA_FINE_TIME_SYNC`) also gives back a
+  lead between 0.1 and 1 frame, by stretching each of the next 30 frames by under 0.6 ms on the
+  throttle. It paces this machine only and changes nothing on the wire. `YG_TIMESYNC_FINE=0` turns
+  it off in a staging build, for a comparison.
 - **Ports.** Online, SI is forced to four GameCube pads, and a port without a player reports no
   controller (bit `0x80` of byte 0, `UNPLUGGED_PAD`). Pads travel as 8 bytes (`PadCodec.h`).
 - **Inputs read where the game reads them.** `Rollback::InputOverride` supplies each poll; the

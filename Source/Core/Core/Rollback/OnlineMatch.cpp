@@ -667,6 +667,16 @@ Orca::Net::Config SessionConfig()
   config.snapshot_every = Orca::TestSnapshotEvery();
   // So is the input delay.
   config.fixed_delay = ChosenDelay();
+  // Fine time sync paces this machine only. Staging builds try it (ORCA_FINE_TIME_SYNC), where
+  // YG_TIMESYNC_FINE=0 turns it off for a comparison; a release build never has it.
+#ifdef ORCA_FINE_TIME_SYNC
+  static const bool fine = [] {
+    const bool on = Orca::GetEnv("YG_TIMESYNC_FINE") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Fine time sync {} (staging build)", on ? "on" : "off (YG_TIMESYNC_FINE=0)");
+    return on;
+  }();
+  config.fine_time_sync = fine;
+#endif
   return config;
 }
 

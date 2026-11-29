@@ -991,6 +991,22 @@ if(ORCA_BO_LIVE)
   target_compile_definitions(core PUBLIC ORCA_BO_LIVE)
   message(WARNING "Orca: the Brawl Online sign-in talks to the real Brawl Online servers (ORCA_BO_LIVE)")
 endif()
+# Fine time sync in online matches (Rollback/OnlineMatch.cpp SessionConfig): on in staging builds,
+# to be tried there before any release; a packaging or pinned release key without
+# ORCA_STAGING_BUILD=1 refuses it.
+option(ORCA_FINE_TIME_SYNC "Online matches give back a lead under one frame (staging only)" OFF)
+if("$ENV{ORCA_STAGING_BUILD}" STREQUAL "1")
+  set(ORCA_FINE_TIME_SYNC ON)
+endif()
+if(ORCA_FINE_TIME_SYNC)
+  if(NOT "$ENV{ORCA_STAGING_BUILD}" STREQUAL "1" AND
+     (ORCA_MACOS_BUNDLE OR NOT "${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL ""))
+    message(FATAL_ERROR "ORCA_FINE_TIME_SYNC=ON is for staging builds (ORCA_STAGING_BUILD=1) only")
+  endif()
+  set_property(SOURCE Rollback/OnlineMatch.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               ORCA_FINE_TIME_SYNC)
+  message(STATUS "Orca: fine time sync is on in online matches (staging)")
+endif()
 # The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
 if(WIN32)
   target_link_libraries(core PRIVATE bcrypt psapi advapi32)
