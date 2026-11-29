@@ -9,7 +9,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <system_error>
 #include <thread>
 
 #include <xxh3.h>
@@ -631,16 +630,9 @@ bool StartChecksum(u64 id)
   if (t.done_id == id)
     t.done_id = 0;
   // Detached: it touches only the tracker, which is never destroyed, and stops at its next batch
-  // once `id` is gone.
-  try
-  {
-    std::thread(ChecksumWorker, id).detach();
-  }
-  catch (const std::system_error&)
-  {
-    t.job_id = 0;
-    return false;
-  }
+  // once `id` is gone. Non-MSVC builds have -fno-exceptions, so a failed thread start aborts, as
+  // it does for Dolphin's other threads.
+  std::thread(ChecksumWorker, id).detach();
   return true;
 }
 
