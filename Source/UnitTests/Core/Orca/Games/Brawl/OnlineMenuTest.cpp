@@ -2800,10 +2800,12 @@ TEST(OrcaOnlineMenuLobby, AFriendHomeOnThePicksCharacterSelectTakesThePickToo)
   EXPECT_FALSE(AnnounceHomePick(true, false, false));
   // Never twice: not with a queue or search already under way.
   EXPECT_FALSE(AnnounceHomePick(true, true, true));
-  // The pick a character select was opened for: Casual (30) and Ranked (31) only.
+  // The pick a character select was opened for: Casual (30, and Brawl Online's Casual row 32)
+  // and Ranked (31) only. Brawl Online's With Friends row (33) is a room, not a queue.
   EXPECT_EQ(QueuePickForCssCode(30), OnlinePick::Casual);
+  EXPECT_EQ(QueuePickForCssCode(32), OnlinePick::Casual);
   EXPECT_EQ(QueuePickForCssCode(31), OnlinePick::Ranked);
-  for (const u32 code : {0u, 24u, 25u, 26u, 27u, 28u, 29u, 32u, 0xCCCCCCCCu})
+  for (const u32 code : {0u, 24u, 25u, 26u, 27u, 28u, 29u, 33u, 0xCCCCCCCCu})
   {
     SCOPED_TRACE(code);
     EXPECT_FALSE(QueuePickForCssCode(code));
