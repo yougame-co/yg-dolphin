@@ -119,7 +119,7 @@ if [ -n "$VERSION" ]; then
     "refs/tags/$TAG" >/dev/null 2>&1 ||
     echo "orca-package: WARNING: $TAG is not public yet at $PUBLIC" >&2
 else
-  VERSION=0.3.1001
+  VERSION=0.3.1002
   SOURCE="not published (a development build)"
 fi
 
