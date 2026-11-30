@@ -58,18 +58,21 @@ int EnvHeat(const char* name, int fallback)
   const char* value = std::getenv(name);
   return value && *value ? std::clamp(std::atoi(value), 0, 255) : fallback;
 }
-// Staging builds save every frame (OnlineMatch.cpp SessionConfig), where a page left unwritten for
-// three snapshots is better protected again; YG_CONFIRMED_SAVE_EVERY=0 there keeps the release heat.
+// Staging builds save every frame (OnlineMatch.cpp SessionConfig). A page there stays hot for 64
+// snapshots after its last change: games rewrite many pages every few frames, and with a shorter
+// heat each such page faults again on every rewrite, while keeping it hot costs only a compare per
+// snapshot (shared across helper threads, below). YG_CONFIRMED_SAVE_EVERY=0 there keeps the release
+// heat.
 #ifdef ORCA_STAGING_TRIALS
-const bool SHORT_HEAT = [] {
+const bool PER_FRAME_SAVES = [] {
   const char* value = std::getenv("YG_CONFIRMED_SAVE_EVERY");
   return !(value && value[0] == '0');
 }();
 #else
-const bool SHORT_HEAT = false;
+const bool PER_FRAME_SAVES = false;
 #endif
-const u8 HEAT_AFTER_FAULT = static_cast<u8>(EnvHeat("YG_COW_FAULT_HEAT", SHORT_HEAT ? 3 : 64));
-const u8 HEAT_WHILE_CHANGING = static_cast<u8>(EnvHeat("YG_COW_HEAT", SHORT_HEAT ? 3 : 255));
+const u8 HEAT_AFTER_FAULT = static_cast<u8>(EnvHeat("YG_COW_FAULT_HEAT", 64));
+const u8 HEAT_WHILE_CHANGING = static_cast<u8>(EnvHeat("YG_COW_HEAT", PER_FRAME_SAVES ? 64 : 255));
 
 // Granule saves (YG_COW_GRANULES=1). A hot page keeps a shadow copy of what it held at the newest
 // snapshot instead of a whole-page copy in the log. Each snapshot compares the page with its shadow
@@ -170,9 +173,42 @@ struct ViewInfo
   std::size_t first_page;
 };
 
+// The tracker's lock. The worker checksum takes it once per batch, hundreds of times per checksum,
+// and a plain mutex may hand it straight back to the worker while a fault or a host write (the
+// video thread's EFB and XFB copies) waits, for up to a whole checksum. Every other caller counts
+// itself while it waits, and the worker takes the lock only while none is waiting.
+class TrackerLock
+{
+public:
+  void lock()
+  {
+    m_waiting.fetch_add(1, std::memory_order_relaxed);
+    m_mutex.lock();
+    m_waiting.fetch_sub(1, std::memory_order_relaxed);
+  }
+  void unlock() { m_mutex.unlock(); }
+  // For the worker checksum.
+  void LockBehindOthers()
+  {
+    while (true)
+    {
+      while (m_waiting.load(std::memory_order_acquire) > 0)
+        std::this_thread::yield();
+      m_mutex.lock();
+      if (m_waiting.load(std::memory_order_acquire) == 0)
+        return;
+      m_mutex.unlock();
+    }
+  }
+
+private:
+  std::mutex m_mutex;
+  std::atomic<int> m_waiting{0};
+};
+
 struct Tracker
 {
-  std::mutex lock;
+  TrackerLock lock;
   const void* owner = nullptr;
   std::size_t page_size = 0;
   std::vector<Area> areas;
@@ -919,7 +955,8 @@ void ChecksumWorker(u64 id)
   while (ok && !finished)
   {
     {
-      std::lock_guard lock(t.lock);
+      t.lock.LockBehindOthers();
+      std::lock_guard lock(t.lock, std::adopt_lock);
       ok = HashBatch(t, id, &area, &page, state, block_state, &blocks, &finished);
       between = t.test_between_batches;
     }
@@ -930,7 +967,8 @@ void ChecksumWorker(u64 id)
   XXH3_freeState(block_state);
   XXH3_freeState(state);
 
-  std::lock_guard lock(t.lock);
+  t.lock.LockBehindOthers();
+  std::lock_guard lock(t.lock, std::adopt_lock);
   if (t.job_drop_pending && t.log && t.log->Has(id))
     t.log->Drop(id);
   t.job_id = 0;

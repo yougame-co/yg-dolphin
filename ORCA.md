@@ -642,7 +642,9 @@ the live build.
   ([Input delay](#input-delay)). Peers exchange a checksum every 60 frames; a mismatch is a desync,
   which unplugs the friend rather than letting the games drift. The hash reads that frame's
   copy-on-write snapshot on a worker thread (`Cow::StartChecksum`), so the frame that asks doesn't
-  pay for all of RAM; `YG_COW_SYNC_CHECKSUM=1` hashes in the frame as before.
+  pay for all of RAM; `YG_COW_SYNC_CHECKSUM=1` hashes in the frame as before. The worker takes the
+  snapshot tracker's lock one 128 KB batch at a time and only while no fault or host write (the
+  video thread's EFB and XFB copies) is waiting for it, so neither waits behind the whole hash.
 - **Time sync.** Over each 30-frame window a player that is ahead on average by more than one frame
   waits one frame. Fine time sync (staging builds only, `ORCA_FINE_TIME_SYNC`) also gives back a
   lead between 0.1 and 1 frame, by stretching each of the next 30 frames by under 0.6 ms on the
@@ -655,9 +657,14 @@ the live build.
     in the compatibility key (`thread=`), so dual and single core players never meet.
     `YG_DUAL_CORE=0` runs single core.
   - *Per-frame saves.* Online matches also save a confirmed frame every frame
-    (`confirmed_snapshot_every`), so each save copies one frame's writes, not a second's; a page left
-    unwritten for 3 snapshots is protected again (the release heat is 64/255).
-    `YG_CONFIRMED_SAVE_EVERY=0` turns both off.
+    (`confirmed_snapshot_every`), so each save copies one frame's writes, not a second's; a page
+    stays writable for 64 snapshots after its last change (the release heat is 64/255), since games
+    rewrite many pages every few frames and a shorter heat makes each rewrite fault again.
+    `YG_CONFIRMED_SAVE_EVERY=0` turns both off; `YG_COW_HEAT=3 YG_COW_FAULT_HEAT=3` is the old
+    3-snapshot heat. On the pc4 rig, with the checksum worker standing aside, the 64-snapshot heat
+    cuts faults from about 200 to 15 a frame and the slowest 1% of frames from 20-25 ms to 17-18 ms
+    with no added delay and at 60 and 120 ms with 8 ms jitter, on recorded matches the change was
+    not tuned on, with every checksum matching.
   - *Granule saves.* A hot page keeps a shadow of what it held at the newest snapshot; each snapshot
     logs only the 64-byte granules that changed instead of copying the page. `YG_COW_GRANULES=0`
     copies whole pages.
