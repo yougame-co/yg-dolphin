@@ -1792,16 +1792,16 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
   connection window: no save check, no NAND access, no network task. B goes straight back.
   Spectator never shows.
 - **Brawl Online** is the page's Options button (WiiConnect24), relabelled. It opens the With Anyone
-  page with Casual and With Friends rows and prints `orca menu online brawlonline`. The first time on
-  a PC it opens the Brawl Online sign-in screen (`UX/BrawlOnlineSignIn.h`); once a link is saved, it
-  goes straight to the page. Either row goes to the local Versus character select, prints
-  `orca menu online brawlonline casual|friends` and shows a panel over it (`UX/BrawlOnlineEntry.h`)
-  saying the test build sends nothing to Brawl Online; B backs out to the With Anyone page. Nothing
-  searches and no network path exists. Reached this way the page's title reads BRAWL ONLINE and its
+  page with Casual and With Friends rows and prints `orca menu online brawlonline`. Both rows play on
+  YouGame's servers: its Casual is With Anyone's Casual (code 32, the same pick as 30: `orca menu
+  online casual`, the app's queue and the queue's own character select) and its With Friends is the
+  ONLINE page's With Friends (code 33, the same pick as 25: `orca menu online friends`, a YouGame
+  room where friends drop in). No sign-in screen opens: the player's YouGame account is the app's.
+  B backs out to the With Anyone page. Reached this way the page's title reads BRAWL ONLINE and its
   second row WITH FRIENDS (`Games/Brawl/Relabel.h` marks the game's With Anyone title and Team Battle
-  textures; Orca's pack holds the new art), and the rows' descriptions name Brawl Online. Reached
+  textures; Orca's pack holds the new art), and the rows' descriptions name YouGame. Reached
   through With Anyone, the page is unchanged. With Brawl Online highlighted, the ONLINE page says
-  "Play on Brawl Online's servers." instead of the Spectator line. B from its page leaves the
+  "Play online on YouGame's servers." instead of the Spectator line. B from its page leaves the
   ONLINE page's cursor and description on Brawl Online, but no button is drawn lit until the player
   moves the cursor. B out of the character select lands on With Anyone.
 - **With Anyone** shows CASUAL and RANKED. Either goes to the local Versus character select and Orca
@@ -1844,12 +1844,11 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
 
 | stdout | When |
 |---|---|
-| `orca menu online casual` / `ranked` | With Anyone > Casual or Ranked, with the app's `host`. |
+| `orca menu online casual` / `ranked` | With Anyone > Casual or Ranked (or Brawl Online > Casual), with the app's `host`. |
 | `orca menu online casual kept` / `ranked kept` | The same with friends in a host's game, kept because the app can't search that queue now: nothing armed, never a search. Printed again unmarked once the friends are gone. |
 | `orca menu online casual local` / `ranked local` | The same without `host`: nothing searches. |
-| `orca menu online friends` | With Friends. |
+| `orca menu online friends` | With Friends (or Brawl Online > With Friends). |
 | `orca menu online brawlonline` | The Brawl Online page opened (third button of the ONLINE page). |
-| `orca menu online brawlonline casual` / `friends` | Brawl Online > Casual or With Friends. Never searches. |
 | `orca menu cancel` | The player backed out of searching, alone. Once. Also when a friend on the way, or a friends room joined, ends the queue ([Play again](#play-again-after-a-ranked-set)). |
 
 ### Casual or Ranked with friends in the game

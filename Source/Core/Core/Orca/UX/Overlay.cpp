@@ -20,7 +20,6 @@
 
 #include "Common/HookableEvent.h"
 #include "Core/Core.h"
-#include "Core/Orca/UX/BrawlOnlineEntry.h"
 #include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/OrbCombo.h"
@@ -1274,7 +1273,6 @@ void Draw()
 {
   DrawScene();
   DrawDim();
-  BrawlOnlineEntry::Draw();
   BrawlOnlineSignIn::Draw();
 }
 }  // namespace

@@ -22,7 +22,6 @@
 #include "Core/Orca/Games/Brawl/CssTitle.h"
 #include "Core/Orca/Games/Brawl/MatchBlock.h"
 #include "Core/Orca/Engine/GuestMemory.h"
-#include "Core/Orca/UX/BrawlOnlineEntry.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/QueueApp.h"
 #include "Core/Orca/UX/Search.h"
@@ -120,13 +119,12 @@ std::optional<OnlinePick> PickForExitCode(u32 exit_code)
   case 27:
     return OnlinePick::Friends;
   case 30:
+  case 32:
     return OnlinePick::Casual;
   case 31:
     return OnlinePick::Ranked;
-  case 32:
-    return OnlinePick::BrawlOnlineCasual;
   case 33:
-    return OnlinePick::BrawlOnlineFriends;
+    return OnlinePick::Friends;
   default:
     return std::nullopt;
   }
@@ -155,11 +153,6 @@ bool OnBrawlOnlinePage(const GuestMemory& m)
     return false;
   const u32 menu = m.Read32(m.Read32(SCENE_MANAGER) + MANAGER_SCENE);
   return Pointer(m, menu + MENU_PAGE) && m.Read32(menu + MENU_PAGE) == PAGE_WITH_ANYONE;
-}
-
-bool BrawlOnlineRowCode(u32 code)
-{
-  return code == 32 || code == 33;
 }
 
 bool BrawlOnlinePageEdge::Step(bool on_page, bool alone, u64 resyncs)
@@ -281,10 +274,7 @@ void ReadOnlineMenu(const Core::CPUThreadGuard& guard, bool resimulating, bool a
                        std::nullopt;
   const u32 css_code = scene == "scSelctCharacter" ? CssTitle::ReadPick(memory) : 0;
   s_css_pick = QueuePickForCssCode(css_code);
-  BrawlOnlineEntry::SetRow(BrawlOnlineRowCode(css_code) ? PickForExitCode(css_code) :
-                                                          std::nullopt);
-  // The Brawl Online page opening while this game plays alone: the line, then the sign-in screen
-  // the first time on this PC (BrawlOnlinePageEdge).
+  // The Brawl Online page opening while this game plays alone: the line (BrawlOnlinePageEdge).
   static BrawlOnlinePageEdge s_bo_page;
   const bool bo_page = state.where == MenuState::Where::Menu && OnBrawlOnlinePage(memory);
   if (s_bo_page.Step(bo_page, alone, Orca::Events::Resyncs()))
@@ -292,7 +282,6 @@ void ReadOnlineMenu(const Core::CPUThreadGuard& guard, bool resimulating, bool a
     NOTICE_LOG_FMT(ROLLBACK, "Online menu: Brawl Online page: orca menu {}",
                    MenuEventText(OnlinePick::BrawlOnline));
     AnnounceOnlinePick(OnlinePick::BrawlOnline);
-    BrawlOnlineEntry::PageOpened();
   }
   if (const auto pick = s_reader.Boundary(state, false, alone, Orca::Events::Resyncs()))
   {
@@ -302,8 +291,7 @@ void ReadOnlineMenu(const Core::CPUThreadGuard& guard, bool resimulating, bool a
     return;
   }
   // Casual or Ranked picked with friends in this game (or one about to land): the session decides
-  // at this boundary, after the hook. With Friends (and a Brawl Online row) while friends play stays
-  // theirs.
+  // at this boundary, after the hook. With Friends (either page's) while friends play stays theirs.
   if (const auto busy = s_reader.TakeBusyPick(); busy && QueuePick(*busy))
   {
     NOTICE_LOG_FMT(ROLLBACK, "Online menu: exit code {} ({}) while this game isn't alone",

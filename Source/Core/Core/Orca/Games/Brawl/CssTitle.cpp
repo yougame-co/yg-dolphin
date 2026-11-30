@@ -164,11 +164,11 @@ Title Wanted(const GuestMemory& m, int players)
   if (header.present && header.mode == Rules::Mode::Ranked)
     return Title::Ranked;
   const u32 pick = ReadPick(m);
-  if (pick >= 24 && pick <= 27)
+  if ((pick >= 24 && pick <= 27) || pick == 33)
     return Title::Friends;
   if (players >= 2)
     return Title::Friends;
-  if (pick == 30)
+  if (pick == 30 || pick == 32)
     return Title::Casual;
   if (pick == 31)
     return Title::Ranked;

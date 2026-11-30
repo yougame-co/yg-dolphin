@@ -211,9 +211,10 @@ TEST(OrcaCssTitle, ThePickIsReadOnlyFromARunningVersus)
   EXPECT_EQ(ReadPick(CharacterSelect(kBrawl, 25)), 25u);
   EXPECT_EQ(ReadPick(CharacterSelect(kBrawl, 31)), 31u);
   // The heap's fill, a code the back out already used (0), the main menu's other codes.
-  // Brawl Online's rows (32, 33) are kept too (BrawlOnlineEntry's panel).
+  // Brawl Online's rows (32, 33) are kept too: YouGame's Casual and With Friends.
   EXPECT_EQ(ReadPick(CharacterSelect(kBrawl, 33)), 33u);
-  EXPECT_EQ(Wanted(CharacterSelect(kBrawl, 32), 1), Title::Game);
+  EXPECT_EQ(Wanted(CharacterSelect(kBrawl, 32), 1), Title::Casual);
+  EXPECT_EQ(Wanted(CharacterSelect(kBrawl, 33), 1), Title::Friends);
   for (const u32 word : {0xCCCCCCCCu, 0u, 1u, 23u, 34u})
     EXPECT_EQ(ReadPick(CharacterSelect(kBrawl, word)), 0u) << word;
   // Another sequence running (Classic, Special Brawl...): no pick.

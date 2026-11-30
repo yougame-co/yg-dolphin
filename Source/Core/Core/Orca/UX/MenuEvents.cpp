@@ -28,10 +28,6 @@ std::string_view MenuEventText(OnlinePick pick, bool queue)
     return "online friends";
   case OnlinePick::BrawlOnline:
     return "online brawlonline";
-  case OnlinePick::BrawlOnlineCasual:
-    return "online brawlonline casual";
-  case OnlinePick::BrawlOnlineFriends:
-    return "online brawlonline friends";
   }
   return {};
 }
@@ -77,8 +73,6 @@ bool PickSearchable(OnlinePick pick)
     return Orca::Status::Cap("pick-ranked");
   case OnlinePick::Friends:
   case OnlinePick::BrawlOnline:
-  case OnlinePick::BrawlOnlineCasual:
-  case OnlinePick::BrawlOnlineFriends:
     break;
   }
   return false;

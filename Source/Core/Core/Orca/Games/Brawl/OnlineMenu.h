@@ -25,10 +25,11 @@ class CPUThreadGuard;
 // local Versus character select with an exit code: 30 Casual, 31 Ranked, 25 With Friends (24-27:
 // the With Friends codes the game's own Wi-Fi pages use). Its third button, Brawl Online, opens With
 // Anyone's page again, whose two rows then leave with 32 (Brawl Online Casual) and 33 (Brawl Online
-// With Friends): the patch adds 2 while the ONLINE page's cursor is on its third button. This file
-// reads that pick and prints it on stdout ("orca menu online casual local", ...) for the app, and
-// prints "orca menu online brawlonline" when the Brawl Online page opens (UX/BrawlOnlineEntry.h: the
-// sign-in screen the first time on this PC, and the panel on its rows' character select).
+// With Friends): the patch adds 2 while the ONLINE page's cursor is on its third button. Both rows
+// play on YouGame's servers: 32 is Casual (the app's queue) and 33 is With Friends (a YouGame
+// room), the same picks as 30 and 25. This file reads that pick and prints it on stdout ("orca menu
+// online casual local", ...) for the app, and prints "orca menu online brawlonline" when the Brawl
+// Online page opens.
 //
 // Picks are read only on first runs, never on rollback re-runs, and announced only while this game
 // plays alone. A Casual or Ranked pick made while it isn't alone (friends in it or about to land)
@@ -60,8 +61,8 @@ struct MenuState
 
 MenuState ReadMenuState(const GuestMemory& memory);
 
-// The pick an exit code stands for, if any: 24-27 Friends, 30 Casual, 31 Ranked, 32 Brawl Online
-// Casual, 33 Brawl Online With Friends.
+// The pick an exit code stands for, if any: 24-27 Friends, 30 Casual, 31 Ranked, and Brawl Online's
+// rows on YouGame's servers: 32 Casual, 33 Friends.
 std::optional<OnlinePick> PickForExitCode(u32 exit_code);
 
 // Whether muMenuMain's ONLINE page (its proc 3, scene +0x35C + 4 * 3) has its cursor (+0x42) on its
@@ -72,13 +73,10 @@ bool OnlineCursorOnBrawlOnline(const GuestMemory& memory);
 // on With Anyone's page (0x1B) while the ONLINE page's proc (scene +0x35C, proc 3) keeps its cursor
 // (+0x42) on its third button. Reads only.
 bool OnBrawlOnlinePage(const GuestMemory& memory);
-// Whether a main menu exit code is a Brawl Online row's (32, 33). Pure.
-bool BrawlOnlineRowCode(u32 code);
 
 // The Brawl Online page's opening, read once per frame on first runs: true on the frame the page
 // appears (its rising edge) while this game plays alone. In a room every peer's menu follows the
-// host's, so a game that isn't alone never opens the page for its own player: no line, no sign-in
-// screen, and the page already open when the room empties is not a new opening either. After a
+// host's, so a game that isn't alone never opens the page for its own player: no line, and the page already open when the room empties is not a new opening either. After a
 // resync the page's state is read again without an opening.
 class BrawlOnlinePageEdge
 {
@@ -132,15 +130,16 @@ bool MenusScene(std::string_view scene, std::string_view sequence);
 bool OnTheMenus();
 
 // The Casual or Ranked pick the character select read at this boundary was opened for (the main
-// menu's exit code kept in sqVsMelee, CssTitle::ReadPick: 30, 31); nullopt anywhere else. A former
+// menu's exit code kept in sqVsMelee, CssTitle::ReadPick: 30, 31, or Brawl Online's Casual, 32);
+// nullopt anywhere else. A former
 // joiner that comes home there picks it up. First runs, as OnTheMenus. CPU thread.
 std::optional<OnlinePick> CssPick();
 // Whether a Casual or Ranked pick the session couldn't take when it was seen (Rollback/
 // OnlineMatch.cpp TakeLobbyPickNow) still stands: on the way out of the main menu with that pick's
 // exit code, or on the character select it opened. Anywhere else it is stale. CPU thread.
 bool PickStands(OnlinePick pick);
-// The Casual or Ranked pick (30, 31) a main menu exit code stands for; never With Friends or a
-// Brawl Online row (32, 33), which no queue searches. Pure.
+// The Casual or Ranked pick a main menu exit code stands for (30 and Brawl Online's 32 Casual, 31
+// Ranked); never With Friends (24-27, and Brawl Online's 33), which no queue searches. Pure.
 std::optional<OnlinePick> QueuePickForCssCode(u32 code);
 
 // Frame hook: reads the menu and prints "orca menu ...". Reads emulated memory only.

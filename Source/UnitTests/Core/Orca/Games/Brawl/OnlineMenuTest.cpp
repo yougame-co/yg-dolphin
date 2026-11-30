@@ -32,8 +32,6 @@
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/BrawlGame.h"
 #include "Core/Orca/Games/Brawl/OnlineMenu.h"
-#include "Core/Orca/UX/BrawlOnlineEntry.h"
-#include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "VideoCommon/HiresTextures.h"
 
@@ -770,8 +768,8 @@ TEST(OrcaOnlineMenuReader, EachPickIsAnnouncedOnceAsTheMenuLeaves)
                                                {25, OnlinePick::Friends},
                                                {26, OnlinePick::Friends},
                                                {27, OnlinePick::Friends},
-                                               {32, OnlinePick::BrawlOnlineCasual},
-                                               {33, OnlinePick::BrawlOnlineFriends}})
+                                               {32, OnlinePick::Casual},
+                                               {33, OnlinePick::Friends}})
   {
     SCOPED_TRACE(code);
     Feed r;
@@ -791,11 +789,7 @@ TEST(OrcaOnlineMenuReader, EachPickIsAnnouncedOnceAsTheMenuLeaves)
   EXPECT_EQ(MenuEventText(OnlinePick::Ranked), "online ranked local");
   EXPECT_EQ(MenuEventText(OnlinePick::Friends), "online friends");
   for (const bool queue : {false, true})
-  {
     EXPECT_EQ(MenuEventText(OnlinePick::BrawlOnline, queue), "online brawlonline");
-    EXPECT_EQ(MenuEventText(OnlinePick::BrawlOnlineCasual, queue), "online brawlonline casual");
-    EXPECT_EQ(MenuEventText(OnlinePick::BrawlOnlineFriends, queue), "online brawlonline friends");
-  }
 }
 
 TEST(OrcaOnlineMenuReader, PickForExitCodeKnowsEveryOnlineCode)
@@ -804,25 +798,24 @@ TEST(OrcaOnlineMenuReader, PickForExitCodeKnowsEveryOnlineCode)
       {24, OnlinePick::Friends}, {25, OnlinePick::Friends},
       {26, OnlinePick::Friends}, {27, OnlinePick::Friends},
       {30, OnlinePick::Casual},  {31, OnlinePick::Ranked},
-      {32, OnlinePick::BrawlOnlineCasual}, {33, OnlinePick::BrawlOnlineFriends}};
+      // Brawl Online's rows play on YouGame's servers: its Casual is the queue's, its With Friends a
+      // room's.
+      {32, OnlinePick::Casual},  {33, OnlinePick::Friends}};
   for (u32 code = 0; code < 64; ++code)
   {
     SCOPED_TRACE(code);
     const auto it = picks.find(code);
     EXPECT_EQ(PickForExitCode(code),
               it == picks.end() ? std::nullopt : std::optional<OnlinePick>(it->second));
-    // Only Casual and Ranked are a queue's: never With Friends or a Brawl Online row.
-    const bool queue = code == 30 || code == 31;
+    // Only Casual and Ranked are a queue's: never With Friends.
+    const bool queue = code == 30 || code == 31 || code == 32;
     EXPECT_EQ(QueuePickForCssCode(code).has_value(), queue);
-    EXPECT_EQ(BrawlOnlineRowCode(code), code == 32 || code == 33);
   }
   EXPECT_EQ(PickForExitCode(0xFFFFFFFF), std::nullopt);
-  for (const OnlinePick pick :
-       {OnlinePick::Friends, OnlinePick::BrawlOnline, OnlinePick::BrawlOnlineCasual,
-        OnlinePick::BrawlOnlineFriends})
+  for (const OnlinePick pick : {OnlinePick::Friends, OnlinePick::BrawlOnline})
   {
     EXPECT_FALSE(QueuePick(pick));
-    // No queue searches a Brawl Online pick, whatever the app's caps.
+    // No queue searches With Friends or the Brawl Online page's opening, whatever the app's caps.
     EXPECT_FALSE(PickSearchable(pick));
   }
   EXPECT_TRUE(QueuePick(OnlinePick::Casual));
@@ -1194,24 +1187,14 @@ TEST(OrcaOnlineMenuReader, TheBrawlOnlinePageNeverOpensForAGameThatIsNotAlone)
   EXPECT_TRUE(edge.Step(true, true, 0));
 }
 
-TEST(OrcaOnlineMenuReader, BrawlOnlineRowsShowTheirPanel)
+TEST(OrcaOnlineMenuReader, BrawlOnlineRowsAreYouGamesCasualAndRooms)
 {
-  EXPECT_EQ(BrawlOnlineEntry::RowTitle(OnlinePick::BrawlOnlineCasual), "P+ Online: Casual");
-  EXPECT_EQ(BrawlOnlineEntry::RowTitle(OnlinePick::BrawlOnlineFriends),
-            "P+ Online: With Friends");
-  for (const OnlinePick other : {OnlinePick::Casual, OnlinePick::Ranked, OnlinePick::Friends,
-                                 OnlinePick::BrawlOnline})
-  {
-    EXPECT_TRUE(BrawlOnlineEntry::RowTitle(other).empty());
-    BrawlOnlineEntry::SetRow(other);
-    EXPECT_EQ(BrawlOnlineEntry::Row(), std::nullopt);
-  }
-  BrawlOnlineEntry::SetRow(OnlinePick::BrawlOnlineFriends);
-  EXPECT_EQ(BrawlOnlineEntry::Row(), OnlinePick::BrawlOnlineFriends);
-  BrawlOnlineEntry::SetRow(std::nullopt);
-  EXPECT_EQ(BrawlOnlineEntry::Row(), std::nullopt);
-  // The sign-in screen's own line goes under the title (in a test build: nothing is sent).
-  EXPECT_FALSE(BrawlOnlineSignIn::Note().empty());
+  // Brawl Online's character selects are the same picks as With Anyone's Casual and With
+  // Friends': the queue's own (CssPick, PickStands) for its Casual, none for its With Friends.
+  EXPECT_EQ(QueuePickForCssCode(32), OnlinePick::Casual);
+  EXPECT_EQ(QueuePickForCssCode(33), std::nullopt);
+  EXPECT_EQ(PickForExitCode(32), PickForExitCode(30));
+  EXPECT_EQ(PickForExitCode(33), PickForExitCode(25));
 }
 
 namespace
@@ -1358,7 +1341,7 @@ TEST(OrcaOnlineMenuText, EveryEditFitsItsSlotAndSaysNothingOfNintendo)
       EXPECT_EQ(e.brawl_online.back(), '\x13');
       for (size_t i = 7; i + 1 < e.brawl_online.size(); ++i)
         EXPECT_GE(static_cast<u8>(e.brawl_online[i]), 0x20) << i;
-      EXPECT_NE(e.brawl_online.find("Brawl Online"), std::string_view::npos);
+      EXPECT_NE(e.brawl_online.find("YouGame"), std::string_view::npos);
       for (const char* what : TAKEN_OUT)
         EXPECT_EQ(e.brawl_online.find(what), std::string_view::npos) << what;
     }
@@ -1379,7 +1362,7 @@ TEST(OrcaOnlineMenuText, TheThirdButtonSaysBrawlOnlineNotOptions)
                                  });
     ASSERT_NE(it, MenuTextEdits().end());
     EXPECT_EQ(it->original, std::string(colour) + "About Spectator Mode & the Smash Service.\x13");
-    EXPECT_EQ(it->text, std::string(colour) + "Play P+ on Brawl Online's servers.\x13");
+    EXPECT_EQ(it->text, std::string(colour) + "Play online on YouGame's servers.\x13");
     EXPECT_TRUE(it->brawl_online.empty());
   }
 }
@@ -1695,7 +1678,7 @@ TEST(OrcaOnlineMenuText, WithAnyonesRowsSayBrawlOnlineWhenReachedThroughIt)
     const MenuTextEdit& casual = Edit(5, 51, colour);
     const MenuTextEdit& second = Edit(5, 52, colour);
     EXPECT_NE(casual.brawl_online.find("quick"), std::string_view::npos);
-    EXPECT_NE(second.brawl_online.find("friends on Brawl Online"), std::string_view::npos);
+    EXPECT_NE(second.brawl_online.find("friends on YouGame"), std::string_view::npos);
     std::vector<std::string> five = Placeholders(53);
     five[51] = std::string(casual.original);
     five[52] = std::string(second.original);
