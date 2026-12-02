@@ -14,6 +14,7 @@
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
+#include "Core/BroadcastSink.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/ProcessorInterface.h"
@@ -64,6 +65,8 @@ void Platform::UpdateRunningFlag()
     Embed::Out(std::string(Orca::Bridge::HEARTBEAT_LINE));
   }
   ProcessEmbedCommands();
+  if (m_netplay_pass)
+    m_netplay_pass();
   // Keep shortcut edges live while paused or when the app supplies pad snapshots.
   // Uses only already-enabled controller backends; never creates a keyboard source.
   if (InputCommon::Shortcuts::Get().UsesPolling() && g_controller_interface.IsInit())
@@ -157,6 +160,13 @@ void Platform::ShowTitle(const std::string& title)
 {
   std::lock_guard lock(m_title_lock);
   m_requested_title = title;
+}
+
+void Platform::SetNetplayHooks(std::function<void()> pass,
+                               std::function<bool(const std::string&)> command)
+{
+  m_netplay_pass = std::move(pass);
+  m_netplay_command = std::move(command);
 }
 
 void Platform::Stop()
@@ -288,6 +298,8 @@ void Platform::ProcessEmbedCommands()
   };
   for (const std::string& line : Embed::TakeCommands())
   {
+    if (m_netplay_command && m_netplay_command(line))
+      continue;
     std::istringstream in(line);
     std::string cmd;
     in >> cmd;
@@ -296,7 +308,29 @@ void Platform::ProcessEmbedCommands()
       // Stop at once, session or not: the app is closing the player or has died. Before the first
       // frame that is a stop, not a boot that failed (a Stop while shaders compile).
       Orca::Status::Stopping();
+      Broadcast::StopLive();
       Stop();
+    }
+    else if (cmd == "broadcast")
+    {
+      // A live session's feed to the app's broadcast file (BroadcastSink.h), only while someone
+      // watches. Each word is answered with the feed's state; a sink that cannot be opened prints
+      // "orca error broadcast_sink" instead.
+      std::string word, more;
+      in >> word;
+      if ((word == "on" || word == "off") && !(in >> more))
+      {
+        const Broadcast::LiveResult result =
+            word == "on" ? Broadcast::StartLive() : Broadcast::StopLive();
+        if (result == Broadcast::LiveResult::NoSink)
+          Orca::Status::Line("orca error broadcast_sink No broadcast file was given");
+        else if (result != Broadcast::LiveResult::Failed)
+          Orca::Status::Line(Broadcast::Active() ? "orca broadcast on" : "orca broadcast off");
+      }
+      else
+      {
+        fmt::print(stderr, "Orca: malformed broadcast command; expected broadcast on|off\n");
+      }
     }
     else if (cmd == "embed")
     {
@@ -609,6 +643,26 @@ void Platform::ProcessEmbedCommands()
         Orca::UX::SetPortToasts(value == "on");
       else
         Embed::Out("unsupported port-toasts");
+    }
+    else if (cmd == "osd-top")
+    {
+      // The app's own overlay over Orca draws the YouGame button at the top left: Dolphin's
+      // messages start below that many of the view's physical pixels (0 frees the top).
+      std::string value;
+      in >> value;
+      int pixels = 0;
+      const auto [end, error] =
+          std::from_chars(value.data(), value.data() + value.size(), pixels);
+      std::string more;
+      if (error == std::errc{} && end == value.data() + value.size() && pixels >= 0 &&
+          pixels <= Orca::UX::OSD_TOP_MAX && !(in >> more))
+      {
+        Orca::UX::SetOsdTop(pixels);
+      }
+      else
+      {
+        Embed::Out("unsupported osd-top");
+      }
     }
     else if (cmd == "controls")
     {

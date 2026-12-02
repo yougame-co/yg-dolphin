@@ -53,6 +53,8 @@ std::optional<std::string> TakeHostRequest();
 // Gameplay policy: "private" for friends/doubles (or no room), otherwise "casual" or "ranked".
 // YouGameRoom::Queue keeps the room service's queue for the mirror and tickets.
 std::string RoomQueue();
+// A cup match whose ticket carries rules: it plays under the locked (casual) online rules.
+bool RoomCupRules();
 bool RoomDoubles();
 // Complete room team assignment; metadata only until frame-synchronized team rules ship.
 std::map<int, int> RoomTeams();
@@ -86,6 +88,9 @@ void SendReplayPacked(const std::vector<std::vector<u8>>& pieces, int frames, u6
 // The current room/socket's process-wide generation (0 with no room). Changes on a reopen,
 // including one with the same code; room readiness is still checked separately.
 u64 RoomGeneration();
+// The room's replay stream epoch (YouGameRoom::ReplayEpoch; 0 with no room): a change means the
+// recorder starts its room stream over.
+u64 ReplayStreamEpoch();
 // In a ranked set whose opponent stopped sending inputs (15 s stalled, or silent), this player
 // claims the set. Does nothing outside a ranked room's live match.
 void ReportStall();
@@ -141,6 +146,8 @@ bool RoomRecovering(std::chrono::steady_clock::time_point now);
 bool RoomEnded();
 // This Orca is in its room: the welcome arrived and the room hasn't ended.
 bool InRoom();
+// A room exists at all: still connecting, in it, recovering, or ended and not yet let go.
+bool HasRoom();
 // A fresh ticket for the room and the keyframe store's URL (YouGameRoom::FreshTicket).
 bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error);
 // Host: unplug a friend and tell them why ("desync", "stalled", "network").
@@ -179,6 +186,29 @@ bool DropInPending();
 // Host: only the arrival half of DropInPending: a friend has arrived in the room and isn't taken
 // yet, while the room is up. Any thread.
 bool ArrivalPending();
+
+// Emulator thread, after each frame boundary: whether other players are in this game or on their
+// way into it (a session runs, a friend waits for a keyframe or is plugging in, or this game is
+// joining a friend's). False again once the match ends. Any thread reads it.
+void SetFriendsInGame(bool in);
+bool FriendsInGame();
+// What OthersPlaying decides from.
+struct OthersInputs
+{
+  bool has_room = false;
+  bool room_ended = false;
+  bool friends_in_game = false;
+  bool drop_in_pending = false;
+  bool match_live = false;
+  // Joining(): nullopt while the room hasn't said yet whether this game hosts.
+  std::optional<bool> joining;
+};
+// Whether another player's game sees, or is about to see, this game's pads: friends in the game, a
+// drop-in pending, a room match live, or this game joining someone's (or not yet known to host).
+// A room this game hosts alone, as it does under the desktop app, is not enough. Pure.
+bool OthersPlaying(const OthersInputs& in);
+// OthersPlaying for the current room and match. Any thread.
+bool OthersPlaying();
 
 // Latest round trip to the room server in ms (-1 before the first). `sequence`, if given, changes
 // with each new measurement: feed Session::OnRoundTrip only when it changed.
