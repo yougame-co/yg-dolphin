@@ -408,6 +408,12 @@ void FifoManager::GpuMaySleep()
   m_gpu_mainloop.AllowSleep();
 }
 
+void FifoManager::WakeGpuThread()
+{
+  if (m_system.IsDualCoreMode())
+    m_gpu_mainloop.Wakeup();
+}
+
 bool AtBreakpoint(Core::System& system)
 {
   auto& command_processor = system.GetCommandProcessor();

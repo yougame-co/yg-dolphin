@@ -227,7 +227,8 @@ bool WebSocket::Connect(const std::string& url, std::chrono::milliseconds timeou
         *error += " room full";
     }
     else if (status == 403 &&
-             (code == "host_older" || code == "host_newer" || code == "lobby_mismatch"))
+             (code == "host_older" || code == "host_newer" || code == "lobby_mismatch" ||
+              code == "version_differs"))
     {
       *error += " " + code;
       const std::string version = field("host_version");

@@ -40,6 +40,7 @@
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Controllers.h"
 #include "Core/Orca/UX/OverlayKey.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -144,12 +145,27 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
 }
 }  // namespace
 
-u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2)
+u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2, std::vector<u16>* blocks)
 {
   XXH3_state_t* const state = XXH3_createState();
   XXH3_64bits_reset(state);
-  XXH3_64bits_update(state, mem1.data(), mem1.size());
-  XXH3_64bits_update(state, mem2.data(), mem2.size());
+  if (blocks)
+    blocks->clear();
+  for (const std::span<const u8> area : {mem1, mem2})
+  {
+    if (!blocks)
+    {
+      XXH3_64bits_update(state, area.data(), area.size());
+      continue;
+    }
+    // Block by block while each is in cache; the digest is the same as one update.
+    for (std::size_t at = 0; at < area.size(); at += RAM_BLOCK_SIZE)
+    {
+      const std::size_t size = std::min(RAM_BLOCK_SIZE, area.size() - at);
+      XXH3_64bits_update(state, area.data() + at, size);
+      blocks->push_back(static_cast<u16>(XXH3_64bits(area.data() + at, size)));
+    }
+  }
   const u64 hash = XXH3_64bits_digest(state);
   XXH3_freeState(state);
   return hash;
@@ -262,6 +278,10 @@ void SnapshotRing::Reset(Core::System& system)
   Cow::Disarm(this);
   m_cow.reset();
   m_next = 0;
+  // A worker checksum still running is abandoned with the snapshots; a later session's frame of
+  // the same number must not take its result.
+  m_checksum_cow_id = 0;
+  m_checksum_frame = -1;
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
     nand->JournalStop();
 }
@@ -476,15 +496,44 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
   return LoadSlot(system, frame, true);
 }
 
-std::optional<u64> SnapshotRing::RamChecksum(s64 frame) const
+std::optional<u64> SnapshotRing::RamChecksum(s64 frame, std::vector<u16>* blocks) const
 {
   const Slot* slot = Find(frame);
   if (!slot || slot->state_size == 0)
     return std::nullopt;
   // Copy-on-write snapshots keep no full copy: rebuild RAM from live RAM plus the undo logs.
   if (slot->cow_id != 0)
-    return Cow::Checksum(slot->cow_id);
-  return Rollback::RamChecksum(slot->mem1, slot->mem2);
+    return Cow::Checksum(slot->cow_id, blocks);
+  return Rollback::RamChecksum(slot->mem1, slot->mem2, blocks);
+}
+
+std::optional<u64> SnapshotRing::RamChecksumAsync(s64 frame, std::vector<u16>* blocks)
+{
+  if (m_checksum_cow_id != 0)
+  {
+    Cow::ChecksumResult result;
+    const Cow::ChecksumProgress progress = Cow::TakeChecksum(m_checksum_cow_id, &result);
+    if (progress == Cow::ChecksumProgress::Running)
+      return std::nullopt;
+    const s64 hashed = m_checksum_frame;
+    m_checksum_cow_id = 0;
+    m_checksum_frame = -1;
+    if (progress == Cow::ChecksumProgress::Done && hashed == frame)
+    {
+      if (blocks)
+        *blocks = std::move(result.blocks);
+      return result.hash;
+    }
+    // Abandoned, or another frame's: start over for this one.
+  }
+  const Slot* slot = Find(frame);
+  if (!slot || slot->state_size == 0)
+    return std::nullopt;
+  if (slot->cow_id == 0 || !Cow::StartChecksum(slot->cow_id))
+    return RamChecksum(frame, blocks);
+  m_checksum_cow_id = slot->cow_id;
+  m_checksum_frame = frame;
+  return std::nullopt;
 }
 
 std::span<const u8> SnapshotRing::LastState() const
@@ -651,6 +700,10 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
             *from_app, first_run, live || InputCommon::VirtualPadOnly()));
       if (!lead)
         return Orca::Net::EncodePad(Orca::UX::NeutralPad());
+      // A screen holding the keyboard: Dolphin's own pad (keyboard devices included) is neutral
+      // too, from its first frame, before the input gate next moves.
+      if (Orca::UX::TextEntry::Capturing())
+        return Orca::Net::EncodePad(filter(Orca::UX::NeutralPad(), first_run, false));
       g_controller_interface.SetCurrentInputChannel(ciface::InputChannel::SerialInterface);
       g_controller_interface.UpdateInput();
       const GCPadStatus pad = Pad::GetStatus(0);

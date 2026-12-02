@@ -50,6 +50,9 @@ public:
   // Orca: presents the last frame again, so the online overlay keeps updating during a stall.
   // Doesn't fetch, dump frames or fire present events.
   void RepresentLast();
+  // Orca: presents a black picture with the on-screen messages, never a game frame, for a launch
+  // joiner that waits before its game shows. Doesn't fetch, dump frames or fire present events.
+  void RepresentWaiting();
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();

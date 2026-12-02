@@ -807,6 +807,8 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
 
   int oldval = ((u32*)&bpmem)[reg];
   int newval = (oldval & ~bpmem.bpMask) | (value & bpmem.bpMask);
+  if (reg == BPMEM_GENMODE)
+    newval = static_cast<int>(ClampGenModeWrite(static_cast<u32>(newval)));
   int changes = (oldval ^ newval) & 0xFFFFFF;
 
   BPCmd bp = {reg, changes, newval};

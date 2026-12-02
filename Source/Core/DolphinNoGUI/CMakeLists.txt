@@ -5,6 +5,8 @@ add_executable(dolphin-nogui
   Platform.h
   PlatformHeadless.cpp
   MainNoGUI.cpp
+  Netplay.cpp
+  Netplay.h
 )
 
 # The synchronous boot call owns scope guards that must unwind on allocation failure.
@@ -77,6 +79,7 @@ PRIVATE
   core
   uicommon
   cpp-optparse
+  xxhash::xxhash
 )
 
 if(APPLE)

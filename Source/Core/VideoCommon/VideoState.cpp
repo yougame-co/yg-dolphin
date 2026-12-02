@@ -102,6 +102,12 @@ void VideoCommon_DoState(PointerWrap& p)
   // XF Memory
   p.Do(xfmem);
   p.DoMarker("XF Memory");
+  // Orca: a state from elsewhere (a peer's keyframe) gets the same texgen limit as a guest's write.
+  if (p.IsReadMode())
+  {
+    xfmem.numTexGen.hex = ClampNumTexGenWrite(xfmem.numTexGen.hex);
+    bpmem.genMode.hex = ClampGenModeWrite(bpmem.genMode.hex);
+  }
 
   // Texture decoder
   p.DoArray(s_tex_mem);
