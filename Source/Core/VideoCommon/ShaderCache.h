@@ -128,6 +128,7 @@ private:
   void LoadCaches();
   void ClearCaches();
   void LoadPipelineUIDCache();
+  void LoadPipelineUIDSeed();
   void ClosePipelineUIDCache();
   // Orca: EFB/XFB copy pipelines have no disk cache or ubershader fallback, so the first copy of
   // each kind would compile on the emulation thread mid-match. Their UIDs are saved per game and

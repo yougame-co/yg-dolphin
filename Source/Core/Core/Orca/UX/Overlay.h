@@ -175,6 +175,9 @@ void ShutdownOverlay();
 // Called from the session's stall wait on the CPU thread, which blocks presenting. Once the stall
 // nears 250 ms it re-presents the last frame with the overlay, about 15 times a second. Host-only.
 void RepresentDuringStall(int stalled_ms);
+// Called from a launch join's wait on the CPU thread, before the joiner's game shows: redraws the
+// window black with the joiner's status line, 4 times a second. No redraws while hidden.
+void RepresentDuringJoinWait();
 // The app hid or showed the game. No stall redraws while hidden.
 void SetHostVisible(bool visible);
 bool HostVisible();
@@ -188,6 +191,14 @@ void SetStats(Stats stats);
 void SetPerf(Perf perf);
 // The app's "port-toasts on|off": whether the overlay toasts players joining and leaving ports.
 void SetPortToasts(bool on);
+// The app's "osd-top N": its own overlay over Orca's window draws the YouGame button (and its
+// hint) at the top left, in the view's top N physical pixels, where Orca draws none. Dolphin's
+// messages start below them, as below Orca's own button. 0: nothing there. Any thread.
+void SetOsdTop(int pixels);
+constexpr int OSD_TOP_MAX = 4096;
+// The top that `pixels` holds on a backbuffer `display_height` tall: physical pixels are the
+// backbuffer's, so unscaled; 0 for a value past the view's height.
+int OsdTopPixels(int pixels, float display_height);
 // The game's frame boundary, for the frame meter.
 void FrameBoundary(bool shown, double game_held_ms, int game_held_frames);
 // A short toast under the circle. Any thread.

@@ -8,11 +8,15 @@
 // memory at snapshot s, take live memory and replace each page found in logs s..newest with its
 // pre-image from the oldest of those logs. Pages in none of them have not changed since s.
 //
+// An entry may hold only some of its page's granules (GRANULE bytes each): the ones that changed.
+// Rebuilding then works per granule, the oldest log holding a granule giving its bytes.
+//
 // Pure bookkeeping with no platform code: the caller reports first writes and restores pages
 // itself. Not thread-safe; Cow.cpp holds its lock around every call.
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <deque>
 #include <memory>
@@ -25,6 +29,71 @@ namespace Rollback
 class UndoLog
 {
 public:
+  static constexpr std::size_t GRANULE = 64;
+  // 16 KB pages (Apple Silicon) have 256 granules.
+  static constexpr std::size_t MAX_GRANULES = 256;
+
+  // A set of granules of one page.
+  struct Granules
+  {
+    std::array<u64, MAX_GRANULES / 64> words{};
+
+    static Granules First(std::size_t count)
+    {
+      Granules g;
+      for (std::size_t i = 0; i < g.words.size(); ++i)
+      {
+        const std::size_t lo = i * 64;
+        g.words[i] = count >= lo + 64 ? ~u64{0} : count > lo ? (u64{1} << (count - lo)) - 1 : 0;
+      }
+      return g;
+    }
+    bool Has(std::size_t i) const { return (words[i / 64] >> (i % 64)) & 1; }
+    void Add(std::size_t i) { words[i / 64] |= u64{1} << (i % 64); }
+    void Add(const Granules& o)
+    {
+      for (std::size_t i = 0; i < words.size(); ++i)
+        words[i] |= o.words[i];
+    }
+    void Remove(const Granules& o)
+    {
+      for (std::size_t i = 0; i < words.size(); ++i)
+        words[i] &= ~o.words[i];
+    }
+    bool Any() const
+    {
+      for (const u64 w : words)
+      {
+        if (w)
+          return true;
+      }
+      return false;
+    }
+    bool operator==(const Granules& o) const { return words == o.words; }
+    // Calls f(i) for each granule in the set, in order.
+    template <typename F>
+    void ForEach(F&& f) const
+    {
+      for (std::size_t i = 0; i < words.size(); ++i)
+      {
+        for (u64 w = words[i]; w != 0; w &= w - 1)
+          f(i * 64 + static_cast<std::size_t>(CountTrailingZeros(w)));
+      }
+    }
+
+  private:
+    static int CountTrailingZeros(u64 w)
+    {
+      int n = 0;
+      while (!(w & 1))
+      {
+        w >>= 1;
+        ++n;
+      }
+      return n;
+    }
+  };
+
   // Ids start at `first_id` (nonzero) so a new log can continue an earlier one's numbering.
   UndoLog(std::size_t page_size, std::size_t page_count, u64 first_id = 1);
   UndoLog(const UndoLog&) = delete;
@@ -32,6 +101,9 @@ public:
 
   std::size_t PageSize() const { return m_page_size; }
   std::size_t PageCount() const { return m_page_count; }
+  std::size_t GranuleCount() const { return m_granules; }
+  // Every granule of a page.
+  const Granules& AllGranules() const { return m_all; }
 
   // Opens an empty log for a new snapshot, which becomes the newest. Returns its id; ids only grow
   // and are never 0.
@@ -43,21 +115,29 @@ public:
   // The id the next Open returns.
   u64 NextId() const { return m_next_id; }
 
-  // Whether `page` already has a pre-image in the newest log, so a write to it needs no record.
+  // Whether `page` has an entry in the newest log (whole or some granules).
   bool LoggedInNewest(std::size_t page) const;
-  // That pre-image, or null.
+  // Whether that entry holds the whole page, so a write to it needs no record.
+  bool WholeInNewest(std::size_t page) const;
+  // The whole-page pre-image in the newest log, or null.
   const u8* NewestPreImage(std::size_t page) const
   {
-    return LoggedInNewest(page) ? m_recorded_data[page] : nullptr;
+    return WholeInNewest(page) ? m_logs.back().entries[m_recorded_entry[page]].data : nullptr;
   }
-  // Records `contents` (PageSize() bytes) as `page`'s pre-image in the newest log, unless already
-  // there or there is no snapshot. Returns whether it recorded.
+  // Records `contents` (PageSize() bytes) as `page`'s pre-image in the newest log, keeping any
+  // granules it already holds, unless the whole page is there or there is no snapshot. Returns
+  // whether it recorded.
   bool Record(std::size_t page, const u8* contents);
+  // Records granules `which` of `contents` (PageSize() bytes) as `page`'s pre-image in the newest
+  // log, skipping granules it already holds. Returns how many it recorded.
+  std::size_t RecordGranules(std::size_t page, const u8* contents, const Granules& which);
   // Pages in the newest log, in first-write order.
   std::vector<u32> NewestPages() const;
 
-  // Calls f(page, pre_image) once per page changed since snapshot `id`, with the page's contents at
-  // `id`. Does nothing if `id` is not held.
+  // Calls f(page, pre_image, granules) for the pages changed since snapshot `id`: granules
+  // `granules` of `pre_image` (PageSize() bytes) are what the page held at `id`. A page may come
+  // in several calls with disjoint granules; granules in none have not changed since `id`. Does
+  // nothing if `id` is not held.
   template <typename F>
   void ForEachPreImage(u64 id, F&& f) const
   {
@@ -69,10 +149,21 @@ public:
     {
       for (const Entry& entry : log->entries)
       {
+        Granules fresh = entry.held;
         if (m_scratch[entry.page] == mark)
-          continue;
-        m_scratch[entry.page] = mark;
-        f(static_cast<std::size_t>(entry.page), static_cast<const u8*>(entry.data));
+        {
+          fresh.Remove(m_cover[entry.page]);
+          if (!fresh.Any())
+            continue;
+          m_cover[entry.page].Add(fresh);
+        }
+        else
+        {
+          m_scratch[entry.page] = mark;
+          m_cover[entry.page] = fresh;
+        }
+        f(static_cast<std::size_t>(entry.page), static_cast<const u8*>(entry.data),
+          static_cast<const Granules&>(fresh));
       }
     }
   }
@@ -95,6 +186,7 @@ private:
   {
     u32 page;
     u8* data;
+    Granules held;
   };
   struct Log
   {
@@ -107,16 +199,22 @@ private:
   u32 NextMark() const;
   u8* TakeBuffer();
   void FreeEntries(Log* log);
+  void CopyGranules(u8* to, const u8* from, const Granules& which) const;
 
   std::size_t m_page_size;
   std::size_t m_page_count;
+  std::size_t m_granules;
+  Granules m_all;
   std::deque<Log> m_logs;
   u64 m_next_id = 1;
-  // Per page: the id of the newest log that recorded it, and that pre-image.
+  // Per page: the id of the newest log that recorded it, and its entry's index there.
   std::vector<u64> m_recorded_in;
-  std::vector<u8*> m_recorded_data;
-  // Per-page marks for deduplicating one pass over several logs.
+  std::vector<u32> m_recorded_entry;
+  // Per-page marks for one pass over several logs, with the granules seen so far (ForEachPreImage)
+  // or an entry index (Drop).
   mutable std::vector<u32> m_scratch;
+  mutable std::vector<Granules> m_cover;
+  std::vector<u32> m_slot;
   mutable u32 m_mark = 0;
   std::size_t m_pages_held = 0;
   // Page buffers come from blocks of BLOCK_PAGES, recycled through the free list.

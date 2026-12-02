@@ -33,6 +33,7 @@
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Common/Timer.h"
+#include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
@@ -447,6 +448,14 @@ bool SoloIdle(const Match& match)
          match.plugging.empty() && !match.port->CatchingUp();
 }
 
+// Other players are in this game or on their way into it (Online::SetFriendsInGame).
+bool FriendsIn(const Match& match)
+{
+  return match.started && !match.finished &&
+         (match.session || match.joining || !match.waiting.empty() || !match.menu_waiting.empty() ||
+          !match.plugging.empty());
+}
+
 // Emulation is stopping, or the host asked the CPU thread to pause and waits for it: a loop holding
 // the CPU thread must give up rather than deadlock.
 bool Stopping(Core::System& system)
@@ -658,6 +667,28 @@ Orca::Net::Config SessionConfig()
   config.snapshot_every = Orca::TestSnapshotEvery();
   // So is the input delay.
   config.fixed_delay = ChosenDelay();
+  // Fine time sync paces this machine only. Staging builds try it (ORCA_FINE_TIME_SYNC), where
+  // YG_TIMESYNC_FINE=0 turns it off for a comparison; a release build never has it.
+#ifdef ORCA_FINE_TIME_SYNC
+  static const bool fine = [] {
+    const bool on = Orca::GetEnv("YG_TIMESYNC_FINE") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Fine time sync {} (staging build)", on ? "on" : "off (YG_TIMESYNC_FINE=0)");
+    return on;
+  }();
+  config.fine_time_sync = fine;
+#endif
+  // Saving a confirmed frame every frame keeps each save small (only what one frame wrote). Local
+  // only, like the snapshot spacing. Staging builds try it, where YG_CONFIRMED_SAVE_EVERY=0 turns
+  // it off (Cow.cpp then keeps the release page heat too).
+#ifdef ORCA_STAGING_TRIALS
+  static const int confirmed_every = [] {
+    const bool on = Orca::GetEnv("YG_CONFIRMED_SAVE_EVERY") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Per-frame saves {} (staging build)",
+                   on ? "on" : "off (YG_CONFIRMED_SAVE_EVERY=0)");
+    return on ? 1 : 0;
+  }();
+  config.confirmed_snapshot_every = confirmed_every;
+#endif
   return config;
 }
 
@@ -1052,6 +1083,26 @@ u8 RoomFlags()
   return Orca::Status::Cap("queue2") ? Orca::Engine::FLAG_QUEUE2 : u8{0};
 }
 
+// A cup match's room: no queue of its own, but its ticket carries rules, so it plays under casual's
+// locked rules (no queue flags: its character select is the friends room's).
+bool CupRulesRoom()
+{
+  return QueueMode(Orca::Online::RoomQueue()) == Orca::Engine::Mode::None &&
+         Orca::Online::RoomCupRules();
+}
+
+// The online rules' mode for this room: its queue's, casual for a cup match with rules, else none.
+Orca::Engine::Mode RoomRulesMode()
+{
+  return CupRulesRoom() ? Orca::Engine::Mode::Casual : QueueMode(Orca::Online::RoomQueue());
+}
+
+// The queue flags this room's header carries (RoomFlags; none in a cup match's room).
+u8 RoomHeaderFlags()
+{
+  return CupRulesRoom() ? u8{0} : RoomFlags();
+}
+
 // The header this game should carry, written only where HeaderFreeAt allows: a queue room's while
 // hosting it on port 1, or while waiting for or staying after a ranked verdict; the queue's own
 // character select's (FLAG_SOLO) while waiting there with `queue2`; otherwise none.
@@ -1061,13 +1112,12 @@ std::pair<Orca::Engine::Mode, u8> WantedRulesMode(const Match& match)
   namespace MB = Orca::Engine;
   if (match.joining)
     return {Mode::None, 0};
-  const Mode mode =
-      Orca::Online::RoomEnded() ? Mode::None : QueueMode(Orca::Online::RoomQueue());
+  const Mode mode = Orca::Online::RoomEnded() ? Mode::None : RoomRulesMode();
   if (mode != Mode::None &&
       (match.local_seat == 0 ||
        ((match.linger_until || Orca::Online::SetOver()) && mode == Mode::Ranked)))
   {
-    return {mode, RoomFlags()};
+    return {mode, RoomHeaderFlags()};
   }
   if (mode == Mode::None && Orca::UX::QueueApp::Active() && Orca::Status::Cap("queue2") &&
       match.local_seat == 0 && !match.session && !match.linger_until)
@@ -1520,6 +1570,9 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   const bool in_room = test_room ? test_room->Connected() : Orca::Online::InRoom();
   const bool in_queue_room = test_room ? QueueMode(test_room->PlayQueue()) != Orca::Engine::Mode::None :
                                          InQueueRoom();
+  // A keyframe waits for the room's header in a queue room, and in a cup match's (its rules).
+  const bool header_room =
+      in_queue_room || (!test_room && !Orca::Online::RoomEnded() && CupRulesRoom());
   // `host` also opens private/tournament rooms. Only a confirmed welcome can disarm the queue
   // start: before it, "private" is also the default for a queue room still connecting.
   if (match.fresh_queue_armed && in_room && !in_queue_room)
@@ -1668,7 +1721,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     const bool in_place = Orca::UX::Game().Header().HeaderInPlace();
     int waited = match.header_waited;
     const bool header_ready = HeaderWaitAt(&waited, InTail(match), Unseen(match), in_place,
-                                           true, in_queue_room) == HeaderWait::Ready;
+                                           true, header_room) == HeaderWait::Ready;
     const auto capture = ChooseJoinCapture(match.session.get(), match.doubles, next,
         std::max(match.replay.first_frame + 1, match.recovery_keyframe_from));
     const char* fresh_reason = !match.fresh ? "none" :
@@ -1880,7 +1933,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   // A fresh start's tail can't write the header (it runs as a re-run), so its boundaries don't
   // count toward the header's limit; nor do its unseen hold's, which run unthrottled.
   const HeaderWait header = HeaderWaitAt(&match.header_waited, InTail(match), Unseen(match),
-                                         in_place, !match.waiting.empty(), in_queue_room);
+                                         in_place, !match.waiting.empty(), header_room);
   if (header == HeaderWait::Fail)
   {
     FailHeaderWait(match);
@@ -2641,8 +2694,8 @@ void FinishReplay(Match& match)
   match.running = frame - 1;
   match.stats_frame = -1;
   EndQueueForJoin(match);
-  Orca::UX::Game().Header().ExpectHeader(QueueMode(Orca::Online::RoomQueue()), Orca::Online::Code(),
-                                RoomFlags(), Orca::Online::KnownSetGames());
+  Orca::UX::Game().Header().ExpectHeader(RoomRulesMode(), Orca::Online::Code(), RoomHeaderFlags(),
+                                         Orca::Online::KnownSetGames());
   NOTICE_LOG_FMT(ROLLBACK, "Drop-in: rebuilt replay frame {} locally in {:.0f} ms", frame,
                  MsSince(match.loaded_time));
   match.replaying.reset();
@@ -2843,6 +2896,16 @@ std::optional<int> StepReplayPlayer(Core::System& system, Match& match, const Fr
     match.port->SetPads(frame, pads);
   };
   host.stopping = [&system] { return Stopping(system); };
+  host.in_fight = [&system]() -> std::optional<bool> {
+    const SConfig& config = SConfig::GetInstance();
+    if (!Orca::UX::Game().ScenesReadable(config.GetGameID(), config.GetRevision()))
+      return std::nullopt;
+    const Core::CPUThreadGuard guard(system);
+    const std::string scene = Orca::UX::Game().SceneName(guard);
+    if (scene.empty())
+      return std::nullopt;
+    return scene == "scMelee";
+  };
   host.stop = [&system](const std::string& message) { StopEmulation(system, message); };
   const std::optional<int> rewound = match.replay_play->Step(
       system, host, &match.running, match.origin_hash, match.origin_frame, on_frame);
@@ -2890,6 +2953,9 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
     pump = PumpJoin(match, &match.join_status);
     if (pump != JoinPump::Waiting)
       break;
+    // Nothing else presents during this wait, so the join's line ("Joining ...", or that the host
+    // is playing a match) would never be drawn.
+    Orca::UX::RepresentDuringJoinWait();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   if (pump == JoinPump::Waiting)
@@ -4093,6 +4159,7 @@ std::optional<int> Boundary(Core::System& system,
       match.store->Cancel();
     match.session.reset();
     Orca::Online::SetSessionActive(false);
+    Orca::Online::SetFriendsInGame(false);
     match.port.reset();
     match.job.reset();
     match.download.reset();
@@ -5039,6 +5106,7 @@ std::optional<int> OnBoundary(Core::System& system,
   if (TheMatch().replaying || (was_replaying && !TheMatch().session))
   {
     s_solo_idle = SoloIdle(TheMatch());
+    Orca::Online::SetFriendsInGame(FriendsIn(TheMatch()));
     return rewound_to;
   }
   ConfirmResults(TheMatch());
@@ -5046,6 +5114,7 @@ std::optional<int> OnBoundary(Core::System& system,
   SetOverLeave(TheMatch());
   Orca::UX::Game().SetLocalPort(TheMatch().local_seat);
   s_solo_idle = SoloIdle(TheMatch());
+  Orca::Online::SetFriendsInGame(FriendsIn(TheMatch()));
   return rewound_to;
 }
 
@@ -5121,6 +5190,7 @@ void End(const char* reason)
   match.finished = true;
   Orca::UX::SetLocalPadCount(1);
   s_solo_idle = false;
+  Orca::Online::SetFriendsInGame(false);
   LogStats(fmt::format("ended ({})", reason).c_str());
   // Transfers in flight give up now; their threads are joined below.
   if (match.store)

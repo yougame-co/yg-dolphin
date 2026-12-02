@@ -78,6 +78,14 @@ class CompatKeyTemplate(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_staging_build_key_says_dual_core(self):
+        sys_dir = os.path.join(ROOT, "Data", "Sys")
+        release = ck.make_template(ROOT, sys_dir, "0" * 40, "9.9.9", [])
+        staging = ck.make_template(ROOT, sys_dir, "0" * 40, "9.9.9", [], staging=True)
+        self.assertIn("}thread=false|", release["parts"])
+        self.assertIn("}thread=true|", staging["parts"])
+        self.assertEqual(release["parts"].replace("}thread=false|", "}thread=true|"), staging["parts"])
+
     def test_results_builtin_differs_from_brawl_only_in_ux(self):
         t = ck.make_template(ROOT, os.path.join(ROOT, "Data", "Sys"), "0" * 40, "9.9.9", [])
         games = t["fill"]["ux"]["games"]
