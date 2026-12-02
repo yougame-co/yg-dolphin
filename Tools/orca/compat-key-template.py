@@ -18,7 +18,9 @@
 #
 #   compat-key-template.py template --source <orca checkout> --sys <build's Sys dir>
 #       (--scmrev <build>/Source/Core/Common/scmrev.h | --commit <40 hex>) --version <x.y.z>
-#       [--cover RSBE01 ...] [--out <file>]
+#       [--cover RSBE01 ...] [--staging] [--out <file>]
+#     --staging: the build is a staging build (ORCA_STAGING_BUILD=1), whose sessions run dual core
+#     (Profile.cpp SessionDualCore), so its key says thread=true.
 #     The key code is fingerprinted (KEY_CODE below): when Online.cpp's key functions or the keyed
 #     settings change, this refuses until the tool, its TS port and the vectors are updated.
 #   compat-key-template.py derive --template <t.json> --pack <pack folder> [--json]
@@ -210,7 +212,8 @@ KEY_CODE = {
 # The settings the key reads (UniversalKeyParts), as Profile.cpp ForEachUniversalSetting forces them
 # in a session: regexes over Profile.cpp, each must match exactly once.
 KEYED_SETTINGS = {
-    "thread": r"f\(Config::MAIN_CPU_THREAD, (false|true)\);",
+    # SessionDualCore(): dual core in a staging build (--staging), single core otherwise.
+    "thread": r"f\(Config::MAIN_CPU_THREAD, (false|true|SessionDualCore\(\) != 0)\);",
     "rtc_enable": r"f\(Config::MAIN_CUSTOM_RTC_ENABLE, (false|true)\);",
     "rtc": r"f\(Config::MAIN_CUSTOM_RTC_VALUE, (\d+)u\);",
     "sdcard": r"f\(Config::MAIN_WII_SD_CARD, (false|true)\);",
@@ -338,7 +341,7 @@ def make_game_id(file_name):
     return "ID-" + (file_name if dot < 0 else file_name[:dot])
 
 
-def make_template(source, sys_dir, commit, version, covers):
+def make_template(source, sys_dir, commit, version, covers, staging=False):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise SystemExit("--commit must be 40 lowercase hex (the build's SCM_REV_STR)")
     fingerprint = key_code_fingerprint(source)
@@ -350,6 +353,10 @@ def make_template(source, sys_dir, commit, version, covers):
     with open(os.path.join(source, "Source/Core/Core/Orca/Profile.cpp"), encoding="utf-8") as f:
         profile_cpp = f.read()
     s = {k: _one(p, profile_cpp, k) for k, p in KEYED_SETTINGS.items()}
+    if s["thread"] == "SessionDualCore() != 0":
+        s["thread"] = "true" if staging else "false"
+    elif staging:
+        raise SystemExit("--staging: this Profile.cpp forces the CPU thread for every build")
     flat = " ".join(profile_cpp.split())
     for line, count in SI_LINES:
         if flat.count(line) != count:
@@ -591,6 +598,7 @@ def main(argv):
     tp.add_argument("--commit")
     tp.add_argument("--version", required=True)
     tp.add_argument("--cover", action="append", default=[])
+    tp.add_argument("--staging", action="store_true")
     tp.add_argument("--out")
     for name in ("derive", "check"):
         dp = sub.add_parser(name)
@@ -626,7 +634,7 @@ def main(argv):
         covers = a.cover or sorted(
             n[:-4] for n in os.listdir(os.path.join(a.sys, "Orca"))
             if re.fullmatch(r"[A-Z0-9]{6}\.ini", n))
-        t = make_template(a.source, a.sys, commit, a.version, covers)
+        t = make_template(a.source, a.sys, commit, a.version, covers, a.staging)
         text = json.dumps(t, indent=1, sort_keys=True) + "\n"
         if a.out:
             with open(a.out, "w", encoding="utf-8") as f:

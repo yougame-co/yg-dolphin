@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,6 +39,11 @@ public:
 
   // Request an immediate shutdown.
   void Stop();
+
+  // Orca netplay (Netplay.h): `pass` runs on every main-loop pass, before the game boots and while
+  // it runs; `command` sees each app command first and returns true when it took it. Main thread.
+  void SetNetplayHooks(std::function<void()> pass,
+                       std::function<bool(const std::string&)> command);
 
   // Embed mode (Embed.h): draw inside the parent window. Call before Init.
   void SetEmbed(const Embed::Options& options);
@@ -117,6 +123,8 @@ protected:
   bool m_test_caps_pending = false;
 
 private:
+  std::function<void()> m_netplay_pass;
+  std::function<bool(const std::string&)> m_netplay_command;
   // Titles are set only on the main loop's thread. On Win32, setting one from the emulation thread
   // blocks on the main thread, which could deadlock with this lock.
   std::mutex m_title_lock;
