@@ -3,6 +3,7 @@
 
 #include "VideoCommon/AsyncRequests.h"
 
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
@@ -34,8 +35,14 @@ void AsyncRequests::QueueEvent(Event&& event)
 {
   m_queue.Push(std::move(event));
 
-  auto& system = Core::System::GetInstance();
-  system.GetFifo().RunGpu();
+  auto& fifo = Core::System::GetInstance().GetFifo();
+  // Not inside a rollback snapshot's DoState: RunGpu can schedule the GPU-sync event, which the
+  // state being saved or loaded does not have, and only the peers that snapshot this frame would.
+  if (!Rollback::InSnapshotDoState())
+    fifo.RunGpu();
+  // In deterministic dual core RunGpu does not wake the video thread, which would then only see
+  // the request when its sleep times out (100 ms).
+  fifo.WakeGpuThread();
 }
 
 void AsyncRequests::WaitForEmptyQueue()

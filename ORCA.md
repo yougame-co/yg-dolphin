@@ -68,6 +68,7 @@ and why. Paths are relative to `Source/Core/Core/` unless they start with `Sourc
 - [Character select](#character-select)
 - [On-screen UI](#on-screen-ui)
 - [Embedding](#embedding)
+- [Netplay (any GameCube or Wii game)](#netplay-any-gamecube-or-wii-game)
 - [The sandbox](#the-sandbox)
 - [Changes by release](#changes-by-release)
 
@@ -153,7 +154,7 @@ with the same value meet):
 | `ORCA_TEST_CHAR_ORDER`, `ORCA_TEST_SET_RULES` | Run the ranked character order, or set the stock/time rules, without a real room. |
 | `ORCA_UX_TEST_NAMES`, `ORCA_UX_TEST_CONTROLS`, `ORCA_UX_TEST_PLUG_AT` | Names, controls and a plug-in frame for harness ports. |
 | `ORCA_TEST_RNG_SEED` | The seed every history's game starts from in a dev game's room ([Random numbers](#random-numbers)). |
-| `ORCA_TEST_HOLD`, `ORCA_TEST_SHADER_WAIT_MS`, `ORCA_TEST_FXC_FLAGS`, `ORCA_TEST_JITWARM_SLOW_US`, `ORCA_JITWARM_SEED`, `ORCA_JITWARM_LOG`, `ORCA_JITWARM_BUDGET_US` | Knobs for the sections that describe them. |
+| `ORCA_TEST_HOLD`, `ORCA_TEST_SHADER_WAIT_MS`, `ORCA_TEST_FXC_FLAGS`, `ORCA_TEST_JITWARM_SLOW_US`, `ORCA_JITWARM_SEED`, `ORCA_SHADER_SEED`, `ORCA_JITWARM_LOG`, `ORCA_JITWARM_BUDGET_US` | Knobs for the sections that describe them. |
 | `ORCA_UX_PROBE` | Memory watches, dumps and writes for reverse-engineering game state. |
 | `ORCA_UX_KIT_DEMO`, `ORCA_UX_SETEND_DEMO`, `ORCA_UX_OVERLAY_DEMO` | Draw overlay elements for design checks. |
 
@@ -640,7 +641,42 @@ the live build.
   re-run frames draw nothing.
 - **Window:** 7 frames of rollback, 3 frames of input delay by default, fixed
   ([Input delay](#input-delay)). Peers exchange a checksum every 60 frames; a mismatch is a desync,
-  which unplugs the friend rather than letting the games drift.
+  which unplugs the friend rather than letting the games drift. The hash reads that frame's
+  copy-on-write snapshot on a worker thread (`Cow::StartChecksum`), so the frame that asks doesn't
+  pay for all of RAM; `YG_COW_SYNC_CHECKSUM=1` hashes in the frame as before. The worker takes the
+  snapshot tracker's lock one 128 KB batch at a time and only while no fault or host write (the
+  video thread's EFB and XFB copies) is waiting for it, so neither waits behind the whole hash.
+- **Time sync.** Over each 30-frame window a player that is ahead on average by more than one frame
+  waits one frame. Fine time sync (staging builds only, `ORCA_FINE_TIME_SYNC`) also gives back a
+  lead between 0.1 and 1 frame, by stretching each of the next 30 frames by under 0.6 ms on the
+  throttle. It paces this machine only and changes nothing on the wire. `YG_TIMESYNC_FINE=0` turns
+  it off in a staging build, for a comparison.
+- **Staging trials** (staging builds only, `ORCA_STAGING_TRIALS`), each with its own off switch for
+  a comparison:
+  - *Dual core.* Sessions run the CPU thread with Dolphin's deterministic GPU thread
+    (`fake-completion`); each snapshot save and load waits for the video thread first. Dual core is
+    in the compatibility key (`thread=`), so dual and single core players never meet.
+    `YG_DUAL_CORE=0` runs single core.
+  - *Per-frame saves.* Online matches also save a confirmed frame every frame
+    (`confirmed_snapshot_every`), so each save copies one frame's writes, not a second's; a page
+    stays writable for 64 snapshots after its last change (the release heat is 64/255), since games
+    rewrite many pages every few frames and a shorter heat makes each rewrite fault again.
+    `YG_CONFIRMED_SAVE_EVERY=0` turns both off; `YG_COW_HEAT=3 YG_COW_FAULT_HEAT=3` is the old
+    3-snapshot heat. On the pc4 rig, with the checksum worker standing aside, the 64-snapshot heat
+    cuts faults from about 200 to 15 a frame and the slowest 1% of frames from 20-25 ms to 17-18 ms
+    with no added delay and at 60 and 120 ms with 8 ms jitter, on recorded matches the change was
+    not tuned on, with every checksum matching.
+  - *Granule saves.* A hot page keeps a shadow of what it held at the newest snapshot; each snapshot
+    logs only the 64-byte granules that changed instead of copying the page. `YG_COW_GRANULES=0`
+    copies whole pages.
+  - *Parallel shadow compares.* A snapshot's compares of hot pages against their shadows run on the
+    caller and up to 3 helper threads (the hardware threads minus three, at most 3), and the
+    caller logs the changed granules alone in page order, so the log is the same as on one thread.
+    On the pc4 rig (60 ms with 8 ms jitter) the compares drop from about 1.3 to 0.9 ms a save and
+    the slowest save from 35-40 to 21-22 ms. `YG_COW_DIFF_THREADS=<n>` sets the helpers (0-8);
+    `YG_COW_DIFF_THREADS=0` compares on one thread.
+  Per-frame saves, granule saves and parallel compares are local only: they change when and how
+  this machine is saved, not what any frame computes, so players with them on and off meet.
 - **Ports.** Online, SI is forced to four GameCube pads, and a port without a player reports no
   controller (bit `0x80` of byte 0, `UNPLUGGED_PAD`). Pads travel as 8 bytes (`PadCodec.h`).
 - **Inputs read where the game reads them.** `Rollback::InputOverride` supplies each poll; the
@@ -1338,6 +1374,19 @@ Sessions force or allow (`Orca/Profile.cpp`, `Source/Core/VideoCommon/ShaderCach
 - **Compile before starting:** the ubershaders and every pipeline in `Cache/<game>.uidcache` compile
   on all cores before the first frame, the UID cache first (it is what the match draws and is far
   quicker than the ubershaders).
+- **Orca's own pipeline list** (`Data/Sys/Orca/<profile>.uidcache`, the same format, recorded from
+  reference matches): its pipelines join the player's and compile with them, so a first match
+  doesn't draw a new effect through an ubershader stand-in the driver builds at its first draw (a
+  GPU stall of 30 ms to a third of a second at the next save or present). Read only: the player's
+  own file records only what the list lacks. Not used for mods; `ORCA_SHADER_SEED=0` turns it off.
+  `Tools/orca/record-seeds.py --lists uidcache` records each game's list from its scripted match on
+  a fresh user folder (with a real backend: Null compiles no pipelines) and writes it there; run it
+  when the pipeline UID format or the shader generators change, with `--merge` so a re-record adds
+  to the list instead of dropping what earlier recordings covered (one scripted match sees fewer
+  stages and characters). Lists are recorded only by us: a mod can't ship one, since its records go
+  straight into the host's shader generators. A mod's list is to be recorded the same way by
+  YouGame's check runner from its `orca/test` inputs and served signed to the host
+  (ORCA_MODS.md section 7 in the YouGame repo); the creator uploads nothing. Until then mods run without one.
 - **EFB copy pipelines before the first frame:** no Dolphin cache or ubershader covers them, so Orca
   keeps their UIDs in `Cache/<game>.efbcopy.uidcache`.
 - **A limit on the wait:** 60 s, or the app's `ORCA_SHADER_WAIT_S`. While it waits Orca prints
@@ -1381,8 +1430,8 @@ M4) and ~4,100 more when the second fighter enters during the countdown.
 - **A shipped list for players without one** (`Data/Sys/Orca/RSBE01.jitwarm`, `PPLUS32.jitwarm`):
   used only when the player's own file is missing, then replaced by it. Re-record both after a change
   to the games' patches, scene detection or how the JIT splits blocks: run the reference inputs
-  (`bf-two-new.txt`, `pplus-1v1.txt`) with `ORCA_JITWARM_SEED=0 YG_SCENES=1` on a fresh user folder
-  and copy `Cache/*.jitwarm` into `Data/Sys/Orca`. ARM64 and x86-64 record the same lists.
+  (`bf-two-new.txt`, `pplus-1v1.txt`) on a fresh user folder with `Tools/orca/record-seeds.py
+  --lists jitwarm`, which writes them into `Data/Sys/Orca`. ARM64 and x86-64 record the same lists.
 - **JIT tables grow early:** Jit64's backpatch map rehashes inside a compile as it doubles (up to
   26 ms), so `JitBase::ReserveForBlocks` makes room at the match's first frame.
 - **Why it can't change the game.** A block compiled early is the block the game's first run would
@@ -1740,9 +1789,22 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
 
 - **The top page.** Brawl's Wi-Fi button reads PLAY ONLINE (Project+'s already does), with "Play
   different modes online." under it.
-- **A opens the game's own ONLINE page** (With Friends / With Anyone) with no connection window: no
-  save check, no NAND access, no network task. B goes straight back. Options (WiiConnect24) and
-  Spectator never show.
+- **A opens the game's own ONLINE page** (With Friends / With Anyone / Brawl Online) with no
+  connection window: no save check, no NAND access, no network task. B goes straight back.
+  Spectator never shows.
+- **Brawl Online** is the page's Options button (WiiConnect24), relabelled. It opens the With Anyone
+  page with Casual and With Friends rows and prints `orca menu online brawlonline`. Both rows play on
+  YouGame's servers: its Casual is With Anyone's Casual (code 32, the same pick as 30: `orca menu
+  online casual`, the app's queue and the queue's own character select) and its With Friends is the
+  ONLINE page's With Friends (code 33, the same pick as 25: `orca menu online friends`, a YouGame
+  room where friends drop in). No sign-in screen opens: the player's YouGame account is the app's.
+  B backs out to the With Anyone page. Reached this way the page's title reads BRAWL ONLINE and its
+  second row WITH FRIENDS (`Games/Brawl/Relabel.h` marks the game's With Anyone title and Team Battle
+  textures; Orca's pack holds the new art), and the rows' descriptions name YouGame. Reached
+  through With Anyone, the page is unchanged. With Brawl Online highlighted, the ONLINE page says
+  "Play online on YouGame's servers." instead of the Spectator line. B from its page leaves the
+  ONLINE page's cursor and description on Brawl Online, but no button is drawn lit until the player
+  moves the cursor. B out of the character select lands on With Anyone.
 - **With Anyone** shows CASUAL and RANKED. Either goes to the local Versus character select and Orca
   prints `orca menu online casual|ranked` (with the app's `host` cap; `... local` without).
 - **With Friends** goes straight to the local Versus character select, where friends drop in, and
@@ -1755,9 +1817,12 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
 - **Game patches** (guarded groups; Project+'s menu module sits `0x1480` above Brawl's): the top
   page's press takes the path every other button takes, never creating the connection window; the
   ONLINE page's B does what the game does after its disconnect window says OK; A on With Friends
-  leaves the menu with exit code 25; Options and Spectator are never enabled; the main menu's exit
-  table sends codes 24-27, 29, 30 (Casual) and 31 (Ranked) to Orca's block, which starts the local
-  Versus scene. No online scene, network thread or DWC is ever entered.
+  leaves the menu with exit code 25; Spectator is never enabled; Options is enabled and opens the
+  With Anyone page, where a cave turns Casual and Ranked into codes 32 and 33 while the ONLINE
+  page's cursor is on its third button, and the ONLINE page's init keeps that cursor on its way
+  back from the page (it would put it on With Anyone; no button is drawn lit until the cursor moves); the main menu's exit table sends codes 24-27, 29, 30
+  (Casual), 31 (Ranked), 32 and 33 (Brawl Online Casual and With Friends) to Orca's block, which
+  starts the local Versus scene. No online scene, network thread or DWC is ever entered.
 - **The back out.** Orca's block keeps the exit code in sqVsMelee's object (`+0x18`, slack in its
   heap block); on the way back a helper turns it into the main menu's argument for that page and
   button. It is game memory, so rollback and keyframes carry it.
@@ -1765,7 +1830,7 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
   "(Discontinued)" and the rewritten descriptions are replaced in emulated memory, only while the
   bytes are exactly the game's own, into the same slot.
 - **Textures** (`Data/Sys/Orca/Textures/RSBE01`, `Tools/orca/textures/`): Orca's own label art
-  (PLAY ONLINE, ONLINE, CASUAL, RANKED), drawn by `make-labels.py` with SIL OFL fonts. A session
+  (PLAY ONLINE, ONLINE, CASUAL, RANKED, BRAWL ONLINE), drawn by `make-labels.py` with SIL OFL fonts. A session
   forces texture replacement on and loads Orca's pack with the player's own; Orca's names win, so a
   player's HD pack can never bring back the Nintendo WFC labels. Textures only change what is drawn,
   so the pack is not in the compatibility key.
@@ -1780,10 +1845,11 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
 
 | stdout | When |
 |---|---|
-| `orca menu online casual` / `ranked` | With Anyone > Casual or Ranked, with the app's `host`. |
+| `orca menu online casual` / `ranked` | With Anyone > Casual or Ranked (or Brawl Online > Casual), with the app's `host`. |
 | `orca menu online casual kept` / `ranked kept` | The same with friends in a host's game, kept because the app can't search that queue now: nothing armed, never a search. Printed again unmarked once the friends are gone. |
 | `orca menu online casual local` / `ranked local` | The same without `host`: nothing searches. |
-| `orca menu online friends` | With Friends. |
+| `orca menu online friends` | With Friends (or Brawl Online > With Friends). |
+| `orca menu online brawlonline` | The Brawl Online page opened (third button of the ONLINE page). |
 | `orca menu cancel` | The player backed out of searching, alone. Once. Also when a friend on the way, or a friends room joined, ends the queue ([Play again](#play-again-after-a-ranked-set)). |
 
 ### Casual or Ranked with friends in the game
@@ -2551,7 +2617,9 @@ log their raw request and the unchanged bounds after hiding the window. Unset, t
 | `pause` / `resume` | Answers `state paused` / `state running`. In a session it pauses only while the player's game is alone, and ends by itself when drop-in needs the game; otherwise `unsupported pause`. |
 | `volume V` | 0 to 1, this run only. |
 | `perf off\|fps\|detailed` | The overlay's frame meter (frames shown in the last second and the longest; yellow under 59 fps or past 20 ms, red under 50 fps or past two frames). A frame the game itself holds in emulated time (Project+ loading between scenes) counts as the video frames it held, so the meter, `fps` and the `hi` hitch count in `orca stats` show only this machine falling behind; `hil` counts the frames a load alone made slow (`hi` + `hil` is the older builds' `hi`). |
+| `text <hex>` / `key <name>[ shift]` | Only between `orca text on` and `orca text off`: what the player types in the app's window, for the Orca screen that holds the keyboard (the Brawl Online sign-in screen; `Orca/UX/TextEntry.h` AppLine). `text` is the typed or pasted text's UTF-8 bytes in lowercase hex (at most 1024 bytes); `key` is one of tab, enter, escape, backspace, delete, left, right, up, down, home, end. Neither side logs or keeps them (they carry a password): Orca reads them on its stdin thread, wipes them there, and drops them when no screen is open. Since 0.3.995. |
 | `port-toasts on\|off` | Whether the overlay toasts players joining ports ("ada joined on port 2"). The app turns it off while its own overlay over the game is up, since Orca's on-screen "is joining on port" line already announces each join; leaves ("ada left") always toast, because nothing else announces them. The port list is still followed, so turning it on shows only later joins. Older Orca writes an unknown command to stderr and keeps toasting. |
+| `osd-top N` | The app's own overlay over Orca's window draws YouGame's button (and its hint) at the top left, in the view's top N physical pixels (DIP × the view's scale factor; 0 to 4096, 0 is nothing there): the bottom of the button's idle box, hint included, from the top of Orca's view. Dolphin's messages start below them, as below Orca's own button (`orb`). Orca ignores a value past the view's height. The app sends it when its button shows and whenever its box moves or resizes, and 0 when the button hides or its overlay closes or fails to open. Older Orca writes an unknown command to stderr. |
 | `music on\|off` | The player's Music switch ([Music switch](#music-switch)), cap `music`. |
 | `gfx <key> <value>` | A live change to one of the player's drawing-only graphics settings ([Graphics](#graphics)), cap `gfx`. |
 | `save N` / `load N` / `reset` | Refused in a session. |
@@ -2576,7 +2644,7 @@ log their raw request and the unchanged bounds after hiding the window. Unset, t
 Most commands are gated by capabilities (`caps`) that Orca and the app agree on; a later `caps` line
 replaces the whole answer. A command without its cap, or a malformed one, answers
 `unsupported <command>` (except unagreed `feedback` and `host-menu`, which are ignored). Any other line goes to stderr. Drawing
-commands (`view`, `dim`, `perf`, `port-toasts`, `chat`, `orb`, `notice`, `talk`) are host-only: never in game
+commands (`view`, `dim`, `perf`, `port-toasts`, `osd-top`, `chat`, `orb`, `notice`, `talk`) are host-only: never in game
 memory or the compatibility key.
 
 `replay` is offered only with `ORCA_REPLAY_SOURCE`, after `talk` and `rumble` and before `record`
@@ -2631,6 +2699,7 @@ ring every 1.2 s.
 | `unsupported <command> [N]` | A refused command. Not an error. |
 | `key escape` / `key fullscreen` | Windows only, if Orca's window somehow has the keyboard. |
 | `orca click` | Windows only: a mouse press on Orca's window, which the page never sees; the app focuses its page and sends `focus`. On macOS and Linux the press reaches the page. |
+| `orca text on` / `orca text off` | An Orca screen took the keyboard (the Brawl Online sign-in screen), or let it go. Orca's window never holds the keyboard under the app, so in between the app forwards what is typed in its window as `text` and `key` lines (stdin above). A run starts off. Since 0.3.995. The app's pads drive such a screen without the app (since 0.3.995: B cancels, A presses, the D-pad or stick moves). |
 | `orca orb` / `orca overlay down\|up\|cancel keys\|pad` | The overlay key, as a toggle, or (cap `talk`) its press and release: see Hold-to-talk above. |
 | `orca host volume-up\|volume-down\|mute\|exit-fullscreen\|leave` | Cap `hostui`: the native host menu's requested app action. Controls uses `orca orb`. |
 | `orca feedback <filename>.png` | Cap `hostui`: a completed screenshot in the run's user directory, ready for the app's feedback UI. |
@@ -2772,6 +2841,40 @@ size asks at once). The game, and an online match, carry on. stderr says so once
 (`Orca: the picture's swap chain has no buffers after a resize ...`, with the window's size and the
 error code) and again when the picture works. A lost graphics device still ends Orca, after saying
 so. Since 0.3.35; before, a refused resize ended Orca (exit `0x80000003`).
+
+## Netplay (any GameCube or Wii game)
+
+Not tested yet. Friends online for any GameCube or Wii game, with Dolphin's own delay-based NetPlay
+instead of rollback. Nothing here touches the Smash rollback path: a session (`ORCA_SESSION=1`)
+never turns it on.
+
+How it works:
+
+- `ORCA_NETPLAY=1` with `ORCA_SESSION=0` and `-e <disc>`: Orca does not boot the disc. It opens a
+  YouGame room (the same bridge or dev ticket a session uses), mode `np-<lowercase game id>`, with a
+  compatibility key `np1:<hex>` (a hash of the NetPlay version and the disc's sync identifier), so
+  only the same game and the same Orca NetPlay can meet.
+- The room carries NetPlay's ENet datagrams: the direct link first, the relay when there is none
+  (relay messages `np`, at most 12 KB each, paced). NetPlay itself only ever listens on 127.0.0.1;
+  a loopback tunnel in Orca joins it to the room. The host's NetPlayServer gets one loopback socket
+  per remote player; a joiner's NetPlayClient connects to a stand-in socket that forwards to the
+  host. No traversal server, no UPnP, no open port.
+- Forced settings: saves load from the host and are never written back, cheat codes sync, the
+  pad buffer is fixed (`auto` sets it from the worst ping: one frame per 16.7 ms plus one, 2 to 20).
+  Each player's own GameINI stays out (`LocalGame` is skipped), as in mods.
+- The host boots once it starts the game; every player boots from NetPlay's start message.
+
+Environment: `ORCA_ROOM` (code; with `ORCA_JOIN=1` join it, else host it), `ORCA_NAME`,
+`ORCA_NETPLAY_AUTOSTART=<n>` (the host starts once n players are in), `ORCA_NETPLAY_BUFFER=<0..64|auto>`.
+
+Lines to the app (`orca netplay ...`, one per line, nothing else):
+`lobby <code> host|join`, `players <n>`, `buffer <n>`, `desync <frame>`, `start`, `start_aborted`,
+`start_refused`, `ended <reason>` (left, lost, error, host_left, no_host, boot, server, tunnel,
+connect, room, `room <code>`). Commands from the app: `netplay start` (host), `netplay buffer
+<n|auto>`, `netplay leave`.
+
+Test: `nptest.ps1` in the lead's kit runs two headless, muted copies on one PC against a staging
+dev room (A hosts with `ORCA_NETPLAY_AUTOSTART=2`, B joins) and passes when both print `start`.
 
 ## The sandbox
 

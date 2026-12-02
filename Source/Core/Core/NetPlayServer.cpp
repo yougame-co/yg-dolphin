@@ -59,6 +59,7 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/NetPlayClient.h"  //for NetPlayUI
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -157,14 +158,21 @@ NetPlayServer::NetPlayServer(const u16 port, const bool forward_port, NetPlayUI*
     ENetAddress serverAddr;
     serverAddr.host = ENET_HOST_ANY;
     serverAddr.port = port;
+    // Orca netplay: every player reaches this server through the YouGame room's loopback tunnel
+    // (DolphinNoGUI/Netplay.cpp), so it listens on loopback only and joins no public index.
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+      enet_address_set_host(&serverAddr, "127.0.0.1");
     m_server = enet_host_create(&serverAddr, 10, CHANNEL_COUNT, 0, 0);
     if (m_server != nullptr)
     {
-      m_server->mtu = std::min(m_server->mtu, NetPlay::MAX_ENET_MTU);
+      m_server->mtu = std::min(m_server->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                             NetPlay::MAX_ENET_MTU);
       m_server->intercept = Common::ENet::InterceptCallback;
     }
 
-    SetupIndex();
+    if (!orca_netplay)
+      SetupIndex();
   }
   if (m_server != nullptr)
   {
