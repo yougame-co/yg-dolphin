@@ -46,6 +46,7 @@
 #include "Core/HW/Wiimote.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -203,12 +204,14 @@ static void DoState(Core::System& system, PointerWrap& p)
 #endif  // USE_RETRO_ACHIEVEMENTS
 }
 
-static bool CheckIfStateLoadIsAllowed(Core::System& system)
+static bool CheckIfStateLoadIsAllowed(Core::System& system, bool at_boot = false)
 {
   if (!Core::IsRunningOrStarting(system))
     return false;
 
-  if (NetPlay::IsNetPlayRunning())
+  // Orca netplay's mid-game join boots every player from the host's state (NetPlayClient::StartGame): only that
+  // boot may load one under NetPlay. Any other NetPlay keeps upstream's refusal.
+  if (NetPlay::IsNetPlayRunning() && !(at_boot && Orca::Netplay::Active()))
   {
     OSD::AddMessage("Loading savestates is disabled in Netplay to prevent desyncs");
     return false;
@@ -899,6 +902,22 @@ void LoadAs(Core::System& system, std::string filename)
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
     LoadAsFromCore(system, std::move(filename));
   });
+}
+
+void LoadAsAtBoot(Core::System& system, std::string filename)
+{
+  if (!CheckIfStateLoadIsAllowed(system, true))
+    return;
+
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
+    LoadAsFromCore(system, std::move(filename));
+  });
+}
+
+bool SavesDone()
+{
+  std::unique_lock lk{s_state_saves_in_progress, std::try_to_lock};
+  return lk.owns_lock();
 }
 
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
