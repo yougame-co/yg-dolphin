@@ -63,6 +63,8 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -135,7 +137,16 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
   if (!traversal_config.use_traversal)
   {
     // Direct Connection
-    m_client = enet_host_create(nullptr, 1, CHANNEL_COUNT, 0, 0);
+    // Orca netplay: the host is a loopback tunnel in this process, so bind to loopback only (no
+    // firewall prompt, nothing reachable from outside).
+    ENetAddress local_addr{};
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+    {
+      enet_address_set_host(&local_addr, "127.0.0.1");
+      local_addr.port = 0;
+    }
+    m_client = enet_host_create(orca_netplay ? &local_addr : nullptr, 1, CHANNEL_COUNT, 0, 0);
 
     if (m_client == nullptr)
     {
@@ -143,7 +154,8 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
       return;
     }
 
-    m_client->mtu = std::min(m_client->mtu, NetPlay::MAX_ENET_MTU);
+    m_client->mtu = std::min(m_client->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                           NetPlay::MAX_ENET_MTU);
 
     ENetAddress addr;
     enet_address_set_host(&addr, address.c_str());
@@ -1042,6 +1054,20 @@ void NetPlayClient::OnSyncSaveData(sf::Packet& packet)
     OnSyncSaveDataGBA(packet);
     break;
 
+  case SyncSaveDataID::OrcaJoinState:
+  {
+    const std::string dir = File::GetUserPath(D_STATESAVES_IDX);
+    const std::string path = dir + "orca-join.sav";
+    const bool ok = File::CreateFullPath(dir) &&
+                    (!File::Exists(path) || File::Delete(path)) &&
+                    DecompressPacketIntoFile(packet, path);
+    INFO_LOG_FMT(NETPLAY, "Orca netplay: join state {}", ok ? "received" : "failed");
+    if (ok)
+      SetJoinStatePath(path);
+    SyncSaveDataResponse(ok);
+  }
+  break;
+
   default:
     PanicAlertFmtT("Unknown SYNC_SAVE_DATA message received with id: {0}", static_cast<u8>(sub_id));
     break;
@@ -1820,6 +1846,15 @@ bool NetPlayClient::StartGame(const std::string& path)
                                         File::DeleteDirRecursively(redirect_path);
                                     });
 
+  {
+    std::lock_guard lk(m_join_state_lock);
+    if (!m_join_state_path.empty())
+    {
+      boot_session_data->SetSavestateData(std::exchange(m_join_state_path, {}),
+                                          DeleteSavestateAfterBoot::Yes);
+    }
+  }
+
   m_net_settings.local_player_id = m_local_player->pid;
   boot_session_data->SetNetplaySettings(std::make_unique<NetPlay::NetSettings>(m_net_settings));
 
@@ -2153,6 +2188,13 @@ bool NetPlayClient::PollLocalPad(const int local_pad, sf::Packet& packet)
   {
     pad_status = GCAdapter::Input(local_pad);
   }
+  else if (const auto app_pad = Orca::Netplay::Active() ?
+                                   Orca::UX::LocalPad(local_pad, true) :
+                                   std::nullopt)
+  {
+    // Orca netplay: the YouGame app's controllers (its stdio snapshots), as in a session.
+    pad_status = *app_pad;
+  }
   else
   {
     pad_status = Pad::GetStatus(local_pad);
@@ -2317,6 +2359,12 @@ void NetPlayClient::Stop()
     SendStopGamePacket();
   else
     StopGame();
+}
+
+void NetPlayClient::SetJoinStatePath(std::string path)
+{
+  std::lock_guard lk(m_join_state_lock);
+  m_join_state_path = std::move(path);
 }
 
 void NetPlayClient::RequestStopGame()
