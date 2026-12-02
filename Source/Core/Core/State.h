@@ -99,6 +99,12 @@ void Load(Core::System& system, u32 slot);
 
 void SaveAs(Core::System& system, std::string filename);
 void LoadAs(Core::System& system, std::string filename);
+// The state a game boots from (BootSessionData's savestate path). Unlike LoadAs this is allowed in
+// NetPlay: a boot state there is the one every player received before the start (Orca netplay's
+// join mid-game), so all of them boot from the same state.
+void LoadAsAtBoot(Core::System& system, std::string filename);
+// True once every state save already asked for is written to its file. Never waits.
+bool SavesDone();
 
 void LoadLastSaved(Core::System& system, int i = 1);
 void SaveFirstSaved(Core::System& system);

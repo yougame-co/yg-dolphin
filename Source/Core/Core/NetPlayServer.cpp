@@ -59,6 +59,7 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/NetPlayClient.h"  //for NetPlayUI
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -157,14 +158,21 @@ NetPlayServer::NetPlayServer(const u16 port, const bool forward_port, NetPlayUI*
     ENetAddress serverAddr;
     serverAddr.host = ENET_HOST_ANY;
     serverAddr.port = port;
+    // Orca netplay: every player reaches this server through the YouGame room's loopback tunnel
+    // (DolphinNoGUI/Netplay.cpp), so it listens on loopback only and joins no public index.
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+      enet_address_set_host(&serverAddr, "127.0.0.1");
     m_server = enet_host_create(&serverAddr, 10, CHANNEL_COUNT, 0, 0);
     if (m_server != nullptr)
     {
-      m_server->mtu = std::min(m_server->mtu, NetPlay::MAX_ENET_MTU);
+      m_server->mtu = std::min(m_server->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                             NetPlay::MAX_ENET_MTU);
       m_server->intercept = Common::ENet::InterceptCallback;
     }
 
-    SetupIndex();
+    if (!orca_netplay)
+      SetupIndex();
   }
   if (m_server != nullptr)
   {
@@ -1830,14 +1838,25 @@ bool NetPlayServer::SyncSaveData(const SaveSyncInfo& sync_info)
 
   m_save_data_synced_players = 0;
 
+  const std::string join_state = std::exchange(m_join_state_path, {});
   {
     sf::Packet pac;
     pac << MessageID::SyncSaveData;
     pac << SyncSaveDataID::Notify;
-    pac << sync_info.save_count;
+    pac << static_cast<u8>(sync_info.save_count + (join_state.empty() ? 0 : 1));
 
     // send this on the chunked data channel to ensure it's sequenced properly
     SendAsyncToClients(std::move(pac), 0, CHUNKED_DATA_CHANNEL);
+  }
+
+  if (!join_state.empty())
+  {
+    sf::Packet pac;
+    pac << MessageID::SyncSaveData;
+    pac << SyncSaveDataID::OrcaJoinState;
+    if (!CompressFileIntoPacket(join_state, pac))
+      return false;
+    SendChunkedToClients(std::move(pac), 1, "Join state");
   }
 
   if (sync_info.save_count == 0)

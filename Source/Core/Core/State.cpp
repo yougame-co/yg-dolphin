@@ -203,12 +203,12 @@ static void DoState(Core::System& system, PointerWrap& p)
 #endif  // USE_RETRO_ACHIEVEMENTS
 }
 
-static bool CheckIfStateLoadIsAllowed(Core::System& system)
+static bool CheckIfStateLoadIsAllowed(Core::System& system, bool at_boot = false)
 {
   if (!Core::IsRunningOrStarting(system))
     return false;
 
-  if (NetPlay::IsNetPlayRunning())
+  if (NetPlay::IsNetPlayRunning() && !at_boot)
   {
     OSD::AddMessage("Loading savestates is disabled in Netplay to prevent desyncs");
     return false;
@@ -899,6 +899,22 @@ void LoadAs(Core::System& system, std::string filename)
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
     LoadAsFromCore(system, std::move(filename));
   });
+}
+
+void LoadAsAtBoot(Core::System& system, std::string filename)
+{
+  if (!CheckIfStateLoadIsAllowed(system, true))
+    return;
+
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
+    LoadAsFromCore(system, std::move(filename));
+  });
+}
+
+bool SavesDone()
+{
+  std::unique_lock lk{s_state_saves_in_progress, std::try_to_lock};
+  return lk.owns_lock();
 }
 
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
