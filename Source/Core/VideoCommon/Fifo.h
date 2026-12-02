@@ -71,6 +71,8 @@ public:
   void FlushGpu();
   void RunGpu();
   void GpuMaySleep();
+  // Dual core: wakes the video thread so it runs queued requests now.
+  void WakeGpuThread();
   void RunGpuLoop();
   void ExitGpuLoop();
   void EmulatorState(bool running);

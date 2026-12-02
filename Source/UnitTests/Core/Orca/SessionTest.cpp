@@ -153,9 +153,23 @@ public:
     const auto it = m_snapshots.find(frame);
     if (it == m_snapshots.end())
       return std::nullopt;
+    // Like RingPort: the map is made with the checksum, since the snapshot leaves the ring soon.
+    // Only block 3 depends on the state.
+    if (block_maps)
+      m_block_maps[frame] = {7, 7, 7, static_cast<u16>(it->second), 7, 7, 7, 7};
     return it->second;
   }
+  std::vector<u16> BlockMap(int frame) const override
+  {
+    const auto it = m_block_maps.find(frame);
+    return it == m_block_maps.end() ? std::vector<u16>{} : it->second;
+  }
+  std::string HostCpu() const override { return host_cpu; }
   void ResetPacing() override { ++m_pacing_resets; }
+  void StretchPacing(std::chrono::microseconds per_frame, int frames) override
+  {
+    m_stretches.emplace_back(per_frame, frames);
+  }
   double SaveMs() const override { return save_ms; }
   double NowMs() const override { return now_ms; }
 
@@ -178,6 +192,10 @@ public:
   size_t ring_slots = 0;
   double save_ms = 0;
   double now_ms = 0;
+  // Game::BlockMap and Game::HostCpu (off: no maps, as before block maps existed).
+  bool block_maps = false;
+  std::string host_cpu;
+  std::map<int, std::vector<u16>> m_block_maps;
   std::vector<int> m_ring;
   size_t m_next = 0;
   std::map<int, u64> m_snapshots;
@@ -192,6 +210,8 @@ public:
   Pads m_pads{};
   bool m_resimulating = false;
   int m_pacing_resets = 0;
+  // Every StretchPacing call: per frame, and how many frames.
+  std::vector<std::pair<std::chrono::microseconds, int>> m_stretches;
   std::optional<int> m_corrupt_at;
 };
 
@@ -1300,6 +1320,53 @@ TEST(OrcaSession, DetectsDesync)
   EXPECT_TRUE(detected) << match.a->session.Error() << " / " << match.b->session.Error();
 }
 
+// With block maps, both players swap theirs after the checksums differ and each names the same
+// differing block and its own CPU.
+TEST(OrcaSession, DesyncSwapsBlockMaps)
+{
+  Match match(Config{}, 3, 1);
+  for (Player* p : {match.a.get(), match.b.get()})
+  {
+    p->game.block_maps = true;
+    p->game.host_cpu = p == match.a.get() ? "cpu A, avx512 0" : "cpu B, avx512 1";
+  }
+  match.b->game.m_corrupt_at = 100;
+  match.Play(600);
+  for (Player* p : {match.a.get(), match.b.get()})
+  {
+    const std::string& error = p->session.Error();
+    EXPECT_TRUE(error.starts_with("Desync at frame 120")) << error;
+    EXPECT_NE(error.find("1 of 8 blocks differ: 3"), std::string::npos) << error;
+    EXPECT_EQ(p->session.DesyncBlocks(), std::vector<int>{3});
+  }
+  EXPECT_NE(match.a->session.Error().find("cpu A, avx512 0"), std::string::npos);
+  EXPECT_NE(match.b->session.Error().find("cpu B, avx512 1"), std::string::npos);
+}
+
+// A peer whose map never comes: the desync still ends the session, saying so.
+TEST(OrcaSession, DesyncWithoutPeerMapStillEnds)
+{
+  Match match(Config{}, 3, 1);
+  match.a->game.block_maps = true;
+  match.b->game.block_maps = true;
+  // Seat 2's maps are lost on the way.
+  match.net.tamper = [](int from, Packet* packet) {
+    if (from == 1)
+    {
+      packet->desync_frame.reset();
+      packet->desync_map.clear();
+    }
+  };
+  match.b->game.m_corrupt_at = 100;
+  match.Play(600);
+  const std::string& error = match.a->session.Error();
+  EXPECT_TRUE(error.starts_with("Desync at frame 120")) << error;
+  EXPECT_NE(error.find("no block map came from the others"), std::string::npos) << error;
+  EXPECT_TRUE(match.a->session.DesyncBlocks().empty());
+  EXPECT_NE(match.b->session.Error().find("1 of 8 blocks differ: 3"), std::string::npos)
+      << match.b->session.Error();
+}
+
 TEST(OrcaPadCodec, NeutralIsZeroAndRoundTrips)
 {
   EXPECT_EQ(EncodePad(GCPadStatus{}), Pad{});
@@ -1794,6 +1861,135 @@ TEST(OrcaSessionTimeSync, StepSessionReadsThePadAgainAfterAWait)
     ++checked;
   }
   EXPECT_GT(checked, 5);
+}
+
+// Config::fine_time_sync (test only): a steady lead under one frame is given back by stretching the
+// next window's frames, a lead over one frame still waits, and nothing the session decides changes:
+// the stretch is local pacing only.
+TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
+{
+  // Session.cpp's TIME_SYNC_FRAMES, FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD.
+  static constexpr int WINDOW = 30;
+  static constexpr double FINE_MIN = 0.1;
+  static constexpr double LEAD = 1.0;
+  Config config;
+  config.max_delay = config.input_delay;  // keep the delay out of it
+  const double frame_us = 1'000'000.0 / config.frame_rate;
+  struct Played
+  {
+    std::unique_ptr<Match> match;
+    // A's balance at each time-sync window it closed, and the stretch per frame it asked for.
+    std::vector<double> balances;
+    std::vector<std::optional<std::chrono::microseconds>> stretches;
+  };
+  // Equal clocks, but B reports a lead `understate` tenths of a frame smaller than its own, so A
+  // finds itself ahead by understate / 20 frames: the balance is half the difference.
+  const auto play = [&config, frame_us](bool fine, int understate) {
+    config.fine_time_sync = fine;
+    Played played;
+    played.match = std::make_unique<Match>(config, 3, 1);
+    Match& match = *played.match;
+    match.rtt_samples = true;
+    match.net.tamper = [understate](int from, Packet* packet) {
+      if (from == 1 && packet->advantage)
+        *packet->advantage -= understate;
+    };
+    const auto& calls = match.a->game.m_stretches;
+    size_t asked = 0;
+    int windows = 0;
+    for (int t = 0; t < 2400; ++t)
+    {
+      // A runs at most one new frame per tick, so at most one window closes.
+      match.Play(1);
+      const Stats& a = match.a->session.GetStats();
+      if (a.sync_windows == windows)
+      {
+        EXPECT_EQ(calls.size(), asked) << "tick " << t;
+        continue;
+      }
+      EXPECT_EQ(a.sync_windows, windows + 1) << "tick " << t;
+      windows = a.sync_windows;
+      played.balances.push_back(a.frame_advantage);
+      if (calls.size() == asked)
+      {
+        EXPECT_EQ(a.stretch_us, 0) << "tick " << t;
+        played.stretches.push_back(std::nullopt);
+        continue;
+      }
+      EXPECT_EQ(calls.size(), asked + 1) << "tick " << t;
+      asked = calls.size();
+      EXPECT_EQ(calls.back().second, WINDOW);
+      EXPECT_EQ(calls.back().first.count(), a.stretch_us);
+      played.stretches.push_back(calls.back().first);
+    }
+    ExpectClean(match);
+    EXPECT_GT(match.CompareConfirmed(), 2000);
+    // A window asks for a stretch exactly when its balance is in the band, and spreads that much
+    // of a frame period evenly over the next window.
+    for (size_t i = 0; i < played.balances.size(); ++i)
+    {
+      const double balance = played.balances[i];
+      const bool in_band = fine && balance > FINE_MIN && balance <= LEAD;
+      EXPECT_EQ(played.stretches[i].has_value(), in_band)
+          << "window " << i << ", balance " << balance;
+      if (in_band && played.stretches[i])
+      {
+        EXPECT_NEAR(static_cast<double>(played.stretches[i]->count()),
+                    balance * frame_us / WINDOW, 1.0);
+        EXPECT_LT(played.stretches[i]->count(), 600);
+      }
+    }
+    return played;
+  };
+  // The flag only adds StretchPacing calls: both machines run the same frames with the same
+  // inputs, roll back and wait alike, and measure the same balances.
+  const auto expect_same = [](const Played& x, const Played& y) {
+    for (int i = 0; i < 2; ++i)
+    {
+      const Player& p = i == 0 ? *x.match->a : *x.match->b;
+      const Player& q = i == 0 ? *y.match->a : *y.match->b;
+      EXPECT_EQ(p.game.m_history, q.game.m_history) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().waits, q.session.GetStats().waits) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().rollbacks, q.session.GetStats().rollbacks) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().resimulated_frames, q.session.GetStats().resimulated_frames)
+          << "seat " << i;
+    }
+    EXPECT_EQ(x.balances, y.balances);
+  };
+
+  // Half a frame ahead: nearly every window asks for about half a frame back, and nobody waits.
+  const Played fine = play(true, 10);
+  EXPECT_EQ(fine.match->a->session.GetStats().waits, 0);
+  EXPECT_EQ(fine.match->b->session.GetStats().waits, 0);
+  ASSERT_GT(fine.balances.size(), 60u);
+  double given_back_us = 0;
+  int stretched = 0;
+  for (const auto& stretch : fine.stretches)
+  {
+    if (!stretch)
+      continue;
+    given_back_us += static_cast<double>(stretch->count()) * WINDOW;
+    ++stretched;
+  }
+  ASSERT_GT(stretched, 0);
+  EXPECT_GT(stretched * 10, static_cast<int>(fine.stretches.size()) * 9);
+  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.5, 0.15);
+
+  // Off (the default): no stretch is asked for, and the match plays exactly the same.
+  const Played off = play(false, 10);
+  EXPECT_TRUE(off.match->a->game.m_stretches.empty());
+  EXPECT_TRUE(off.match->b->game.m_stretches.empty());
+  expect_same(fine, off);
+
+  // A frame and a half ahead: that window waits as before instead of stretching (checked per
+  // window above), with or without the flag.
+  const Played over = play(true, 30);
+  const Played over_off = play(false, 30);
+  EXPECT_GE(over.match->a->session.GetStats().waits, 1);
+  EXPECT_TRUE(std::any_of(over.balances.begin(), over.balances.end(),
+                          [](double balance) { return balance > LEAD; }));
+  EXPECT_TRUE(over_off.match->a->game.m_stretches.empty());
+  expect_same(over, over_off);
 }
 
 TEST(OrcaSessionTimeSync, UnequalRelayRoundTrips)
@@ -3143,6 +3339,36 @@ TEST(OrcaSessionSparse, SavesDropByKUnderConstantPrediction)
       EXPECT_GT(ratio, still ? 0.9 * k : 0.7 * k) << "k " << k;
     }
   }
+}
+
+// Inputs always arrive in time, so nothing is predicted: without confirmed_snapshot_every only the
+// checksum frames are saved; with it, a confirmed frame every n frames too, and the game is the same.
+TEST(OrcaSessionSparse, ConfirmedSavesKeepCadence)
+{
+  std::array<u64, 2> final_state{};
+  std::array<double, 2> per_frame{};
+  for (const int n : {0, 6})
+  {
+    SCOPED_TRACE(::testing::Message() << "confirmed saves every " << n);
+    Config config;
+    config.confirmed_snapshot_every = n;
+    config.max_delay = config.input_delay;
+    Match match(config, 0, 0);
+    match.Play(3000);
+    ExpectClean(match);
+    const Stats& stats = match.a->session.GetStats();
+    EXPECT_EQ(stats.rollbacks, 0);
+    EXPECT_GT(stats.checksums_matched, 40);
+    const int i = n == 0 ? 0 : 1;
+    per_frame[i] = static_cast<double>(stats.saves) / match.a->session.CurrentFrame();
+    const auto late = match.a->game.m_history.find(2800);
+    ASSERT_NE(late, match.a->game.m_history.end());
+    final_state[i] = late->second;
+  }
+  EXPECT_LT(per_frame[0], 1.5 / Config{}.checksum_every);
+  EXPECT_GT(per_frame[1], 0.9 / 6);
+  EXPECT_LT(per_frame[1], 1.0 / 6 + 1.5 / Config{}.checksum_every);
+  EXPECT_EQ(final_state[1], final_state[0]);
 }
 
 // The first wrong frame falls between two snapshots: the rollback loads the newest snapshot before
