@@ -470,8 +470,11 @@ int SyncTestLoadEvery()
 
 SnapshotRing& Ring()
 {
-  static SnapshotRing ring(static_cast<std::size_t>(std::max(s_synctest_k, s_bench_k)) +
-                           static_cast<std::size_t>(SyncTestLoadEvery()) + 1);
+  // The keyframe test loads an image that far back: undoing the NAND writes since needs the ring's
+  // oldest snapshot to be older.
+  const int keyframe_k = s_keyframe_test >= 0 ? KEYFRAME_TEST_FRAMES : 0;
+  static SnapshotRing ring(static_cast<std::size_t>(
+      std::max({s_synctest_k, s_bench_k, keyframe_k}) + SyncTestLoadEvery() + 1));
   return ring;
 }
 
