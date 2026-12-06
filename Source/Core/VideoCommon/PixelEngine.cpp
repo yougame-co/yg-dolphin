@@ -179,6 +179,10 @@ void PixelEngineManager::SetTokenFinish_OnMainThread_Static(Core::System& system
 
 void PixelEngineManager::SetTokenFinish_OnMainThread(u64 userdata, s64 cycles_late)
 {
+  // Next-gen dual core: the game is about to see the draw done or token, so the video thread must
+  // be done with the commands before it, which may read memory the game then reuses. A pure wait.
+  m_system.GetFifo().WaitForSyncPoints();
+
   std::unique_lock lk(m_token_finish_mutex);
   m_event_raised = false;
 

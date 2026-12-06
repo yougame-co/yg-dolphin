@@ -20,6 +20,7 @@
 
 #include "Common/HookableEvent.h"
 #include "Core/Core.h"
+#include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/QueueApp.h"
@@ -357,6 +358,8 @@ std::atomic<bool> s_visible{true};  // whether the app shows the game
 // The requested dim percent, and the level last drawn, eased toward it on the video thread.
 // `s_dim_at` is the ImGui time of that draw (-1 if none yet).
 std::atomic<int> s_dim{0};
+// The app's "osd-top", in physical pixels (SetOsdTop).
+std::atomic<int> s_osd_top{0};
 float s_dim_shown = 0;
 double s_dim_at = -1;
 std::optional<PictureArea> s_test_picture;
@@ -1032,10 +1035,13 @@ void DrawScene()
   Yg::Warm();
   const YgOrb::Model::View yg = YgOrb::HostView(now);
   // Dolphin's OSD messages are drawn top left before this. While the YouGame button shows they
-  // move below it, from the next frame. A button parked out of view leaves them at the top.
+  // move below it, from the next frame. A button parked out of view leaves them at the top, unless
+  // the app's own overlay holds it (SetOsdTop). Set before any early return.
   const bool yg_shown = YgOrb::ButtonShown(yg);
+  const int app_top =
+      OsdTopPixels(s_osd_top.load(std::memory_order_relaxed), ImGui::GetIO().DisplaySize.y);
   if (!yg_shown)
-    OSD::SetObscuredPixelsTop(0);
+    OSD::SetObscuredPixelsTop(app_top);
   if (s.Empty() && !yg.on && !yg.showing)
     return;
   ImVec2 pic, pic_size;
@@ -1175,7 +1181,7 @@ void DrawScene()
   float y = DrawCorner(dl, f, ImVec2(corner_x, vis.y + margin), unit);
   // Without the button, Dolphin's messages start below the corner.
   if (!yg_top && corner_now > 0)
-    OSD::SetObscuredPixelsTop(static_cast<int>(y));
+    OSD::SetObscuredPixelsTop(std::max(static_cast<int>(y), app_top));
   if (!f.waiting.empty())
   {
     const float top = std::max(vis.y + vis_size.y * 0.18f, centre.max.y + 1.5f * unit);
@@ -1207,7 +1213,7 @@ void DrawScene()
     const Kit::Box pill =
         YgOrb::DrawPill(dl, yg, std::span<const YgOrb::PillRow>(rows.data(), n), now, pill_right);
     const float under = std::max(orb.max.y, pill.max.y > pill.min.y ? pill.max.y : 0.0f);
-    OSD::SetObscuredPixelsTop(static_cast<int>(under + 0.8f * unit));
+    OSD::SetObscuredPixelsTop(std::max(static_cast<int>(under + 0.8f * unit), app_top));
   }
   else if (!f.toasts.empty() || !f.chats.empty())
   {
@@ -1260,11 +1266,14 @@ void DrawDim()
       IM_COL32(0, 0, 0, static_cast<int>(std::lround(255.0f * std::min(s_dim_shown, 1.0f)))));
 }
 
-// The host overlay: the scene, then the dim, even when the scene returned early.
+// The host overlay: the scene, then the dim, even when the scene returned early, then the Brawl
+// Online entry's panel on its character select, and the Brawl Online sign-in screen when one is open
+// (nothing otherwise).
 void Draw()
 {
   DrawScene();
   DrawDim();
+  BrawlOnlineSignIn::Draw();
 }
 }  // namespace
 
@@ -1312,6 +1321,19 @@ void SetDim(int percent)
 int Dim()
 {
   return s_dim.load(std::memory_order_relaxed);
+}
+
+void SetOsdTop(int pixels)
+{
+  s_osd_top.store(std::clamp(pixels, 0, OSD_TOP_MAX), std::memory_order_relaxed);
+}
+
+int OsdTopPixels(int pixels, float display_height)
+{
+  // !(<=) also rejects NaN.
+  if (pixels <= 0 || !(static_cast<float>(pixels) <= display_height))
+    return 0;
+  return pixels;
 }
 
 float OverlayUnit(float display_height)
@@ -1460,6 +1482,21 @@ void RepresentDuringStall(int stalled_ms)
   if (took > 50)
     s_off_this_stall = true;
   s_last = NowMs();
+}
+
+void RepresentDuringJoinWait()
+{
+  static double s_last = 0;
+  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
+    return;
+  const double now = NowMs();
+  if (now - s_last < 250)
+    return;
+  s_last = now;
+  AsyncRequests::GetInstance()->PushEvent([] {
+    if (g_presenter)
+      g_presenter->RepresentWaiting();
+  });
 }
 
 void InitOverlay()

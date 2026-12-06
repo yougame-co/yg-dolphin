@@ -229,7 +229,9 @@ enum class SyncSaveDataID : u8
   RawData = 3,
   GCIData = 4,
   WiiData = 5,
-  GBAData = 6
+  GBAData = 6,
+  // Orca netplay: the state a player joining mid-game boots from (NetPlayServer::SetJoinState).
+  OrcaJoinState = 7
 };
 
 enum class SyncCodeID : u8

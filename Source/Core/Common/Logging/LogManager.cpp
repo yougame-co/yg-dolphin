@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <fmt/chrono.h>
 #include <fmt/format.h>
@@ -58,6 +62,111 @@ private:
   std::mutex m_log_lock;
   std::ofstream m_logfile;
   bool m_enable;
+};
+
+// Orca: the console listener writes to stdout/stderr, which the YouGame app reads through a pipe.
+// If the app stops draining it, a direct write blocks whichever thread logged, the netplay and room
+// threads included (a Double Dash host lost its room that way). Lines go to a bounded queue drained
+// by one writer thread; when the queue is full, lines are dropped and counted, never waited on.
+// An error line waits briefly for the queue to drain, so the line before an abort still gets out.
+// Shutdown waits a moment for the writer, then leaves it (and the state it shares) behind rather
+// than hang on a pipe nobody reads.
+class AsyncLogListener : public LogListener
+{
+public:
+  explicit AsyncLogListener(std::unique_ptr<LogListener> inner)
+      : m_state(std::make_shared<State>(std::move(inner)))
+  {
+    m_thread = std::thread([state = m_state] { Run(*state); });
+  }
+
+  ~AsyncLogListener() override
+  {
+    {
+      std::unique_lock lk(m_state->lock);
+      m_state->stop = true;
+      m_state->cv.notify_all();
+      m_state->idle_cv.wait_for(lk, std::chrono::milliseconds(200),
+                                [this] { return m_state->finished; });
+    }
+    if (m_state->finished)
+      m_thread.join();
+    else
+      m_thread.detach();
+  }
+
+  void Log(LogLevel level, const char* msg) override
+  {
+    std::unique_lock lk(m_state->lock);
+    const size_t len = std::strlen(msg);
+    if (m_state->bytes + len > MAX_BYTES && !m_state->queue.empty())
+    {
+      ++m_state->dropped;
+    }
+    else
+    {
+      m_state->bytes += len;
+      m_state->queue.emplace_back(level, msg);
+    }
+    m_state->cv.notify_all();
+    if (level == LogLevel::LERROR)
+    {
+      m_state->idle_cv.wait_for(lk, std::chrono::milliseconds(50), [this] {
+        return m_state->queue.empty() && !m_state->writing;
+      });
+    }
+  }
+
+private:
+  static constexpr size_t MAX_BYTES = 1024 * 1024;
+
+  struct State
+  {
+    explicit State(std::unique_ptr<LogListener> inner_) : inner(std::move(inner_)) {}
+    std::unique_ptr<LogListener> inner;
+    std::mutex lock;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    std::deque<std::pair<LogLevel, std::string>> queue;
+    size_t bytes = 0;
+    size_t dropped = 0;
+    bool writing = false;
+    bool stop = false;
+    bool finished = false;
+  };
+
+  static void Run(State& st)
+  {
+    std::unique_lock lk(st.lock);
+    while (true)
+    {
+      st.cv.wait(lk, [&st] { return st.stop || !st.queue.empty() || st.dropped != 0; });
+      if (st.queue.empty() && st.dropped == 0)
+        break;
+      std::deque<std::pair<LogLevel, std::string>> batch;
+      batch.swap(st.queue);
+      const size_t dropped = std::exchange(st.dropped, 0);
+      st.bytes = 0;
+      st.writing = true;
+      lk.unlock();
+      if (dropped != 0)
+      {
+        const std::string note =
+            fmt::format("W[LOG]: {} log lines dropped (output not read fast enough)\n", dropped);
+        st.inner->Log(LogLevel::LWARNING, note.c_str());
+      }
+      for (const auto& [level, line] : batch)
+        st.inner->Log(level, line.c_str());
+      lk.lock();
+      st.writing = false;
+      st.idle_cv.notify_all();
+    }
+    st.finished = true;
+    st.idle_cv.notify_all();
+  }
+
+  std::shared_ptr<State> m_state;
+  std::thread m_thread;
 };
 
 void GenericLogFmtImpl(LogLevel level, LogType type, const char* file, int line,
@@ -157,7 +266,8 @@ LogManager::LogManager()
 
   RegisterListener(LogListener::FILE_LISTENER,
                    std::make_unique<FileLogListener>(File::GetUserPath(F_MAINLOG_IDX)));
-  RegisterListener(LogListener::CONSOLE_LISTENER, std::make_unique<ConsoleListener>());
+  RegisterListener(LogListener::CONSOLE_LISTENER,
+                   std::make_unique<AsyncLogListener>(std::make_unique<ConsoleListener>()));
 
   // Set up log listeners
   SetEffectiveLogLevel();
