@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -63,6 +64,8 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -135,7 +138,16 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
   if (!traversal_config.use_traversal)
   {
     // Direct Connection
-    m_client = enet_host_create(nullptr, 1, CHANNEL_COUNT, 0, 0);
+    // Orca netplay: the host is a loopback tunnel in this process, so bind to loopback only (no
+    // firewall prompt, nothing reachable from outside).
+    ENetAddress local_addr{};
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+    {
+      enet_address_set_host(&local_addr, "127.0.0.1");
+      local_addr.port = 0;
+    }
+    m_client = enet_host_create(orca_netplay ? &local_addr : nullptr, 1, CHANNEL_COUNT, 0, 0);
 
     if (m_client == nullptr)
     {
@@ -143,7 +155,12 @@ NetPlayClient::NetPlayClient(const std::string& address, const u16 port, NetPlay
       return;
     }
 
-    m_client->mtu = std::min(m_client->mtu, NetPlay::MAX_ENET_MTU);
+    m_client->mtu = std::min(m_client->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                           NetPlay::MAX_ENET_MTU);
+    // Orca netplay: a mid-game join's state arrives as fast as the room's relay hands it over (the host's window is
+    // Orca::Netplay::JoinWindow() when set); ENet's own 256 KB receive buffer would drop a burst.
+    if (orca_netplay)
+      enet_socket_set_option(m_client->socket, ENET_SOCKOPT_RCVBUF, 1 << 22);
 
     ENetAddress addr;
     enet_address_set_host(&addr, address.c_str());
@@ -1042,6 +1059,20 @@ void NetPlayClient::OnSyncSaveData(sf::Packet& packet)
     OnSyncSaveDataGBA(packet);
     break;
 
+  case SyncSaveDataID::OrcaJoinState:
+  {
+    const std::string dir = File::GetUserPath(D_STATESAVES_IDX);
+    const std::string path = dir + "orca-join.sav";
+    const bool ok = File::CreateFullPath(dir) &&
+                    (!File::Exists(path) || File::Delete(path)) &&
+                    Orca::Netplay::UnpackJoinState(packet, path);
+    INFO_LOG_FMT(NETPLAY, "Orca netplay: join state {}", ok ? "received" : "failed");
+    if (ok)
+      SetJoinStatePath(path);
+    SyncSaveDataResponse(ok);
+  }
+  break;
+
   default:
     PanicAlertFmtT("Unknown SYNC_SAVE_DATA message received with id: {0}", static_cast<u8>(sub_id));
     break;
@@ -1168,6 +1199,13 @@ void NetPlayClient::OnSyncSaveDataWii(sf::Packet& packet)
   // Read the Mii data
   bool mii_data;
   packet >> mii_data;
+  if (!packet)
+  {
+    WARN_LOG_FMT(NETPLAY, "Received truncated Wii save data.");
+    SyncSaveDataResponse(false);
+    return;
+  }
+
   if (mii_data)
   {
     INFO_LOG_FMT(NETPLAY, "Received Mii data.");
@@ -1190,17 +1228,31 @@ void NetPlayClient::OnSyncSaveDataWii(sf::Packet& packet)
   // Read the saves
   u32 save_count;
   packet >> save_count;
+  if (!packet || save_count > IOS::HLE::FS::TOTAL_INODES)
+  {
+    WARN_LOG_FMT(NETPLAY, "Received invalid Wii save count.");
+    SyncSaveDataResponse(false);
+    return;
+  }
+
   INFO_LOG_FMT(NETPLAY, "Received data for {} Wii saves.", save_count);
   for (u32 n = 0; n < save_count; n++)
   {
     u64 title_id = Common::PacketReadU64(packet);
+    bool exists;
+    packet >> exists;
+    if (!packet)
+    {
+      WARN_LOG_FMT(NETPLAY, "Received truncated Wii save data.");
+      SyncSaveDataResponse(false);
+      return;
+    }
+
     titles.push_back(title_id);
     temp_fs->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL,
                             Common::GetTitleDataPath(title_id) + '/', 0, fs_modes);
     auto save = WiiSave::MakeNandStorage(temp_fs.get(), title_id);
 
-    bool exists;
-    packet >> exists;
     if (!exists)
     {
       INFO_LOG_FMT(NETPLAY, "No data for Wii save of title {:016x}.", title_id);
@@ -1243,14 +1295,35 @@ void NetPlayClient::OnSyncSaveDataWii(sf::Packet& packet)
     for (u8& byte : bk_header.mac_address)
       packet >> byte;
 
+    if (!packet || bk_header.size != WiiSave::BK_LISTED_SZ ||
+        bk_header.magic != WiiSave::BK_HDR_MAGIC ||
+        bk_header.number_of_files > IOS::HLE::FS::TOTAL_INODES ||
+        bk_header.number_of_files > bk_header.size_of_files / sizeof(WiiSave::FileHDR) ||
+        bk_header.size_of_files > std::numeric_limits<u32>::max() - WiiSave::FULL_CERT_SZ ||
+        bk_header.size_of_files + WiiSave::FULL_CERT_SZ != bk_header.total_size)
+    {
+      WARN_LOG_FMT(NETPLAY, "Received invalid Wii save metadata.");
+      SyncSaveDataResponse(false);
+      return;
+    }
+
     // Files
     std::vector<WiiSave::Storage::SaveFile> files;
+    files.reserve(bk_header.number_of_files);
     for (u32 i = 0; i < bk_header.number_of_files; i++)
     {
       WiiSave::Storage::SaveFile file;
       packet >> file.mode >> file.attributes;
       packet >> file.type;
       packet >> file.path;
+
+      if (!packet || (file.type != WiiSave::Storage::SaveFile::Type::File &&
+                      file.type != WiiSave::Storage::SaveFile::Type::Directory))
+      {
+        WARN_LOG_FMT(NETPLAY, "Received invalid Wii save file entry.");
+        SyncSaveDataResponse(false);
+        return;
+      }
 
       INFO_LOG_FMT(NETPLAY, "Received Wii save data of type {} at {}", static_cast<u8>(file.type),
                    file.path);
@@ -1280,6 +1353,12 @@ void NetPlayClient::OnSyncSaveDataWii(sf::Packet& packet)
 
   bool has_redirected_save;
   packet >> has_redirected_save;
+  if (!packet)
+  {
+    WARN_LOG_FMT(NETPLAY, "Received truncated Wii save data.");
+    SyncSaveDataResponse(false);
+    return;
+  }
   if (has_redirected_save)
   {
     INFO_LOG_FMT(NETPLAY, "Received redirected save.");
@@ -1820,6 +1899,15 @@ bool NetPlayClient::StartGame(const std::string& path)
                                         File::DeleteDirRecursively(redirect_path);
                                     });
 
+  {
+    std::lock_guard lk(m_join_state_lock);
+    if (!m_join_state_path.empty())
+    {
+      boot_session_data->SetSavestateData(std::exchange(m_join_state_path, {}),
+                                          DeleteSavestateAfterBoot::Yes);
+    }
+  }
+
   m_net_settings.local_player_id = m_local_player->pid;
   boot_session_data->SetNetplaySettings(std::make_unique<NetPlay::NetSettings>(m_net_settings));
 
@@ -2153,6 +2241,13 @@ bool NetPlayClient::PollLocalPad(const int local_pad, sf::Packet& packet)
   {
     pad_status = GCAdapter::Input(local_pad);
   }
+  else if (const auto app_pad = Orca::Netplay::Active() ?
+                                   Orca::UX::LocalPad(local_pad, true) :
+                                   std::nullopt)
+  {
+    // Orca netplay: the YouGame app's controllers (its stdio snapshots), as in a session.
+    pad_status = *app_pad;
+  }
   else
   {
     pad_status = Pad::GetStatus(local_pad);
@@ -2317,6 +2412,12 @@ void NetPlayClient::Stop()
     SendStopGamePacket();
   else
     StopGame();
+}
+
+void NetPlayClient::SetJoinStatePath(std::string path)
+{
+  std::lock_guard lk(m_join_state_lock);
+  m_join_state_path = std::move(path);
 }
 
 void NetPlayClient::RequestStopGame()

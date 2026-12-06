@@ -277,3 +277,16 @@ TEST(OrcaPanicDiag, ExceptionRingOldestFirst)
   EXPECT_EQ(two[0], "orca diag exc 2: 900:80000004/805b4000/80010000 "
                     "900:80000005/805b4000/80010000");
 }
+
+TEST(OrcaPanicDiag, AnInvalidAccessIsReportedOncePerInstruction)
+{
+  EXPECT_TRUE(Orca::PanicDiag::FirstAt(0x800ccebc, false));
+  EXPECT_FALSE(Orca::PanicDiag::FirstAt(0x800ccebc, false));
+  // A write by the same instruction is another report, as is another instruction.
+  EXPECT_TRUE(Orca::PanicDiag::FirstAt(0x800ccebc, true));
+  EXPECT_TRUE(Orca::PanicDiag::FirstAt(0x800ccec0, false));
+  // A full table reports nothing more.
+  for (u32 i = 0; i < 300; ++i)
+    Orca::PanicDiag::FirstAt(0x80100000 + i * 4, false);
+  EXPECT_FALSE(Orca::PanicDiag::FirstAt(0x80200000, false));
+}
