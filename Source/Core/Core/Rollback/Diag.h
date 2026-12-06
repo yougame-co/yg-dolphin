@@ -23,10 +23,18 @@ class System;
 //   YG_NTCOPY=1           copy RAM into snapshots with non-temporal stores (x86-64 only)
 //   YG_PAGEDIFF=<frame>   from that frame, count 4 KB pages of RAM that differ from 1, 2 and 4
 //                         frames earlier, bucketed per 1 MB
+//   YG_KEEPJIT=0|2        which compiled code a load keeps (Rollback.h CodeKeepCheck): 0 drops
+//                         the blocks of changed pages on every load, as before code was kept; 2
+//                         keeps all or nothing (A/B runs; not a measurement)
 //   YG_JITCODE_LOG=<path> log instruction words a JIT compile reads that differ from the previous
 //                         compile ("chg") or from RAM ("stale"), plus what invalidated that address
 //                         in between, cache clears, and free JIT code space
 // Results are logged when the harness stops at YG_EXIT_AFTER.
+namespace Rollback
+{
+enum class CodeKept;
+}
+
 namespace Rollback::Diag
 {
 bool KeepThrottle();
@@ -40,7 +48,11 @@ void LogSummary();
 void CopyRam(std::vector<u8>* dst, const u8* src, std::size_t size);
 void AddSnapshotSave(double state_ms, double mem1_ms, double mem2_ms);
 void AddCowSave(double state_ms, double protect_ms);
-void AddRingLoad(double ms, std::size_t changed_blocks);
+// `kept`: what the load did with compiled code (Rollback.h CodeKeepCheck); it dropped
+// `blocks_dropped` blocks.
+void AddRingLoad(double ms, std::size_t changed_blocks, CodeKept kept, std::size_t blocks_dropped);
+// JIT blocks compiled while one rollback's frames were re-run.
+void AddRerunCompiles(std::size_t blocks);
 void AddPortSave(double ms);
 void AddPortLoad(double ms);
 

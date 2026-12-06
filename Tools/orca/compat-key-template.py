@@ -18,7 +18,9 @@
 #
 #   compat-key-template.py template --source <orca checkout> --sys <build's Sys dir>
 #       (--scmrev <build>/Source/Core/Common/scmrev.h | --commit <40 hex>) --version <x.y.z>
-#       [--cover RSBE01 ...] [--out <file>]
+#       [--cover RSBE01 ...] [--staging] [--out <file>]
+#     --staging: the build is a staging build (ORCA_STAGING_BUILD=1). Only the builds before next-gen
+#     dual core key it: their staging sessions ran dual core (thread=true), their releases single core.
 #     The key code is fingerprinted (KEY_CODE below): when Online.cpp's key functions or the keyed
 #     settings change, this refuses until the tool, its TS port and the vectors are updated.
 #   compat-key-template.py derive --template <t.json> --pack <pack folder> [--json]
@@ -205,12 +207,26 @@ KEY_CODE = {
     # The same key; ProfileFromManifest gives brawl-rev2-results RSBE01 too (a case falling through to
     # brawl-rev2's), and that game's compat is 1, so its key differs from Brawl's only in ux=<engine>.1.
     "f86645e20656efe5": "pmv-e1e2 28ad53925c (0.3.48): c6a3154642413e35 plus builtin brawl-rev2-results",
+    # thread= is DualCoreKeyValue() instead of the CPU thread setting.
+    "2761a2c3ff773883": "next-gen dual core: f86645e20656efe5 with thread=1ng<revision>",
 }
+# The fingerprints whose thread= is the CPU thread setting itself (true or false).
+THREAD_IS_SETTING = {"c6a3154642413e35", "f86645e20656efe5"}
+# What makes every session of a newer build run next-gen dual core unless its environment says
+# otherwise (Profile.cpp SessionDualCore, SessionDualCoreNG, DualCoreKeyValue). Each must be in
+# Profile.cpp exactly once.
+DUAL_CORE_LINES = [
+    'const bool on = GetEnv("YG_DUAL_CORE") != "0";',
+    "return on ? 1 : 0; }(); return dual;",
+    'const bool on = GetEnv("ORCA_DUALCORE_NG") != "0";',
+    'return SessionDualCoreNG() ? fmt::format("1ng{}", ng_revision) : "1r";',
+]
 
 # The settings the key reads (UniversalKeyParts), as Profile.cpp ForEachUniversalSetting forces them
 # in a session: regexes over Profile.cpp, each must match exactly once.
 KEYED_SETTINGS = {
-    "thread": r"f\(Config::MAIN_CPU_THREAD, (false|true)\);",
+    # SessionDualCore(): see thread_value.
+    "thread": r"f\(Config::MAIN_CPU_THREAD, (false|true|SessionDualCore\(\) != 0)\);",
     "rtc_enable": r"f\(Config::MAIN_CUSTOM_RTC_ENABLE, (false|true)\);",
     "rtc": r"f\(Config::MAIN_CUSTOM_RTC_VALUE, (\d+)u\);",
     "sdcard": r"f\(Config::MAIN_WII_SD_CARD, (false|true)\);",
@@ -338,7 +354,23 @@ def make_game_id(file_name):
     return "ID-" + (file_name if dot < 0 else file_name[:dot])
 
 
-def make_template(source, sys_dir, commit, version, covers):
+def thread_value(fingerprint, setting, profile_cpp, staging):
+    """The key's thread= in a session of this build."""
+    by_session = setting == "SessionDualCore() != 0"
+    if fingerprint in THREAD_IS_SETTING:
+        if by_session:
+            return "true" if staging else "false"
+        if staging:
+            raise SystemExit("--staging: this Profile.cpp forces the CPU thread for every build")
+        return setting
+    flat = " ".join(profile_cpp.split())
+    for line in DUAL_CORE_LINES:
+        if not by_session or flat.count(line) != 1:
+            raise SystemExit(f"key code: Profile.cpp no longer runs every session in next-gen dual core ({line!r})")
+    return "1ng" + _one(r"constexpr int ng_revision = (\d+);", profile_cpp, "ng_revision")
+
+
+def make_template(source, sys_dir, commit, version, covers, staging=False):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise SystemExit("--commit must be 40 lowercase hex (the build's SCM_REV_STR)")
     fingerprint = key_code_fingerprint(source)
@@ -350,6 +382,7 @@ def make_template(source, sys_dir, commit, version, covers):
     with open(os.path.join(source, "Source/Core/Core/Orca/Profile.cpp"), encoding="utf-8") as f:
         profile_cpp = f.read()
     s = {k: _one(p, profile_cpp, k) for k, p in KEYED_SETTINGS.items()}
+    s["thread"] = thread_value(fingerprint, s["thread"], profile_cpp, staging)
     flat = " ".join(profile_cpp.split())
     for line, count in SI_LINES:
         if flat.count(line) != count:
@@ -591,6 +624,7 @@ def main(argv):
     tp.add_argument("--commit")
     tp.add_argument("--version", required=True)
     tp.add_argument("--cover", action="append", default=[])
+    tp.add_argument("--staging", action="store_true")
     tp.add_argument("--out")
     for name in ("derive", "check"):
         dp = sub.add_parser(name)
@@ -626,7 +660,7 @@ def main(argv):
         covers = a.cover or sorted(
             n[:-4] for n in os.listdir(os.path.join(a.sys, "Orca"))
             if re.fullmatch(r"[A-Z0-9]{6}\.ini", n))
-        t = make_template(a.source, a.sys, commit, a.version, covers)
+        t = make_template(a.source, a.sys, commit, a.version, covers, a.staging)
         text = json.dumps(t, indent=1, sort_keys=True) + "\n"
         if a.out:
             with open(a.out, "w", encoding="utf-8") as f:
