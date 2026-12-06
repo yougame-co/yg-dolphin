@@ -8,13 +8,20 @@
 #include <optional>
 #include <thread>
 
+#include <fmt/format.h>
+
+#include "Common/CPUDetect.h"
 #include "Common/Logging/Log.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
+#include "VideoCommon/Fifo.h"
+#include "VideoCommon/Present.h"
 
 namespace Rollback
 {
@@ -24,7 +31,65 @@ RingPort* s_active = nullptr;
 
 // How long a time-sync wait holds this machine: one NTSC (60 Hz) frame.
 constexpr std::chrono::microseconds FRAME_PERIOD{16'667};
+
+// ORCA_EARLY_ROLLBACK=0 rolls back only at frame boundaries, as before.
+bool EarlyRollbacksOn()
+{
+  static const bool s_on = Orca::GetEnv("ORCA_EARLY_ROLLBACK") != "0";
+  return s_on;
+}
+
+// What an early rollback costs per frame it goes back, load included (running average), and when
+// the one under way started. Emulation thread only.
+double s_early_frame_ms = 4.5;
+std::optional<TimePoint> s_early_start;
+int s_early_depth = 0;
+
+// Whether a rollback started now would be over by `due`. If not, it waits for the boundary: there
+// the input is sampled first, on time.
+bool FitsBefore(TimePoint due, int depth)
+{
+  const double left = std::chrono::duration<double, std::milli>(due - Clock::now()).count();
+  return left + 1 >= s_early_frame_ms * depth;
+}
+
 }  // namespace
+
+bool CanRollBackEarly(Core::System& system)
+{
+  if (!EarlyRollbacksOn() || !system.GetFifo().DualCoreNG())
+    return false;
+  if (g_presenter)
+    g_presenter->SetDefersPresents(true);
+  return true;
+}
+
+bool EarlyRollbackDue(Core::System& system, const std::function<int()>& wrong_frames)
+{
+  auto& timing = system.GetCoreTiming();
+  const auto due = timing.EarlyDue();
+  if (!due)
+    return false;
+  if (s_early_start)
+  {
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - *s_early_start).count();
+    s_early_frame_ms += (std::min(ms / s_early_depth, 12.0) - s_early_frame_ms) / 8;
+    s_early_start.reset();
+  }
+  while (Clock::now() < *due)
+  {
+    if (const int depth = wrong_frames(); depth > 0 && FitsBefore(*due, depth))
+    {
+      s_early_start = Clock::now();
+      s_early_depth = depth;
+      return true;
+    }
+    timing.SleepSlice(*due);
+  }
+  timing.ClearEarlyDue();
+  return false;
+}
 
 RingPort::RingPort(Core::System& system, int max_rollback, bool unthrottled)
     : m_system(system), m_ring(static_cast<std::size_t>(max_rollback) + 2),
@@ -39,6 +104,10 @@ RingPort::RingPort(Core::System& system, int max_rollback, bool unthrottled)
 
 RingPort::~RingPort()
 {
+  m_system.GetCoreTiming().SetEarlyPoll({}, {});
+  m_system.GetCoreTiming().ClearEarlyDue();
+  if (g_presenter)
+    g_presenter->SetDefersPresents(false);
   if (s_active == this)
     s_active = nullptr;
   m_ring.Reset(m_system);
@@ -58,6 +127,10 @@ bool RingPort::Save(int frame)
   if (m_saved_since_run == frame)
     return true;
   const auto start = std::chrono::steady_clock::now();
+  // In dual core the video thread must finish the FIFO before the machine is copied. Next-gen dual
+  // core captures the video thread's side in the command stream instead.
+  if (m_system.IsDualCoreMode() && !m_system.GetFifo().DualCoreNG())
+    m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
   const bool allocated = m_ring.Save(m_system, frame);
   double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -83,6 +156,8 @@ bool RingPort::Load(int frame)
     m_reference_before_load = m_system.GetCoreTiming().GetThrottleReference();
   m_saved_since_run = -1;
   const auto start = std::chrono::steady_clock::now();
+  if (m_system.IsDualCoreMode() && !m_system.GetFifo().DualCoreNG())
+    m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
   const bool loaded = m_ring.Load(m_system, frame);
   if (Diag::SnapTime())
   {
@@ -99,6 +174,16 @@ void RingPort::SetPads(int frame, const Orca::Net::Pads& pads)
   for (std::size_t port = 0; port < pads.size(); ++port)
     m_pads[port] = Orca::Net::DecodePad(pads[port]);
   m_saved_since_run = -1;
+  // StretchPacing: a frame's first run starts per_frame later on the throttle's schedule. Not in
+  // a re-run, which is unthrottled and ends by restoring the reference saved before its load.
+  if (m_stretch_frames > 0 && !m_resimulating && !m_catching_up && !m_reference_before_load)
+  {
+    --m_stretch_frames;
+    auto& timing = m_system.GetCoreTiming();
+    auto reference = timing.GetThrottleReference();
+    reference.second += std::chrono::duration_cast<DT>(m_stretch_per_frame);
+    timing.SetThrottleReference(reference);
+  }
 }
 
 void RingPort::SetCatchingUp(bool catching_up)
@@ -134,13 +219,47 @@ void RingPort::SetResimulating(bool resimulating)
 
 std::optional<u64> RingPort::SnapshotChecksum(int frame)
 {
-  return m_ring.RamChecksum(frame);
+  // A desync is found a round trip or so after the checksum; this keeps several seconds of maps.
+  constexpr std::size_t KEPT_BLOCK_MAPS = 16;
+  // Hashed on a worker so the frame that asks doesn't pay for all of RAM: nullopt until it is
+  // done, and the session asks again at the next boundary. YG_COW_SYNC_CHECKSUM=1 hashes in the
+  // frame instead, as before.
+  static const bool sync = Orca::GetEnv("YG_COW_SYNC_CHECKSUM") == "1";
+  std::vector<u16> blocks;
+  const std::optional<u64> hash =
+      sync ? m_ring.RamChecksum(frame, &blocks) : m_ring.RamChecksumAsync(frame, &blocks);
+  if (hash)
+  {
+    m_block_maps[frame] = std::move(blocks);
+    while (m_block_maps.size() > KEPT_BLOCK_MAPS)
+      m_block_maps.erase(m_block_maps.begin());
+  }
+  return hash;
+}
+
+std::vector<u16> RingPort::BlockMap(int frame) const
+{
+  const auto it = m_block_maps.find(frame);
+  return it == m_block_maps.end() ? std::vector<u16>{} : it->second;
+}
+
+std::string RingPort::HostCpu() const
+{
+  return fmt::format("cpu {}, avx512 {}", cpu_info.model_name, cpu_info.bAVX512F ? 1 : 0);
 }
 
 void RingPort::ResetPacing()
 {
   m_reference_before_load.reset();
+  // The stall or wait just gave time back; the next time-sync window measures again.
+  m_stretch_frames = 0;
   m_system.GetCoreTiming().ResetThrottleToNow();
+}
+
+void RingPort::StretchPacing(std::chrono::microseconds per_frame, int frames)
+{
+  m_stretch_per_frame = std::max(per_frame, std::chrono::microseconds{});
+  m_stretch_frames = std::max(frames, 0);
 }
 
 Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, int completed_frame,
@@ -174,6 +293,18 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
                             const std::function<bool(std::chrono::steady_clock::time_point)>&
                                 room_recovering)
 {
+  if (auto& system = Core::System::GetInstance();
+      RingPort::Active() == &game && CanRollBackEarly(system))
+  {
+    system.GetCoreTiming().SetEarlyPoll(
+        [&session] { return !session.Resimulating() && session.PollEarly(); }, session.Alive());
+    if (session.CaughtUp(completed_frame) && EarlyRollbackDue(system, [&session] {
+          return session.PollEarly() ? session.WrongFrames() : 0;
+        }))
+    {
+      return session.EarlyRollback();
+    }
+  }
   const auto step_start = std::chrono::steady_clock::now();
   Orca::Net::Pads local_pads{};
   const auto sample = [&] {

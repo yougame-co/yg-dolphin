@@ -217,6 +217,32 @@ int TestSnapshotEvery();  // 0: unset
 bool TestFullSnapshots();
 bool TestNoAfp();
 std::optional<PowerPC::CPUCore> TestCpuCore();
+// ORCA_TEST_DUAL_CORE in a session (rig only): 1 = dual core, 2 = dual core with Sync GPU ("sync"), 0 = unset.
+int TestDualCore();
+// What a session runs: TestDualCore() when set, else dual core, cross-play (Open Match Contract)
+// matches too. YG_DUAL_CORE=0 is single core. 0 outside a session. Same values as TestDualCore().
+int SessionDualCore();
+// Next-gen deterministic dual core: the video thread never changes emulated state and nothing
+// the CPU thread does waits on its progress. On whenever SessionDualCore() is, unless
+// ORCA_DUALCORE_NG=0, which keeps the older dual-core behaviour for A/B runs.
+bool SessionDualCoreNG();
+// Next-gen dual core: when the game sees a draw done or PE token, the CPU thread first waits for
+// the video thread to get there, since the game may then reuse the memory the commands before it
+// read. ORCA_DUALCORE_READWAIT=0 turns it off for measurements; emulation is the same either way.
+bool DualCoreReadWait();
+// Test rigs: a next-gen dual core present or draw-done wait that stalls for 10 s gives up and
+// lets the run go on (the stall is logged, and the rig fails the row). ORCA_DUALCORE_STALL_GIVEUP=1
+// turns it on; without it the wait goes on, logging the stall every 10 s.
+bool DualCoreStallGiveUp();
+// Next-gen dual core: the video thread sleeps as soon as it has caught up, instead of Dolphin's busy
+// loop until the next GPU-sleep event (each emulated millisecond). New commands, stream actions and
+// requests wake it, and its 1 ms timeout keeps pending presents on time. ORCA_GPU_IDLE_SLEEP=0
+// keeps the busy loop. Host-side only.
+bool GpuIdleSleep();
+// The compat key's thread= value: "false" for single core, "1ng<N>" for next-gen dual core and
+// "1r" for the older dual core with deterministic video requests. N goes up with every change
+// to what next-gen dual core computes, so builds that would desync never meet.
+std::string DualCoreKeyValue();
 std::optional<int> TestShaderWaitMs();
 std::string TestGateSpec();  // ORCA_TEST_GATE in a session, else empty
 std::string TestQueueSpec();      // ORCA_TEST_QUEUE in a session, else empty
