@@ -81,7 +81,8 @@ TEST_F(OrcaGraphicsSettings, GameAffectingSettingsFromOutsideAreIgnored)
   CommandLine(Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF, true);
   CommandLine(Config::MAIN_ENABLE_DEBUGGING, true);
   CommandLine(Config::GFX_WIDESCREEN_HACK, true);
-  CommandLine(Config::MAIN_CPU_THREAD, true);
+  // The opposite of what the session forces (dual core, inside a session).
+  CommandLine(Config::MAIN_CPU_THREAD, Orca::SessionDualCore() == 0);
   Ini(Config::GFX_DISABLE_FOG, true);
   Ini(Config::GFX_ENABLE_WIREFRAME, true);
   Ini(Config::GFX_TEXFMT_OVERLAY_ENABLE, true);
@@ -110,7 +111,7 @@ TEST_F(OrcaGraphicsSettings, GameAffectingSettingsFromOutsideAreIgnored)
   EXPECT_FALSE(Config::Get(Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF));
   EXPECT_FALSE(Config::Get(Config::MAIN_ENABLE_DEBUGGING));
   EXPECT_FALSE(Config::Get(Config::GFX_WIDESCREEN_HACK));
-  EXPECT_FALSE(Config::Get(Config::MAIN_CPU_THREAD));
+  EXPECT_EQ(Config::Get(Config::MAIN_CPU_THREAD), Orca::SessionDualCore() != 0);
   EXPECT_FALSE(Config::Get(Config::GFX_DISABLE_FOG));
   EXPECT_FALSE(Config::Get(Config::GFX_ENABLE_WIREFRAME));
   EXPECT_FALSE(Config::Get(Config::GFX_TEXFMT_OVERLAY_ENABLE));
@@ -454,4 +455,59 @@ TEST_F(OrcaGraphicsSettings, TheForcedListHoldsTheNewKeys)
   }
   EXPECT_TRUE(Has(forced, Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING.GetLocation()));
   EXPECT_TRUE(Has(forced, Config::GFX_VSYNC.GetLocation()));
+}
+
+namespace
+{
+void SetEnvForTest(const char* name, const std::string& value)
+{
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  if (value.empty())
+    unsetenv(name);
+  else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+}  // namespace
+
+// Dual core is a session setting only: tools, tests and plain runs stay single core whatever
+// the build or the rig variable says, and a session takes the rig variable when it is set.
+TEST_F(OrcaGraphicsSettings, DualCoreOnlyInsideASession)
+{
+  const std::string old_session = Orca::GetEnv("ORCA_SESSION");
+  const std::string old_test = Orca::GetEnv("ORCA_TEST_DUAL_CORE");
+  SetEnvForTest("ORCA_SESSION", "0");
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", "sync");
+  EXPECT_EQ(Orca::SessionDualCore(), 0);
+  Boot();
+  EXPECT_FALSE(Config::Get(Config::MAIN_CPU_THREAD));
+  EXPECT_FALSE(Config::Get(Config::MAIN_SYNC_GPU));
+  SetEnvForTest("ORCA_SESSION", "1");
+  EXPECT_EQ(Orca::SessionDualCore(), 2);
+  SetEnvForTest("ORCA_SESSION", old_session);
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", old_test);
+}
+
+// The compat key's thread= value keeps single core, the older dual core and next-gen dual core
+// apart: they compute different things, so they must never meet.
+TEST_F(OrcaGraphicsSettings, DualCoreKeyValueSeparatesEngines)
+{
+  const std::string old_session = Orca::GetEnv("ORCA_SESSION");
+  const std::string old_test = Orca::GetEnv("ORCA_TEST_DUAL_CORE");
+  SetEnvForTest("ORCA_SESSION", "1");
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", "1");
+  Boot();
+  ASSERT_TRUE(Config::Get(Config::MAIN_CPU_THREAD));
+  // The switch is read once per process, so the expected value follows the environment.
+  const bool ng = Orca::GetEnv("ORCA_DUALCORE_NG") != "0";
+  EXPECT_EQ(Orca::SessionDualCoreNG(), ng);
+  EXPECT_EQ(Orca::DualCoreKeyValue(), ng ? "1ng1" : "1r");
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", "0");
+  EXPECT_FALSE(Orca::SessionDualCoreNG());
+  SetEnvForTest("ORCA_SESSION", "0");
+  EXPECT_FALSE(Orca::SessionDualCoreNG());
+  SetEnvForTest("ORCA_SESSION", old_session);
+  SetEnvForTest("ORCA_TEST_DUAL_CORE", old_test);
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "Common/CommonTypes.h"
 #include "Common/Flag.h"
 #include "Common/MathUtil.h"
 
@@ -12,8 +13,10 @@
 #include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/VideoCommon.h"
+#include "VideoCommon/VideoEvents.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +46,11 @@ public:
   // Orca: `redisplay` is a state load showing its frame again, due at once.
   void ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
                      bool redisplay = false);
+  // Orca, next-gen dual core: while on, a frame whose time hasn't come waits in the presenter, so
+  // the video thread goes on with the commands behind it and the CPU thread isn't held up.
+  void SetDefersPresents(bool defers) { m_defers_presents.store(defers); }
+  // Shows the pending frame if its time has come, or at its time if `now`. Video thread.
+  void PresentPending(bool now = false);
 
   void SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time);
 
@@ -50,6 +58,9 @@ public:
   // Orca: presents the last frame again, so the online overlay keeps updating during a stall.
   // Doesn't fetch, dump frames or fire present events.
   void RepresentLast();
+  // Orca: presents a black picture with the on-screen messages, never a game frame, for a launch
+  // joiner that waits before its game shows. Doesn't fetch, dump frames or fire present events.
+  void RepresentWaiting();
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();
@@ -89,6 +100,17 @@ public:
                                    int fb_height);
 
   void ReleaseXFBContentLock();
+
+  std::atomic<bool> m_defers_presents = false;
+  // Video thread only.
+  struct PendingPresent
+  {
+    PresentInfo info;
+    TimePoint time;
+    u64 ticks;
+  };
+  std::optional<PendingPresent> m_pending_present;
+  std::optional<TimePoint> m_pending_present_time;
 
   // Draws the specified XFB buffer to the screen, performing any post-processing.
   // Assumes that the backbuffer has already been bound and cleared.
