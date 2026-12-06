@@ -30,6 +30,7 @@
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Cow.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 namespace Rollback::Diag
@@ -92,7 +93,9 @@ struct SnapTimes
   std::vector<float> cow_faults, cow_recorded, cow_copied;  // per first-pass frame
   bool cow_sampled = false;
   Rollback::Cow::Counters cow_last;
-  std::vector<float> ring_loads, ring_load_blocks;
+  std::vector<float> ring_loads, ring_load_blocks, ring_load_jit_dropped, rerun_compiles;
+  // Loads by Rollback::CodeKept.
+  std::array<std::size_t, 5> ring_loads_kept{};
 } s_snap;
 
 struct PageDiff
@@ -258,9 +261,22 @@ void LogSummary()
   }
   if (!s_snap.ring_loads.empty())
   {
-    NOTICE_LOG_FMT(ROLLBACK, "Diag ring loads: {}, ms {}; 4 KB blocks restored {}",
+    const auto& k = s_snap.ring_loads_kept;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag ring loads: {}, ms {}; 4 KB blocks restored {}; JIT blocks dropped per "
+                   "load {}",
                    s_snap.ring_loads.size(), Describe(s_snap.ring_loads),
-                   Describe(s_snap.ring_load_blocks));
+                   Describe(s_snap.ring_load_blocks), Describe(s_snap.ring_load_jit_dropped));
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag JIT on ring loads: kept all {}, kept all but changed code {}; old rule: "
+                   "code lost since the snapshot {}, a compiled word changed (YG_KEEPJIT=2) {}, "
+                   "unknown snapshot or YG_KEEPJIT=0 {}; blocks compiled per re-run {}",
+                   k[static_cast<int>(Rollback::CodeKept::All)],
+                   k[static_cast<int>(Rollback::CodeKept::AllButCode)],
+                   k[static_cast<int>(Rollback::CodeKept::NotSince)],
+                   k[static_cast<int>(Rollback::CodeKept::CodeChanged)],
+                   k[static_cast<int>(Rollback::CodeKept::Unknown)],
+                   Describe(s_snap.rerun_compiles));
   }
   if (!s_snap.port_saves.empty() || !s_snap.port_loads.empty())
   {
@@ -329,10 +345,20 @@ void AddCowSave(double state_ms, double protect_ms)
   ++s_snap.cow_saves;
 }
 
-void AddRingLoad(double ms, std::size_t changed_blocks)
+void AddRingLoad(double ms, std::size_t changed_blocks, Rollback::CodeKept kept,
+                 std::size_t blocks_dropped)
 {
   s_snap.ring_loads.push_back(static_cast<float>(ms));
   s_snap.ring_load_blocks.push_back(static_cast<float>(changed_blocks));
+  s_snap.ring_load_jit_dropped.push_back(static_cast<float>(blocks_dropped));
+  const auto index = static_cast<std::size_t>(kept);
+  if (index < s_snap.ring_loads_kept.size())
+    ++s_snap.ring_loads_kept[index];
+}
+
+void AddRerunCompiles(std::size_t blocks)
+{
+  s_snap.rerun_compiles.push_back(static_cast<float>(blocks));
 }
 
 void AddPortSave(double ms)

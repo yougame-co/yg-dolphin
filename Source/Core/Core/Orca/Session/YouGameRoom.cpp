@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <tuple>
 #include <functional>
 #include <limits>
 #include <map>
@@ -26,6 +27,7 @@
 #include <fmt/format.h>
 #include <picojson.h>
 
+#include "Common/Crypto/SHA1.h"
 #include "Common/HttpRequest.h"
 #include "Common/Logging/Log.h"
 #include "Common/Network.h"
@@ -76,6 +78,23 @@ constexpr auto INITIAL_SEAT_GRACE = std::chrono::seconds(12);
 // A joiner whose room has no host (a stale invite, a host that left or restarted) gives up this
 // long after its welcome; a present host says hello within about a second.
 constexpr auto HOST_WAIT = std::chrono::seconds(8);
+// Dolphin netplay: everyone's Orca starts from the lobby at about the same time, but one machine
+// can take a while to open; the joiner waits longer for its host's hello.
+constexpr auto NP_HOST_WAIT = std::chrono::seconds(60);
+// Dolphin netplay over the relay: one room message at most this often, of at most this much text,
+// within this many bytes a second (the room's per-socket limits for non-Orca modes are 120
+// messages and 256 KB a second, and 16 KB a message). ENet resends whatever the queue drops.
+// The rate counts base64 text; with each entry's and message's JSON around it that is about 236 KB a second on the
+// socket, under the room's 256 KB (was 160 KB: a relay-only mid-game join of a 14.6 MB state took 146 s).
+constexpr auto NP_RELAY_GAP = std::chrono::milliseconds(15);
+constexpr size_t NP_RELAY_MESSAGE = 12 * 1024;
+constexpr size_t NP_RELAY_QUEUE = 96 * 1024;
+constexpr double NP_RELAY_RATE = 232 * 1024;
+// A direct link that has been silent this long hands the seat's datagrams back to the relay.
+constexpr auto NP_DIRECT_SILENCE = std::chrono::milliseconds(1000);
+// The first byte of a netplay datagram on a direct link. Rollback's direct packets start with a
+// digit or '{' (EncodeDirectPacket), so the two never mix up.
+constexpr char NETPLAY_DIRECT_TAG = 'N';
 // The room's ticket: the page mints it, and a busy site took 12-60 s. A request that gets no reply
 // is sent once more.
 constexpr auto TICKET_TIMEOUT = std::chrono::seconds(30);
@@ -387,6 +406,20 @@ picojson::object PacketToJson(const Packet& packet)
       bytes[i] = static_cast<u8>(packet.checksum >> (56 - 8 * i));
     d["h"] = picojson::value(ToHex(bytes, 8));
   }
+  // A desync's block map, 16-bit big-endian hashes in hex. Never beside drop-in history, which can
+  // fill the relay's message on its own.
+  if (packet.desync_frame && !packet.desync_map.empty() && packet.history.empty())
+  {
+    d["df"] = picojson::value(static_cast<double>(*packet.desync_frame));
+    std::vector<u8> bytes;
+    bytes.reserve(packet.desync_map.size() * 2);
+    for (const u16 h : packet.desync_map)
+    {
+      bytes.push_back(static_cast<u8>(h >> 8));
+      bytes.push_back(static_cast<u8>(h));
+    }
+    d["dm"] = picojson::value(ToHex(bytes.data(), bytes.size()));
+  }
   // Drop-in (all optional): the roster as [plug, unplug, live] per seat (-1: never), the history
   // ack, history as [count, pads hex] runs, and a leave request.
   if (packet.roster)
@@ -583,6 +616,20 @@ bool PacketFromJson(const picojson::object& d, Packet* packet)
     out.checksum = 0;
     for (u8 b : hash)
       out.checksum = out.checksum << 8 | b;
+  }
+  // A malformed block map is dropped, not the packet: it only names blocks in a desync's log.
+  if (d.count("df"))
+  {
+    const auto frame = Int(d, "df", 0, MAX_FRAME);
+    std::vector<u8> map_bytes;
+    if (frame && FromHex(Str(d, "dm"), &map_bytes) && !map_bytes.empty() &&
+        map_bytes.size() % 2 == 0 && map_bytes.size() / 2 <= static_cast<size_t>(MAX_DESYNC_BLOCKS))
+    {
+      out.desync_frame = *frame;
+      out.desync_map.resize(map_bytes.size() / 2);
+      for (size_t i = 0; i < out.desync_map.size(); ++i)
+        out.desync_map[i] = static_cast<u16>(map_bytes[2 * i] << 8 | map_bytes[2 * i + 1]);
+    }
   }
   if (d.count("ro"))
   {
@@ -796,6 +843,12 @@ std::string RefusalReason(const std::string& connect_error)
     }
     if (connect_error.find(" host_newer") != std::string::npos)
       return "Your friend is on a newer YG Dolphin. Press Play to update, then join again.";
+    // The same YG Dolphin on both sides with different game files: another version of the game.
+    if (connect_error.find(" version_differs") != std::string::npos)
+    {
+      return "Your friend is playing another version of this game. Open the version from their "
+             "invite to play together.";
+    }
     if (connect_error.find(" lobby_mismatch") != std::string::npos)
       return "That room is set up for a different game or mode, so your game opened its own room.";
     return "The room didn't let you in: your friend's YG Dolphin, disc or save differs from yours "
@@ -823,6 +876,9 @@ std::string EncodeDirectPacket(const Packet& packet)
   copy.history_seat = -1;
   copy.history_first = 0;
   copy.history.clear();
+  // Block maps go by the relay only; one would not fit a datagram.
+  copy.desync_frame.reset();
+  copy.desync_map.clear();
   std::string payload = EncodePacket(copy);
   while (payload.size() > DirectLink::MAX_PAYLOAD && copy.pads.size() > 1)
   {
@@ -1417,6 +1473,8 @@ struct YouGameRoom::Impl
   bool queue_known = false;
   bool welcome_recovery = false;  // Only the welcome room.recovery boolean can opt a queue in.
   bool ticket_tourney = false;
+  // A cup match's rules from its ticket (CupSetWins): the wins a player needs, or none.
+  std::optional<int> cup_wins;
   bool probe_room = false;  // I/O thread: authoritative queue welcome, excluding tournaments.
   // The frame thread closes this path before it queues game 1's start/result. Never reset on rejoin.
   std::atomic<bool> probe_stopped{false};
@@ -1452,6 +1510,10 @@ struct YouGameRoom::Impl
   std::deque<std::string> replay_texts;
   size_t replay_text_bytes = 0;
   bool replay_dropped = false;
+  // After a same-seat reconnect, until the recorder's header comes again: bytes the dead socket
+  // took are gone, so the room only takes a new stream (RestartReplayStream).
+  bool replay_restart = false;
+  std::atomic<u64> replay_epoch{0};
   // The newest saved copy's pieces still to send (SendReplayPacked), one per PACKED_GAP: a newer
   // copy replaces them. The I/O thread's time of the last one.
   std::deque<std::string> replay_packed;
@@ -1493,6 +1555,13 @@ struct YouGameRoom::Impl
   // The casual sitting with this opponent so far: this player's wins and theirs.
   int casual_mine = 0, casual_theirs = 0;
   SetTally tally;
+  // A cup set's games from a lost room (CupCarriedGames): this ticket's (under the mutex), the
+  // opponent's hello digest of theirs by connection, and whether both agreed (I/O thread).
+  std::optional<CupCarry> cup_carry;
+  std::map<std::string, std::string> peer_played;
+  bool carry_settled = false;
+  bool carry_agreed = false;
+  int cup_number_base = 0;
   bool finish_sent = false;
   std::set<std::string> verdicts_seen;
   // Why this side reported a game or the set void, and the detail it sent, by report id ("g<n>",
@@ -1546,6 +1615,21 @@ struct YouGameRoom::Impl
   std::array<Clock::time_point, MAX_SEATS> direct_seat_sent_at{};
   std::array<int, MAX_SEATS> direct_seat_sent_newest{-1, -1, -1, -1};
   bool direct_malformed_logged = false;
+
+  // Dolphin netplay (options.netplay). Per seat: whether its direct link is up and heard from
+  // lately (the I/O thread decides, every tick), so SendNetplay can pick a path without a lock.
+  std::array<std::atomic<bool>, MAX_SEATS> np_direct{};
+  std::array<u64, MAX_SEATS> np_rx_count{};
+  std::array<Clock::time_point, MAX_SEATS> np_rx_at{};
+  // Under mutex: datagrams waiting for the relay (recipient seat, base64, size) and their text
+  // bytes, and what came in over the relay (sender seat, bytes).
+  std::deque<std::tuple<int, std::string, size_t>> np_out;
+  size_t np_out_bytes = 0;
+  std::vector<std::pair<int, std::string>> np_in;
+  Clock::time_point np_flushed{};
+  double np_relay_tokens = 0;
+  std::optional<Clock::time_point> np_relay_tokens_at;
+  u64 np_relay_drops = 0;
 
   struct ProbeReceipt
   {
@@ -2001,6 +2085,7 @@ struct YouGameRoom::Impl
     mirror_dirty = true;
     code = room;
     ticket_tourney = Int(reply, "tourney", 1, 1).has_value();
+    NoteCupRules(*ticket);
     ticket_lobby = lobby;
     if (const auto original = reply.find("lobby");
         original != reply.end() && original->second.is<picojson::object>())
@@ -2155,6 +2240,7 @@ struct YouGameRoom::Impl
       ice_minted = Clock::now();
     ticket_direct = TicketAllowsDirect(reply);
     ticket_tourney = Int(reply, "tourney", 1, 1).has_value();
+    NoteCupRules(*ticket);
     return true;
   }
 
@@ -2210,6 +2296,17 @@ struct YouGameRoom::Impl
     direct_started = true;
     DirectOptions o = *direct_options;
     o.me = me;
+    if (options.netplay)
+    {
+      // ENet's datagrams, not one input packet a frame: resends and save data come in bursts. A
+      // mid-game join sends the whole state (about 50 MB for a Wii game) this way; at 1000 a second
+      // (about 1 MB/s) half of a fast sender's datagrams were dropped here and a Wii join took a
+      // minute. These go to the netplay pump thread and a loopback socket, never the emulator
+      // thread, and MAX_INBOX still bounds what waits. With the 1 MB join window a joiner went over
+      // 20000 a second and the rest came by the relay; 40000 keeps the whole state on the link.
+      o.flood_rate = 40000;
+      o.flood_burst = 4096;
+    }
     {
       std::lock_guard lock(mutex);
       o.room = code;
@@ -2305,6 +2402,114 @@ struct YouGameRoom::Impl
     }
     std::lock_guard lock(mutex);
     direct_summary = summary;
+  }
+
+  // Dolphin netplay: which seats' direct links carry their datagrams. A link counts while it is
+  // selected and has heard from its peer within NP_DIRECT_SILENCE (ENet pings at least twice a
+  // second, so a quiet game still counts).
+  void NetplayLinks(Clock::time_point now)
+  {
+    std::array<bool, MAX_SEATS> up{};
+    if (direct)
+    {
+      for (const auto& [id, peer] : peers)
+      {
+        if (!peer.linked || peer.slot < 0 || peer.slot >= MAX_SEATS)
+          continue;
+        const auto stats = direct->Stats(id);
+        if (!stats || stats->kind == LinkKind::Relay)
+          continue;
+        if (stats->received != np_rx_count[peer.slot])
+        {
+          np_rx_count[peer.slot] = stats->received;
+          np_rx_at[peer.slot] = now;
+        }
+        up[peer.slot] = now - np_rx_at[peer.slot] < NP_DIRECT_SILENCE;
+      }
+    }
+    for (int slot = 0; slot < MAX_SEATS; ++slot)
+    {
+      if (np_direct[slot].exchange(up[slot]) != up[slot])
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca netplay: seat {} {}", slot + 1,
+                       up[slot] ? "on its direct link" : "on the relay");
+      }
+    }
+  }
+
+  // Dolphin netplay: one room message to everyone with the datagrams queued for the relay, each
+  // addressed to its seat (`p`: [seat, base64, size]); the room's message limit counts it once.
+  void FlushNetplay(Clock::time_point now)
+  {
+    if (now - np_flushed < NP_RELAY_GAP)
+      return;
+    picojson::array entries;
+    {
+      std::lock_guard lock(mutex);
+      if (np_out.empty())
+        return;
+      if (np_relay_tokens_at)
+      {
+        const double seconds = std::chrono::duration<double>(now - *np_relay_tokens_at).count();
+        np_relay_tokens = std::min(NP_RELAY_RATE, np_relay_tokens + seconds * NP_RELAY_RATE);
+      }
+      else
+      {
+        np_relay_tokens = NP_RELAY_RATE / 4;
+      }
+      np_relay_tokens_at = now;
+      size_t text = 0;
+      while (!np_out.empty())
+      {
+        auto& [to_seat, b64, size] = np_out.front();
+        if (text + b64.size() > NP_RELAY_MESSAGE || b64.size() > np_relay_tokens)
+          break;
+        text += b64.size() + 16;
+        np_relay_tokens -= static_cast<double>(b64.size());
+        np_out_bytes -= b64.size();
+        entries.emplace_back(picojson::array{picojson::value(static_cast<double>(to_seat)),
+                                             picojson::value(std::move(b64)),
+                                             picojson::value(static_cast<double>(size))});
+        np_out.pop_front();
+      }
+    }
+    if (entries.empty())
+      return;
+    np_flushed = now;
+    picojson::object d;
+    d["k"] = picojson::value("np");
+    d["p"] = picojson::value(std::move(entries));
+    picojson::object message;
+    message["t"] = picojson::value("msg");
+    message["d"] = picojson::value(std::move(d));
+    SendJson(message);
+  }
+
+  void OnNetplayRelay(int from_slot, const picojson::object& d)
+  {
+    const auto p = d.find("p");
+    if (from_slot < 0 || p == d.end() || !p->second.is<picojson::array>())
+      return;
+    std::lock_guard lock(mutex);
+    for (const auto& entry : p->second.get<picojson::array>())
+    {
+      if (!entry.is<picojson::array>())
+        continue;
+      const auto& e = entry.get<picojson::array>();
+      if (e.size() != 3 || !e[0].is<double>() || !e[1].is<std::string>() || !e[2].is<double>())
+        continue;
+      if (static_cast<int>(e[0].get<double>()) != seat)
+        continue;
+      const double size = e[2].get<double>();
+      if (size < 1 || size > 64 * 1024)
+        continue;
+      auto bytes = DecodeInlineKeyframe(e[1].get<std::string>(), static_cast<u64>(size));
+      if (!bytes)
+        continue;
+      if (np_in.size() >= 4096)
+        np_in.erase(np_in.begin());
+      np_in.emplace_back(from_slot, std::string(bytes->begin(), bytes->end()));
+    }
   }
 
   void UnlinkPeer(const std::string& id, Peer& peer)
@@ -3863,6 +4068,95 @@ struct YouGameRoom::Impl
     });
   }
 
+  // A cup match's rules, from a ticket (under the mutex). The match keeps the first ticket's: a
+  // fresh ticket mid-match that says otherwise is logged and ignored.
+  void NoteCupRules(const std::string& t)
+  {
+    const std::optional<int> wins = ticket_tourney ? CupSetWins(t) : std::nullopt;
+    if (wins == cup_wins)
+      return;
+    if (cup_wins && !match_id.empty())
+    {
+      WARN_LOG_FMT(NETPLAY, "Orca room: a fresh ticket names other cup rules mid-match: kept");
+      return;
+    }
+    cup_wins = wins;
+    if (wins)
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: cup rules locked, first to {} game{}", *wins,
+                     *wins == 1 ? "" : "s");
+    if (wins && *wins > 1 && !cup_carry && match_id.empty())
+    {
+      bool refused = false;
+      cup_carry = CupCarriedGames(t, &refused);
+      if (refused)
+        WARN_LOG_FMT(NETPLAY, "Orca room: the ticket's carried cup games can't be part of this set: from 0-0");
+      else if (cup_carry)
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: the ticket carries {} game(s) from a lost room; they count once the opponent's ticket agrees",
+                       cup_carry->winners.size());
+    }
+  }
+
+  // A carried set's games count for both seats or for neither: only when the opponent's hello
+  // names the same list (its digest). I/O thread.
+  void TrySeedCarry()
+  {
+    if (carry_settled)
+      return;
+    std::optional<CupCarry> carry;
+    bool cup;
+    {
+      std::lock_guard lock(mutex);
+      carry = cup_carry;
+      cup = CupSet();
+    }
+    if (!cup || !carry)
+      return;
+    std::string other;
+    for (const auto& p : Participants())
+    {
+      if (p.connection != me)
+        other = p.connection;
+    }
+    const auto peer = peers.find(other);
+    if (other.empty() || peer == peers.end() || !peer->second.heard)
+      return;
+    carry_settled = true;
+    const auto theirs = peer_played.find(other);
+    carry_agreed = theirs != peer_played.end() && theirs->second == carry->digest;
+    bool seeded = false;
+    if (carry_agreed)
+    {
+      std::lock_guard lock(mutex);
+      // Before this room's first game only; the tally takes the cup's set length (OnStart seeds
+      // its own again).
+      if (tally.Games() == 0 && cup_wins)
+      {
+        tally = SetTally(*cup_wins);
+        seeded = tally.Seed(carry->winners);
+      }
+    }
+    if (!seeded)
+    {
+      carry_agreed = false;
+      WARN_LOG_FMT(NETPLAY, "Orca room: carried cup games not agreed with the opponent's ticket: kept 0-0");
+      return;
+    }
+    cup_number_base = static_cast<int>(carry->winners.size());
+    const std::string mine = MyScoreId();
+    const auto my_wins = std::ranges::count(carry->winners, mine);
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: carried {} game(s) from the lost room, set [{},{}]",
+                   carry->winners.size(), my_wins,
+                   static_cast<long>(carry->winners.size()) - my_wins);
+    mirror_dirty = true;
+  }
+
+  // A cup match played as a set (best of 3 or 5): each game is a report, and the room's tally of
+  // agreed games ends the match. Under the mutex.
+  bool CupSet() const
+  {
+    return ticket_tourney && !doubles && queue == "private" && cup_wins && *cup_wins > 1;
+  }
+
   // Tournament eligibility comes only from this room's ticket response. The room service
   // validates it again; the emulator reports a private tournament game as a casual game.
   std::string ReportQueue() const
@@ -3877,7 +4171,7 @@ struct YouGameRoom::Impl
   void TryBegin()
   {
     std::string current_match, room_queue;
-    bool plugged, done;
+    bool plugged, done, cup;
     int my_seat;
     {
       std::lock_guard lock(mutex);
@@ -3885,9 +4179,11 @@ struct YouGameRoom::Impl
       room_queue = ReportQueue();
       plugged = opponent_plugged;
       done = set_done;
+      cup = CupSet();
       my_seat = seat;
     }
-    if (room_queue == "private" || !current_match.empty() || (room_queue == "ranked" && done))
+    if (room_queue == "private" || !current_match.empty() ||
+        ((room_queue == "ranked" || cup) && done))
       return;
     const auto now = Now();
     if (begin_sent && now - *begin_sent < BEGIN_ANSWER)
@@ -3916,11 +4212,25 @@ struct YouGameRoom::Impl
     if (QueueRecovery() && report.start >= 0 && !reports_sent.insert(report.start).second)
       return;
     const bool ranked = room_queue == "ranked";
+    bool cup;
+    std::string carried;
+    {
+      std::lock_guard lock(mutex);
+      cup = CupSet();
+      if (cup)
+        carried = CupCarriedEcho(cup_carry ? &*cup_carry : nullptr, carry_agreed);
+    }
+    // A set's games (a ranked set's, a cup set's) are each a game report; the set's end is the
+    // match's final (OnGameResult).
+    const bool set_games = ranked || cup;
     const int n = ranked ? ++ranked_sent : ++casual_sent;
-    // A ranked game is named by its fight's first frame, the same on both
+    // A set's game is named by its fight's first frame, the same on both
     // machines whatever either missed.
-    const std::string id = ranked && report.start >= 0 ? fmt::format("g{}", report.start) :
-                                                         fmt::format("{}{}", ranked ? "g" : "c", n);
+    const std::string id = set_games && report.start >= 0 ?
+                               fmt::format("g{}", report.start) :
+                               fmt::format("{}{}", set_games ? "g" : "c", n);
+    if (cup)
+      game_numbers[id] = n + cup_number_base;
     if (ranked)
     {
       game_numbers[id] = report.number > 0 ? report.number : n;
@@ -3976,11 +4286,12 @@ struct YouGameRoom::Impl
     if (r.kind != GameReport::Kind::Void)
       sent_detail[id] = r.detail;
     const std::string text =
-        ranked ? fmt::format("{{\"t\":\"game-report\",\"matchId\":{},\"id\":\"{}\",{}}}",
-                             JsonString(match), id, outcome) :
-                 fmt::format("{{\"t\":\"finish\",\"matchId\":{},{}}}", JsonString(match), outcome);
+        set_games ?
+            fmt::format("{{\"t\":\"game-report\",\"matchId\":{},\"id\":\"{}\",{}{}}}",
+                        JsonString(match), id, outcome, carried) :
+            fmt::format("{{\"t\":\"finish\",\"matchId\":{},{}}}", JsonString(match), outcome);
     NOTICE_LOG_FMT(NETPLAY, "Orca room: report {}", text);
-    SendMatchReport(match, ranked ? id : "$final", HarnessReport(text));
+    SendMatchReport(match, set_games ? id : "$final", HarnessReport(text));
   }
 
   // A ranked game began: the room's match hears it once (GameStartMessage), so a leave from here on
@@ -4025,6 +4336,21 @@ struct YouGameRoom::Impl
   // A replay stream's waiting messages, in order; then at most one saved-copy piece (32 KiB, ~44 KB
   // of text) every PACKED_GAP, so a whole copy never goes out in one burst ahead of the inputs, and
   // stays within the room's replay budget (rooms/src/index.ts RS_BYTES_PER_SECOND).
+  // The room's stream starts over from the recorder's header: what was queued or written to the
+  // lost socket can't follow on from what the room already has. I/O thread.
+  void RestartReplayStream()
+  {
+    {
+      std::lock_guard lock(mutex);
+      replay_texts.clear();
+      replay_text_bytes = 0;
+      replay_dropped = false;
+      replay_restart = true;
+    }
+    replay_epoch.fetch_add(1);
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: back in the same seat: the replay stream starts over");
+  }
+
   void FlushReplayStream()
   {
     constexpr auto PACKED_GAP = std::chrono::milliseconds(200);
@@ -4056,13 +4382,14 @@ struct YouGameRoom::Impl
       return;
     FlushReportOutbox();
     std::string current_match, room_queue;
-    bool desync, fault, done, stall;
+    bool desync, fault, done, stall, cup;
     std::vector<HeldReport> ready;
     {
       std::lock_guard lock(mutex);
       current_match = match_id;
       room_queue = ReportQueue();
       done = set_done;
+      cup = CupSet();
       desync = std::exchange(desync_pending, false);
       fault = std::exchange(fault_pending, false);
       stall = std::exchange(stall_pending, false);
@@ -4117,8 +4444,8 @@ struct YouGameRoom::Impl
         return;
       }
     }
-    // A ranked set already decided takes no more games.
-    if (room_queue == "ranked" && (finish_sent || done))
+    // A set already decided (ranked, or a cup's) takes no more games.
+    if ((room_queue == "ranked" || cup) && (finish_sent || done))
       return;
     for (const HeldReport& held : ready)
     {
@@ -4295,9 +4622,15 @@ struct YouGameRoom::Impl
       }
     }
     const std::string d = LocalDetail(m, id);
+    bool cup;
+    {
+      std::lock_guard lock(mutex);
+      cup = CupSet();
+    }
     ResultLine(
-        fmt::format("{{\"q\":\"ranked\",\"k\":\"game\",\"n\":{},\"out\":\"{}\"{},\"score\":{}{}}}",
-                    n, v.out, v.why.empty() ? "" : fmt::format(",\"why\":\"{}\"", v.why), Score(),
+        fmt::format("{{\"q\":\"{}\",\"k\":\"game\",\"n\":{},\"out\":\"{}\"{},\"score\":{}{}}}",
+                    cup ? "casual" : "ranked", n, v.out,
+                    v.why.empty() ? "" : fmt::format(",\"why\":\"{}\"", v.why), Score(),
                     d.empty() ? "" : ",\"d\":" + d));
     const std::string score = Score();
     const int mine = tally.Wins(MyScoreId()), theirs = tally.Wins(TheirScoreId());
@@ -4455,6 +4788,25 @@ struct YouGameRoom::Impl
         fmt::format("{{\"q\":\"casual\",\"k\":\"game\",\"n\":{},\"out\":\"{}\"{}{}}}", n, v.out,
                     v.why.empty() ? "" : fmt::format(",\"why\":\"{}\"", v.why),
                     d.empty() ? "" : ",\"d\":" + d));
+    bool cup;
+    {
+      std::lock_guard lock(mutex);
+      cup = CupSet();
+    }
+    // A cup set's end: YOU WON or YOU LOST with the set's games. A decided pairing takes no other
+    // match here; a void or drawn one is played again from game 1, as a one-game cup's is.
+    if (cup && (v.out == "won" || v.out == "lost"))
+    {
+      Orca::UX::SetEnd::Current().CasualGame(OutcomeOf(v.out), tally.Wins(MyScoreId()),
+                                             tally.Wins(TheirScoreId()), Orca::UX::SetEnd::NowMs());
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: cup set {} for this player, games {}", v.out, Score());
+      std::lock_guard lock(mutex);
+      set_done = true;
+      rejoin_verdict_until.reset();
+      mirror_dirty |= !match_id.empty();
+      match_id.clear();
+      return true;
+    }
     // On screen: YOU WON or YOU LOST with the sitting's score (UX/SetEnd.h).
     if (v.out == "won")
       ++casual_mine;
@@ -4495,7 +4847,13 @@ struct YouGameRoom::Impl
     begin_retry_at.reset();
     begin_tries = 0;
     ranked_sent = 0;
-    tally.Reset();
+    {
+      std::lock_guard lock(mutex);
+      tally = CupSet() ? SetTally(*cup_wins) : SetTally();
+      // Carried games both seats agreed on stay counted when the room's match starts.
+      if (carry_agreed && cup_carry && CupSet())
+        tally.Seed(cup_carry->winners);
+    }
     finish_sent = false;
     game_numbers.clear();
     set_ends.clear();
@@ -4601,7 +4959,8 @@ struct YouGameRoom::Impl
     // A joiner in a room without its friend's game (a stale invite, or a host that left, restarted
     // or arrived second) would wait forever for a keyframe, so it gives up soon after its welcome
     // unless the host has said hello. After that, the host's leave covers it.
-    if (joining && !co_wait_until && !host_seen && welcomed_at && now - *welcomed_at >= HOST_WAIT)
+    if (joining && !co_wait_until && !host_seen && welcomed_at &&
+        now - *welcomed_at >= (options.netplay ? NP_HOST_WAIT : HOST_WAIT))
     {
       End("Your friend isn't in that game any more", "peer_left");
       return;
@@ -4751,6 +5110,9 @@ struct YouGameRoom::Impl
             std::lock_guard lock(mutex);
             if (doubles)
               d["doubles"] = picojson::value(true);
+            // Optional: a build without carried cup games sends none, so both seats play from 0-0.
+            if (cup_carry && CupSet())
+              d["played"] = picojson::value(cup_carry->digest);
           }
           // Friends-only boot identity enables fresh drop-in/host relaunch.
           if (FriendsRecovery())
@@ -4788,6 +5150,12 @@ struct YouGameRoom::Impl
     }
 
     LinkPeers();
+    if (options.netplay)
+    {
+      NetplayLinks(Clock::now());
+      FlushNetplay(Clock::now());
+      return;
+    }
 
     TryBegin();
     FlushLobby();
@@ -5721,6 +6089,7 @@ struct YouGameRoom::Impl
           return;
         }
         ReconnectOutcome(kept_session ? "same-seat" : "same-seat-fresh-drop-in", kept_session);
+        RestartReplayStream();
         if (held_seat)
           rejoin_flaps.Rejoined(Now());
         reconnect = {};
@@ -6022,6 +6391,12 @@ struct YouGameRoom::Impl
     if (peer.presence.suspended)
       return;
     const std::string kind = Str(d, "k");
+    if (kind == "np")
+    {
+      if (options.netplay && peer.announced)
+        OnNetplayRelay(peer.slot, d);
+      return;
+    }
     if (kind == "bye")
     {
       // Only known reasons, so a peer can't inject text into this player's report. "mismatch" only
@@ -6136,6 +6511,8 @@ struct YouGameRoom::Impl
           End("Your friend is running a different YG Dolphin build or setup", "room_mismatch");
         return;
       }
+      if (const std::string played = Str(d, "played"); played.size() <= 32)
+        peer_played[id] = played;
       const std::string their_run = Str(d, "run");
       // Friends-only new boot/resume can request fresh drop-in; queues never start over.
       const bool new_run = FriendsRecovery() && !peer.run.empty() && !their_run.empty() &&
@@ -6186,6 +6563,7 @@ struct YouGameRoom::Impl
       host_seen = host_seen || peer.drop_in_host;
       if (!was_heard)
         last_hello = {};  // answer at once rather than on the next hello tick
+      TrySeedCarry();
       // A game player: a joiner at a seat other than the host's, or the host itself.
       if (!peer.announced && peer.slot >= 0)
       {
@@ -6406,6 +6784,13 @@ std::vector<RoomTestSnapshot> TraceRoomForTest(const RoomOptions& options,
     case RoomTestStep::Kind::Tournament:
       room.ticket_tourney = true;
       break;
+    case RoomTestStep::Kind::CupTicket:
+    {
+      std::lock_guard lock(room.mutex);
+      room.ticket_tourney = true;
+      room.NoteCupRules(step.text);
+      break;
+    }
     case RoomTestStep::Kind::AppCaps:
       Orca::Status::SetAppCaps(step.text);
       break;
@@ -6805,6 +7190,11 @@ u64 YouGameRoom::Generation() const
   return m_impl->generation;
 }
 
+u64 YouGameRoom::ReplayEpoch() const
+{
+  return m_impl->replay_epoch.load();
+}
+
 std::string YouGameRoom::Status() const
 {
   std::lock_guard lock(m_impl->mutex);
@@ -6843,12 +7233,12 @@ std::optional<SetTally::End> SetTally::Game(const std::string& winner)
   if (m_ended)
     return std::nullopt;
   ++m_games;
-  if (!winner.empty() && ++m_wins[winner] >= SET_WINS)
+  if (!winner.empty() && ++m_wins[winner] >= m_need)
   {
     m_ended = true;
     return End{winner, ""};
   }
-  if (m_games >= SET_GAMES)
+  if (m_games >= m_limit)
   {
     m_ended = true;
     return End{"", "limit"};
@@ -6867,6 +7257,159 @@ void SetTally::Reset()
   m_wins.clear();
   m_games = 0;
   m_ended = false;
+}
+
+bool SetTally::Seed(const std::vector<std::string>& winners)
+{
+  if (m_ended || m_games != 0 || winners.empty())
+    return false;
+  std::map<std::string, int> wins;
+  for (const auto& id : winners)
+  {
+    if (id.empty() || ++wins[id] >= m_need)
+      return false;
+  }
+  if (static_cast<int>(winners.size()) >= m_limit)
+    return false;
+  m_wins = std::move(wins);
+  m_games = static_cast<int>(winners.size());
+  return true;
+}
+
+// The signed payload's tournament pairing rules (`tr.rules`), or none.
+static std::optional<picojson::object> CupTicketRules(std::string_view ticket)
+{
+  // `<base64url payload>.<signature>`: the room service checks the signature; the payload is the
+  // site's, as sent to this player.
+  const size_t dot = ticket.find('.');
+  if (dot == std::string_view::npos || dot == 0 || dot > 16384)
+    return std::nullopt;
+  std::string json;
+  json.reserve(dot * 3 / 4);
+  u32 bits = 0;
+  int have = 0;
+  for (const char c : ticket.substr(0, dot))
+  {
+    const int v = Base64Value(c == '-' ? '+' : c == '_' ? '/' : c);
+    if (v < 0 || c == '+' || c == '/')
+      return std::nullopt;
+    bits = (bits << 6) | static_cast<u32>(v);
+    have += 6;
+    if (have >= 8)
+    {
+      have -= 8;
+      json.push_back(static_cast<char>((bits >> have) & 0xFF));
+    }
+  }
+  picojson::value payload;
+  if (!ParseRoomJson(json, &payload) || !payload.is<picojson::object>())
+    return std::nullopt;
+  const auto& top = payload.get<picojson::object>();
+  const auto tr = top.find("tr");
+  if (tr == top.end() || !tr->second.is<picojson::object>())
+    return std::nullopt;
+  const auto& pairing = tr->second.get<picojson::object>();
+  const auto rules = pairing.find("rules");
+  if (rules == pairing.end() || !rules->second.is<picojson::object>())
+    return std::nullopt;
+  return rules->second.get<picojson::object>();
+}
+
+static std::optional<int> CupRulesWins(const picojson::object& r)
+{
+  if (!r.count("bestOf"))
+    return 1;
+  const auto best_of = Int(r, "bestOf", 1, 5);
+  if (!best_of || *best_of % 2 == 0)
+    return std::nullopt;
+  return (*best_of + 1) / 2;
+}
+
+std::optional<int> CupSetWins(std::string_view ticket)
+{
+  const auto rules = CupTicketRules(ticket);
+  return rules ? CupRulesWins(*rules) : std::nullopt;
+}
+
+std::optional<CupCarry> CupCarriedGames(std::string_view ticket, bool* refused)
+{
+  if (refused)
+    *refused = false;
+  const auto rules = CupTicketRules(ticket);
+  if (!rules)
+    return std::nullopt;
+  const auto played = rules->find("played");
+  if (played == rules->end())
+    return std::nullopt;
+  const auto refuse = [&] {
+    if (refused)
+      *refused = true;
+    return std::nullopt;
+  };
+  const auto wins = CupRulesWins(*rules);
+  if (!wins || *wins < 2 || !played->second.is<picojson::array>())
+    return refuse();
+  const auto& games = played->second.get<picojson::array>();
+  // Never a whole set, never a decided one: the room plays at least one more game.
+  if (games.empty() || games.size() >= static_cast<size_t>(*wins * 2 - 1))
+    return refuse();
+  CupCarry carry;
+  std::vector<int> reports;
+  bool all_reports = true;
+  std::map<std::string, int> count;
+  for (const auto& game : games)
+  {
+    if (!game.is<picojson::object>())
+      return refuse();
+    const auto& g = game.get<picojson::object>();
+    const auto winner = g.find("winner");
+    if (winner == g.end() || !winner->second.is<std::string>())
+      return refuse();
+    const std::string& id = winner->second.get<std::string>();
+    if (id.empty() || id.size() > 64 || ++count[id] >= *wins)
+      return refuse();
+    carry.winners.push_back(id);
+    // The report id only names the game for the echo; the winners alone decide the carry.
+    const auto report = g.find("report");
+    const std::string* r = report != g.end() && report->second.is<std::string>() ?
+                               &report->second.get<std::string>() :
+                               nullptr;
+    int number = -1;
+    if (r && r->size() >= 2 && r->size() <= 11 && (*r)[0] == 'g' &&
+        std::all_of(r->begin() + 1, r->end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+    {
+      const long long v = std::stoll(r->substr(1));
+      if (v < (1LL << 31))
+        number = static_cast<int>(v);
+    }
+    if (number < 0)
+      all_reports = false;
+    else
+      reports.push_back(number);
+  }
+  if (all_reports)
+    carry.reports = std::move(reports);
+  if (count.size() > 2)
+    return refuse();
+  std::string joined;
+  for (const auto& id : carry.winners)
+    joined += id + "\n";
+  const auto digest = Common::SHA1::CalculateDigest(joined);
+  for (size_t i = 0; i < 8; ++i)
+    carry.digest += fmt::format("{:02x}", digest[i]);
+  return carry;
+}
+
+std::string CupCarriedEcho(const CupCarry* carry, bool agreed)
+{
+  if (!agreed || !carry)
+    return ",\"carried\":[]";
+  if (!carry->reports)
+    return "";
+  std::string list;
+  for (const int n : *carry->reports)
+    list += fmt::format("{}{}", list.empty() ? "" : ",", n);
+  return ",\"carried\":[" + list + "]";
 }
 
 void CoalescePacket(std::optional<Packet>* outgoing, const Packet& packet)
@@ -6922,6 +7465,11 @@ void CoalescePacket(std::optional<Packet>* outgoing, const Packet& packet)
   {
     merged.checksum_frame = pending->checksum_frame;
     merged.checksum = pending->checksum;
+  }
+  if (pending->desync_frame && !merged.desync_frame)
+  {
+    merged.desync_frame = pending->desync_frame;
+    merged.desync_map = pending->desync_map;
   }
   // Drop-in history: the older packet's goes first when the newer one continues it (or has none); a
   // gap is resent once the joiner's ack stalls.
@@ -7017,6 +7565,13 @@ std::string YouGameRoom::PlayQueue() const
   return m_impl->doubles ? "private" : m_impl->queue;
 }
 
+bool YouGameRoom::CupRules() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->ticket_tourney && !m_impl->doubles && m_impl->queue == "private" &&
+         m_impl->cup_wins.has_value();
+}
+
 std::map<int, int> YouGameRoom::Teams() const
 {
   std::lock_guard lock(m_impl->mutex);
@@ -7102,6 +7657,13 @@ void YouGameRoom::SendReplayStream(const std::vector<u8>& bytes)
     return;
   std::string text = R"({"t":"rs","b":")" + EncodeInlineKeyframe(bytes) + R"("})";
   std::lock_guard lock(m_impl->mutex);
+  // A restarted stream takes nothing before its new header.
+  if (m_impl->replay_restart)
+  {
+    if (!IsReplayStreamHeader(bytes))
+      return;
+    m_impl->replay_restart = false;
+  }
   // A stream with a gap is no stream: once anything was dropped, nothing more is sent.
   if (m_impl->replay_dropped)
     return;
@@ -7246,6 +7808,61 @@ DirectSummary YouGameRoom::Direct() const
 {
   std::lock_guard lock(m_impl->mutex);
   return m_impl->direct_summary;
+}
+
+bool YouGameRoom::NetplayDirect(int seat) const
+{
+  return seat >= 0 && seat < MAX_SEATS && m_impl->direct &&
+         m_impl->np_direct[seat].load(std::memory_order_relaxed);
+}
+
+void YouGameRoom::SendNetplay(int seat, std::string_view datagram)
+{
+  if (seat < 0 || seat >= MAX_SEATS || datagram.empty())
+    return;
+  if (m_impl->direct && m_impl->np_direct[seat].load(std::memory_order_relaxed) &&
+      datagram.size() < DirectLink::MAX_PAYLOAD)
+  {
+    std::string payload;
+    payload.reserve(datagram.size() + 1);
+    payload.push_back(NETPLAY_DIRECT_TAG);
+    payload.append(datagram);
+    m_impl->direct->Send(payload, seat);
+    return;
+  }
+  std::string text =
+      EncodeInlineKeyframe(std::vector<u8>(datagram.begin(), datagram.end()));
+  std::lock_guard lock(m_impl->mutex);
+  if (m_impl->np_out_bytes + text.size() > NP_RELAY_QUEUE)
+  {
+    // ENet resends it; the queue only bounds what the room would have to carry later.
+    if (m_impl->np_relay_drops++ % 256 == 0)
+      WARN_LOG_FMT(NETPLAY, "Orca netplay: the relay queue is full; dropping ({} so far)",
+                   m_impl->np_relay_drops);
+    return;
+  }
+  m_impl->np_out_bytes += text.size();
+  m_impl->np_out.emplace_back(seat, std::move(text), datagram.size());
+}
+
+std::vector<std::pair<int, std::string>> YouGameRoom::TakeNetplay()
+{
+  std::vector<std::pair<int, std::string>> out;
+  {
+    std::lock_guard lock(m_impl->mutex);
+    out.swap(m_impl->np_in);
+  }
+  if (m_impl->direct)
+  {
+    for (DirectLink::Received& received : m_impl->direct->Receive())
+    {
+      if (received.payload.size() < 2 || received.payload[0] != NETPLAY_DIRECT_TAG ||
+          received.slot < 0 || received.slot >= MAX_SEATS)
+        continue;
+      out.emplace_back(received.slot, received.payload.substr(1));
+    }
+  }
+  return out;
 }
 
 void YouGameRoom::TestDirect(const std::string& command)

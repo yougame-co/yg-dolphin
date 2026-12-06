@@ -48,6 +48,9 @@ public:
     return task.get_future().get();
   }
 
+  // Drops queued events without running them. Only while the video thread is stopped.
+  void DropEvents();
+
   // Not thread-safe. Only set during initialization.
   void SetPassthrough(bool enable);
 
