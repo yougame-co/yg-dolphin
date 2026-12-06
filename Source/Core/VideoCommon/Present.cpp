@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include "Common/ChunkFile.h"
 #include "Core/BroadcastSink.h"
@@ -209,6 +210,7 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
 void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
                        TimePoint presentation_time)
 {
+  PresentPending(true);
   bool is_duplicate = FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
 
   PresentInfo present_info{
@@ -263,6 +265,24 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
   }
 }
 
+void Presenter::PresentPending(bool now)
+{
+  // Drawing to the window and the last, precise part of the wait happen in Present.
+  constexpr std::chrono::milliseconds LEAD{3};
+  if (!m_pending_present || (!now && Clock::now() + LEAD < m_pending_present->time))
+    return;
+  // This may run between two draws of the next frame.
+  if (g_vertex_manager)
+    g_vertex_manager->Flush();
+  PendingPresent pending = std::move(*m_pending_present);
+  m_pending_present.reset();
+  m_pending_present_time = pending.time;
+  Present(&pending.info);
+  m_pending_present_time.reset();
+  ProcessFrameDumping(pending.ticks);
+  GetVideoEvents().after_present_event.Trigger(pending.info);
+}
+
 void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
                               bool redisplay)
 {
@@ -282,6 +302,8 @@ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_
   if (!redisplay && Core::IsCPUThread())
     due = Core::System::GetInstance().GetCoreTiming().GetTargetHostTime(static_cast<s64>(ticks));
 
+  // A pending present shows the XFB this replaces.
+  PresentPending(true);
   FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
 
   PresentInfo present_info{
@@ -297,6 +319,13 @@ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_
   auto& video_events = GetVideoEvents();
 
   video_events.before_present_event.Trigger(present_info);
+
+  if (m_defers_presents.load(std::memory_order_relaxed) && !redisplay && !Core::IsCPUThread())
+  {
+    const TimePoint time = GetUpdatedPresentationTime(due);
+    m_pending_present = PendingPresent{std::move(present_info), time, ticks};
+    return;
+  }
 
   Present(&present_info);
   ProcessFrameDumping(ticks);
@@ -1058,6 +1087,16 @@ void Presenter::RepresentLast()
   }
 }
 
+void Presenter::RepresentWaiting()
+{
+  if (!m_onscreen_ui || !g_vertex_manager->IsFlushed())
+    return;
+  // Never the last frame: a launch joiner's own boot runs unseen.
+  RcTcacheEntry last = std::exchange(m_xfb_entry, nullptr);
+  Present();
+  m_xfb_entry = std::move(last);
+}
+
 void Presenter::Present(PresentInfo* present_info, bool window_requested)
 {
   // One atomic check when disabled, before any crop/aspect math or surface queries.
@@ -1163,7 +1202,10 @@ void Presenter::Present(PresentInfo* present_info, bool window_requested)
 
     if (present_info != nullptr)
     {
-      const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
+      const auto present_time =
+          m_pending_present_time ?
+              *m_pending_present_time :
+              GetUpdatedPresentationTime(present_info->intended_present_time);
 
       Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
 
