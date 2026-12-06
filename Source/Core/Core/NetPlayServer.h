@@ -63,6 +63,9 @@ public:
   void SetWiimoteMapping(const PadMappingArray& mappings);
 
   void AdjustPadBufferSize(unsigned int size);
+  // Orca netplay, joining mid-game: the next start sends every client this state file with the
+  // saves, and each boots from it (as the host does: NetPlayClient::SetJoinStatePath). Main thread.
+  void SetJoinState(std::string path) { m_join_state_path = std::move(path); }
   void SetHostInputAuthority(bool enable);
 
   void KickPlayer(PlayerId player);
@@ -173,6 +176,7 @@ private:
   unsigned int m_save_data_synced_players = 0;
   unsigned int m_codes_synced_players = 0;
   bool m_saves_synced = true;
+  std::string m_join_state_path;
   bool m_codes_synced = true;
   bool m_start_pending = false;
   bool m_host_input_authority = false;
