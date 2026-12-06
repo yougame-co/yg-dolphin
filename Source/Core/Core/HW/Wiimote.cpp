@@ -18,6 +18,7 @@
 #include "Core/IOS/USB/Bluetooth/BTEmu.h"
 #include "Core/IOS/USB/Bluetooth/WiimoteDevice.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayClient.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
 
@@ -229,14 +230,22 @@ void DoState(PointerWrap& p)
 {
   for (int i = 0; i < MAX_BBMOTES; ++i)
   {
-    const WiimoteSource source = GetSource(i);
+    // The state is kept per Bluetooth slot (i). In NetPlay, slot i is driven by this player's
+    // controller NetPlay_GetLocalWiimoteForSlot(i) (BluetoothEmuDevice's constructor), not
+    // controller i: a player who is not the host has its own Wii Remote first. Orca netplay: a
+    // mid-game joiner loads the host's state, and with controller i it restored the host's Wii
+    // Remote 1 into a controller no slot uses and rebound slot 1 onto slot 0's controller, so
+    // the two copies' Bluetooth links (and NetPlay's Wii Remote batches) parted and both stalled.
+    const unsigned int source_index =
+        NetPlay::IsNetPlayRunning() ? NetPlay::NetPlay_GetLocalWiimoteForSlot(i) : i;
+    const WiimoteSource source = GetSource(source_index);
     auto state_wiimote_source = u8(source);
     p.Do(state_wiimote_source);
 
     if (WiimoteSource(state_wiimote_source) == WiimoteSource::Emulated)
     {
       // Sync complete state of emulated wiimotes.
-      static_cast<WiimoteEmu::Wiimote*>(s_config.GetController(i))->DoState(p);
+      static_cast<WiimoteEmu::Wiimote*>(s_config.GetController(source_index))->DoState(p);
     }
 
     if (p.IsReadMode())
@@ -244,7 +253,13 @@ void DoState(PointerWrap& p)
       // If using a real wiimote or the save-state source does not match the current source,
       // then force a reconnection on load.
       if (source == WiimoteSource::Real || source != WiimoteSource(state_wiimote_source))
-        WiimoteCommon::UpdateSource(i);
+      {
+        if (const auto bluetooth = WiiUtils::GetBluetoothEmuDevice())
+        {
+          bluetooth->AccessWiimoteByIndex(i)->SetSource(
+              WiimoteCommon::GetHIDWiimoteSource(source_index));
+        }
+      }
     }
   }
 }

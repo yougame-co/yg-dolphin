@@ -116,6 +116,8 @@ void ShaderCache::InitializeShaderCache()
     LoadPipelineUIDCache();
     LoadEFBCopyUIDCache();
   }
+  if (m_api_type != APIType::Nothing)
+    LoadPipelineUIDSeed();
 
   // Queue ubershader precompiling if required.
   if (g_ActiveConfig.UsingUberShaders())
@@ -1095,6 +1097,52 @@ void ShaderCache::LoadPipelineUIDCache()
   }
 
   INFO_LOG_FMT(VIDEO, "Read {} pipeline UIDs from {}", m_gx_pipeline_cache.size(), filename);
+}
+
+// Orca's shipped pipeline list (Data/Sys/Orca/<profile>.uidcache, the same format as the player's
+// Cache/<game>.uidcache), recorded from reference matches. Its pipelines join the player's and
+// compile before the first frame, so a player's first match doesn't meet a pipeline the driver
+// builds at its first draw (an ubershader stand-in, then a GPU stall at the next save or present).
+// It is read only: the player's own file records only what the seed lacks. Pipeline UIDs only
+// describe what is drawn, so a stale or foreign entry costs boot time, never correctness.
+// ORCA_SHADER_SEED=0 disables it.
+void ShaderCache::LoadPipelineUIDSeed()
+{
+  constexpr u32 CACHE_FILE_MAGIC = 0x44495550;  // PUID
+  constexpr size_t CACHE_HEADER_SIZE = sizeof(u32) + sizeof(u32);
+  // A seed is a few hundred pipelines; anything far larger is not one of Orca's.
+  constexpr u64 MAX_SEED_BYTES = 16 * 1024 * 1024;
+  const Orca::Profile* profile = Orca::ActiveProfile();
+  if (!profile || profile->mod || Orca::GetEnv("ORCA_SHADER_SEED") == "0")
+    return;
+  const std::string filename = File::GetSysDirectory() + "Orca/" + profile->game_id + ".uidcache";
+  File::IOFile file(filename, "rb");
+  if (!file)
+    return;
+  u32 magic = 0;
+  u32 version = 0;
+  const u64 file_size = file.GetSize();
+  if (file_size < CACHE_HEADER_SIZE || file_size > MAX_SEED_BYTES ||
+      (file_size - CACHE_HEADER_SIZE) % sizeof(SerializedGXPipelineUid) != 0 ||
+      !file.ReadBytes(&magic, sizeof(magic)) || !file.ReadBytes(&version, sizeof(version)) ||
+      magic != CACHE_FILE_MAGIC || version != GX_PIPELINE_UID_VERSION)
+  {
+    WARN_LOG_FMT(VIDEO, "Orca: pipeline seed {} is not a version {} UID file; not used", filename,
+                 GX_PIPELINE_UID_VERSION);
+    return;
+  }
+  const size_t before = m_gx_pipeline_cache.size();
+  const size_t count = static_cast<size_t>((file_size - CACHE_HEADER_SIZE) /
+                                           sizeof(SerializedGXPipelineUid));
+  for (size_t i = 0; i < count; i++)
+  {
+    SerializedGXPipelineUid serialized_uid;
+    if (!file.ReadBytes(&serialized_uid, sizeof(serialized_uid)))
+      break;
+    AddSerializedGXPipelineUID(serialized_uid);
+  }
+  NOTICE_LOG_FMT(VIDEO, "Orca: pipeline seed {}: {} pipelines, {} new to this player", filename,
+                 count, m_gx_pipeline_cache.size() - before);
 }
 
 void ShaderCache::ClosePipelineUIDCache()

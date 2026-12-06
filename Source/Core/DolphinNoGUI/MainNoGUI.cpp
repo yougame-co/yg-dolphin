@@ -1,6 +1,7 @@
 // Copyright 2008 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "DolphinNoGUI/Netplay.h"
 #include "DolphinNoGUI/Platform.h"
 
 #include <OptionParser.h>
@@ -38,6 +39,7 @@
 #include "Core/DolphinAnalytics.h"
 #include "Core/HW/VideoInterface.h"
 #include "Core/Host.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/BootLogs.h"
 #include "Core/Orca/BootMemory.h"
@@ -57,6 +59,7 @@
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/Orca/UX/UX.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Diag.h"
@@ -198,9 +201,11 @@ void Host_PPCBreakpointsChanged()
 {
 }
 
+// While an Orca screen takes typing (the Brawl Online sign-in), the input gate closes as if the
+// window lost focus, so every pad reads neutral. One atomic load.
 bool Host_UIBlocksControllerState()
 {
-  return false;
+  return Orca::UX::TextEntry::Capturing();
 }
 
 void Host_Message(const HostMessageID id)
@@ -724,7 +729,7 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
   }
 
   auto core_state_changed_hook = Core::AddOnStateChangedCallback([](const Core::State state) {
-    if (state == Core::State::Uninitialized)
+    if (state == Core::State::Uninitialized && !OrcaNetplay::Restarting())
       s_platform->Stop();
   });
 
@@ -808,15 +813,32 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
       Orca::Perf::Ready();
   }
 
-  bool booted = false;
-  Orca::BootThrottle::Begin();
-  Orca::Status::SetFirstFrameListener(EndBootLogs);
-  Orca::BootMemory::Run([&] {
-    booted = BootManager::BootCore(Core::System::GetInstance(), std::move(boot), wsi);
-  });
-  if (!booted)
+  const auto boot_now = [&wsi](std::unique_ptr<BootParameters> parameters) {
+    bool booted = false;
+    Orca::BootThrottle::Begin();
+    Orca::Status::SetFirstFrameListener(EndBootLogs);
+    Orca::BootMemory::Run([&] {
+      booted = BootManager::BootCore(Core::System::GetInstance(), std::move(parameters), wsi);
+    });
+    if (!booted)
+      Orca::BootThrottle::Finish(false);
+    return booted;
+  };
+  // Orca netplay (Netplay.h): the lobby comes first, and the game boots from the main loop when
+  // the host starts it.
+  const bool netplay = Orca::Netplay::Active();
+  if (netplay)
   {
-    Orca::BootThrottle::Finish(false);
+    const auto* const disc = boot ? std::get_if<BootParameters::Disc>(&boot->parameters) : nullptr;
+    if (!disc || !OrcaNetplay::Begin(*s_platform, disc->path, boot_now))
+    {
+      fprintf(stderr, "Netplay needs a game disc it can read\n");
+      Orca::Status::Finish();
+      return 1;
+    }
+  }
+  else if (!boot_now(std::move(boot)))
+  {
     fprintf(stderr, "Could not boot the specified file\n");
     // In a session, the session status has already reported the error.
     if (embed.enabled && !Orca::SessionActive())
@@ -850,6 +872,8 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
   Orca::Online::LeaveNow();
 
   Core::Shutdown(Core::System::GetInstance());
+  // Netplay: leave NetPlay and its room once the core no longer reads its pads.
+  OrcaNetplay::End();
   first_frame_hook.reset();
   s_platform.reset();
 

@@ -96,7 +96,7 @@ std::string UniversalKeyParts()
   return fmt::format(
       "thread={}|fma={}|rtc={}:{}|si={},{},{},{}|efb={}|xfb={}|access={}|bbox={}|save={:016x}|test={}"
       "|sdcard={}:{}",
-      Config::Get(Config::MAIN_CPU_THREAD), Config::Get(Config::SESSION_USE_FMA),
+      DualCoreKeyValue(), Config::Get(Config::SESSION_USE_FMA),
       Config::Get(Config::MAIN_CUSTOM_RTC_ENABLE), Config::Get(Config::MAIN_CUSTOM_RTC_VALUE),
       static_cast<int>(Config::Get(Config::GetInfoForSIDevice(0))),
       static_cast<int>(Config::Get(Config::GetInfoForSIDevice(1))),
@@ -386,6 +386,12 @@ std::string RoomQueue()
   return room ? room->PlayQueue() : "private";
 }
 
+bool RoomCupRules()
+{
+  const auto room = Room();
+  return room && room->CupRules();
+}
+
 bool RoomDoubles()
 {
   const auto room = Room();
@@ -462,6 +468,12 @@ u64 RoomGeneration()
 {
   const auto room = Room();
   return room ? room->Generation() : 0;
+}
+
+u64 ReplayStreamEpoch()
+{
+  const auto room = Room();
+  return room ? room->ReplayEpoch() : 0;
 }
 
 void ReportDesync()
@@ -648,6 +660,11 @@ bool InRoom()
   return room && room->Connected();
 }
 
+bool HasRoom()
+{
+  return Room() != nullptr;
+}
+
 bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error)
 {
   const auto room = Room();
@@ -794,6 +811,44 @@ bool ArrivalPending()
 {
   const auto room = Room();
   return room && room->GetState() != Net::RoomState::Ended && room->ArrivalPending();
+}
+
+namespace
+{
+std::atomic<bool> s_friends_in_game{false};
+}  // namespace
+
+void SetFriendsInGame(bool in)
+{
+  s_friends_in_game.store(in, std::memory_order_relaxed);
+}
+
+bool FriendsInGame()
+{
+  return s_friends_in_game.load(std::memory_order_relaxed);
+}
+
+bool OthersPlaying(const OthersInputs& in)
+{
+  if (in.friends_in_game)
+    return true;
+  // An ended room only lingers until it is let go: nobody new can see this game through it.
+  if (!in.has_room || in.room_ended)
+    return false;
+  return in.drop_in_pending || in.match_live || in.joining.value_or(true);
+}
+
+bool OthersPlaying()
+{
+  const auto room = Room();
+  OthersInputs in;
+  in.has_room = room != nullptr;
+  in.room_ended = room && room->GetState() == Net::RoomState::Ended;
+  in.friends_in_game = FriendsInGame();
+  in.drop_in_pending = DropInPending();
+  in.match_live = room && room->MatchLive();
+  in.joining = room ? room->Joining() : std::nullopt;
+  return OthersPlaying(in);
 }
 
 int RoundTripMs(u32* sequence)
