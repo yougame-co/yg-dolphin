@@ -694,6 +694,9 @@ add_subdirectory(Externals/FreeSurround)
 # The updater's (macOS and Windows), and Orca's flat bundle signatures (Core/Orca/Bundle.cpp).
 message(STATUS "Using ed25519 from Externals")
 add_subdirectory(Externals/ed25519)
+add_subdirectory(Externals/omc)
+dolphin_disable_warnings(omc)
+add_subdirectory(Externals/yougame)
 include_directories(Externals/ed25519)
 
 if(ENABLE_CUBEB)

@@ -412,3 +412,11 @@ TEST_F(OrcaSnapshot, UnlabeledReplayComparesFullRamUnlessViewNamesAreUsed)
   EXPECT_NE(lines.find("done ok frames=2 checked=0 mismatched=0"), std::string::npos) << lines;
   EXPECT_NE(lines.find("checksums not compared (view names)"), std::string::npos) << lines;
 }
+
+// A frame counts as held after three video frames of emulated time; no frame started, none held.
+TEST(OrcaFrameHold, ThreeVideoFrames)
+{
+  EXPECT_EQ(Rollback::HoldTicks(60.0, 729'000'000), 36'450'000);
+  EXPECT_EQ(Rollback::HoldTicks(0.0, 729'000'000), Rollback::HoldTicks(59.94, 729'000'000));
+  EXPECT_FALSE(Rollback::FrameHeld(1'000'000'000));
+}

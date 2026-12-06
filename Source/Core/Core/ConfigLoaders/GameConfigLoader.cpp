@@ -26,6 +26,7 @@
 #include "Core/Config/SYSCONFSettings.h"
 #include "Core/Config/WiimoteSettings.h"
 #include "Core/ConfigLoaders/IsSettingSaveable.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/Orca/Mod.h"
 
 namespace ConfigLoaders
@@ -187,7 +188,8 @@ public:
   {
     // Orca mod mode: the player's own game INIs never reach a session (Core/Orca/Mod.h); the
     // shipped Sys ones do, as part of the engine.
-    if (layer->GetLayer() == Config::LayerType::LocalGame && Orca::Mod::Requested())
+    if (layer->GetLayer() == Config::LayerType::LocalGame &&
+        (Orca::Mod::Requested() || Orca::Netplay::Active()))
       return;
     Common::IniFile ini;
     if (layer->GetLayer() == Config::LayerType::GlobalGame)
@@ -287,7 +289,8 @@ private:
 
 void INIGameConfigLayerLoader::Save(Config::Layer* layer)
 {
-  if (layer->GetLayer() != Config::LayerType::LocalGame || Orca::Mod::Requested())
+  if (layer->GetLayer() != Config::LayerType::LocalGame || Orca::Mod::Requested() ||
+      Orca::Netplay::Active())
     return;
 
   Common::IniFile ini;
