@@ -807,6 +807,8 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
 
   int oldval = ((u32*)&bpmem)[reg];
   int newval = (oldval & ~bpmem.bpMask) | (value & bpmem.bpMask);
+  if (reg == BPMEM_GENMODE)
+    newval = static_cast<int>(ClampGenModeWrite(static_cast<u32>(newval)));
   int changes = (oldval ^ newval) & 0xFFFFFF;
 
   BPCmd bp = {reg, changes, newval};
@@ -829,13 +831,22 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
   {
   case BPMEM_SETDRAWDONE:
     if ((newval & 0xff) == 0x02)
+    {
       system.GetPixelEngine().SetFinish(cycles_into_future);
+      system.GetFifo().NotePreprocessedSyncPoint();
+    }
+    break;
+  case BPMEM_TRIGGER_EFB_COPY:
+    if (UPE_Copy{.Hex = newval}.copy_to_xfb)
+      system.GetFifo().NotePreprocessedXFBCopy();
     break;
   case BPMEM_PE_TOKEN_ID:
     system.GetPixelEngine().SetToken(newval & 0xffff, false, cycles_into_future);
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
     system.GetPixelEngine().SetToken(newval & 0xffff, true, cycles_into_future);
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   }
 }

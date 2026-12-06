@@ -129,6 +129,9 @@ public:
   bool ChangeGame(const std::string& game);
   void SendChatMessage(const std::string& msg);
   void RequestStopGame();
+  // Orca netplay, joining mid-game: the next boot loads this state file and deletes it. The host
+  // sets it; a client gets it from the host with the saves (SyncSaveDataID::OrcaJoinState).
+  void SetJoinStatePath(std::string path);
   void SendPowerButtonEvent();
   void RequestGolfControl(PlayerId pid);
   void RequestGolfControl();
@@ -344,6 +347,8 @@ private:
   std::unique_ptr<IOS::HLE::FS::FileSystem> m_wii_sync_fs;
   std::vector<u64> m_wii_sync_titles;
   std::string m_wii_sync_redirect_folder;
+  std::mutex m_join_state_lock;
+  std::string m_join_state_path;
 };
 
 void NetPlay_Enable(NetPlayClient* const np);

@@ -863,6 +863,75 @@ TEST_F(OrcaUXOverlayDraw, ToastsShowWhileTheButtonIsParkedOutOfView)
   EXPECT_EQ(ImGuiAssertFailures(), failures);
 }
 
+// Dolphin's messages start below whichever YouGame button holds the top left: Orca's own, or the
+// one the app's overlay draws over Orca (embed `osd-top N`, in the view's physical pixels, which are
+// the backbuffer's). With neither, with Orca's parked out of view and no `osd-top`, or with an
+// `osd-top` past the view's height, they keep the top.
+TEST_F(OrcaUXOverlayDraw, MessagesStartBelowTheAppsOwnButton)
+{
+  Common::ScopeGuard off([] {
+    SetOsdTop(0);
+    YgOrb::SetViewSize(0, 0);
+    YgOrb::Apply(*YgOrb::ParseOrb("orb off"));
+    OSD::ClearMessages();
+    OSD::SetObscuredPixelsTop(0);
+  });
+  EXPECT_EQ(OsdTopPixels(0, 720), 0);
+  EXPECT_EQ(OsdTopPixels(70, 720), 70);
+  EXPECT_EQ(OsdTopPixels(720, 720), 720);
+  EXPECT_EQ(OsdTopPixels(721, 720), 0);
+  EXPECT_EQ(OsdTopPixels(70, 0), 0);
+  OSD::AddMessage("Couldn't join: a test line", 60000);
+  // The message's bottom edge: a frame for the overlay to place the messages, then one drawing
+  // them, each in OnScreenUI's order.
+  const auto bottom = [] {
+    for (int i = 0; i < 2; ++i)
+    {
+      ImGuiIO& io = ImGui::GetIO();
+      io.DisplaySize = ImVec2(1280, 720);
+      io.DeltaTime = 1.0f / 60;
+      ImGui::NewFrame();
+      OSD::DrawMessages();
+      OSD::DrawHostOverlay();
+      ImGui::Render();
+    }
+    return OSD::MessagesBottom();
+  };
+  // ImGui fits a new window's size over its first frames.
+  bottom();
+  const float top = bottom();
+  EXPECT_GT(top, 0);
+
+  // The app's overlay holds the corner: below it, unscaled whatever the view's size.
+  SetOsdTop(70);
+  EXPECT_FLOAT_EQ(bottom(), top + 70);
+  YgOrb::SetViewSize(640, 360);
+  EXPECT_FLOAT_EQ(bottom(), top + 70);
+  YgOrb::SetViewSize(0, 0);
+  // Past the view's height: ignored.
+  SetOsdTop(721);
+  EXPECT_FLOAT_EQ(bottom(), top);
+  SetOsdTop(70);
+
+  // Orca's own button parked out of view leaves the app's in charge.
+  YgOrb::Apply(*YgOrb::ParseOrb("orb 32767 32767 40 0 1 0"));
+  EXPECT_FLOAT_EQ(bottom(), top + 70);
+
+  // Orca's own button in view: below the lower of the two.
+  YgOrb::Apply(*YgOrb::ParseOrb("orb 16 16 40 0 0 0"));
+  const float own = bottom();
+  EXPECT_GT(own, top + 16 + 40);
+  SetOsdTop(0);
+  EXPECT_FLOAT_EQ(bottom(), own);
+  SetOsdTop(200);
+  EXPECT_FLOAT_EQ(bottom(), top + 200);
+
+  // Neither: the top again.
+  SetOsdTop(0);
+  YgOrb::Apply(*YgOrb::ParseOrb("orb off"));
+  EXPECT_FLOAT_EQ(bottom(), top);
+}
+
 // The page's dim (embed `dim N`) is the last rectangle drawn, covering the whole display at N%
 // black, eased over DIM_EASE_S. It draws even when the overlay itself doesn't.
 TEST_F(OrcaUXOverlayDraw, DimIsTheLastThingDrawnOverTheWholeDisplay)
@@ -4802,7 +4871,9 @@ TEST_F(OrcaUXHostUI, WithoutAgreementTheOrbAndShortcutKeepTheirLegacyPaths)
 {
   using namespace YgOrb;
   ASSERT_TRUE(Orca::Bridge::Ready());
-  EXPECT_TRUE(Orca::Status::OfferedCaps().ends_with(" record hostui coseats qdoubles rdoubles escfree"));
+  // A live session offers "broadcast" after "escfree".
+  EXPECT_TRUE(Orca::Status::OfferedCaps().ends_with(
+      " record hostui coseats qdoubles rdoubles escfree broadcast"));
   for (const char* caps : {"", "yougame", "yougame talk"})
   {
     SCOPED_TRACE(caps);

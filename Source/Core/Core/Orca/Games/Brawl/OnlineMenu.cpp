@@ -37,6 +37,14 @@ constexpr u32 MANAGER_SEQUENCE = 0x10;
 constexpr u32 MANAGER_EXIT_CODE = 0x284;
 constexpr u32 MANAGER_STEP = 0x288;
 constexpr u32 SCENE_NAME_MAX = 32;
+// muMenuMain: the page showing (its proc's id) and its procs, one word each; a proc's cursor (u16).
+constexpr u32 MENU_PAGE = 0x3D0;
+constexpr u32 MENU_PROCS = 0x35C;
+constexpr u32 PROC_CURSOR = 0x42;
+constexpr u32 PAGE_ONLINE = 3;
+constexpr u32 PAGE_WITH_ANYONE = 0x1B;
+// The ONLINE page's third button, Brawl Online (Orca's patch shows the hidden Options button).
+constexpr u16 ONLINE_BRAWL_ONLINE = 2;
 
 bool Pointer(const GuestMemory& m, u32 p)
 {
@@ -111,12 +119,48 @@ std::optional<OnlinePick> PickForExitCode(u32 exit_code)
   case 27:
     return OnlinePick::Friends;
   case 30:
+  case 32:
     return OnlinePick::Casual;
   case 31:
     return OnlinePick::Ranked;
+  case 33:
+    return OnlinePick::Friends;
   default:
     return std::nullopt;
   }
+}
+
+bool OnlineCursorOnBrawlOnline(const GuestMemory& m)
+{
+  if (ReadSceneName(m) != "muMenuMain")
+    return false;
+  const u32 manager = m.Read32(SCENE_MANAGER);
+  if (!Pointer(m, manager + MANAGER_SCENE))
+    return false;
+  const u32 menu = m.Read32(manager + MANAGER_SCENE);
+  const u32 procs = menu + MENU_PROCS;
+  if (!Pointer(m, menu) || !Pointer(m, procs + 4 * PAGE_ONLINE))
+    return false;
+  const u32 online = m.Read32(procs + 4 * PAGE_ONLINE);
+  if (!Pointer(m, online) || !m.Valid(online + PROC_CURSOR + 1))
+    return false;
+  return m.Read16(online + PROC_CURSOR) == ONLINE_BRAWL_ONLINE;
+}
+
+bool OnBrawlOnlinePage(const GuestMemory& m)
+{
+  if (!OnlineCursorOnBrawlOnline(m))
+    return false;
+  const u32 menu = m.Read32(m.Read32(SCENE_MANAGER) + MANAGER_SCENE);
+  return Pointer(m, menu + MENU_PAGE) && m.Read32(menu + MENU_PAGE) == PAGE_WITH_ANYONE;
+}
+
+bool BrawlOnlinePageEdge::Step(bool on_page, bool alone, u64 resyncs)
+{
+  const bool opened = on_page && !m_on && m_resyncs == resyncs && alone;
+  m_on = on_page;
+  m_resyncs = resyncs;
+  return opened;
 }
 
 std::optional<OnlinePick> OnlineMenuReader::Boundary(const MenuState& state, bool resimulating,
@@ -199,7 +243,7 @@ bool OnTheMenus()
 std::optional<OnlinePick> QueuePickForCssCode(u32 code)
 {
   const std::optional<OnlinePick> pick = PickForExitCode(code);
-  if (pick == OnlinePick::Friends)
+  if (!pick || !QueuePick(*pick))
     return std::nullopt;
   return pick;
 }
@@ -228,8 +272,17 @@ void ReadOnlineMenu(const Core::CPUThreadGuard& guard, bool resimulating, bool a
   s_leaving_pick = state.where == MenuState::Where::Leaving ?
                        QueuePickForCssCode(state.exit_code) :
                        std::nullopt;
-  s_css_pick = scene == "scSelctCharacter" ? QueuePickForCssCode(CssTitle::ReadPick(memory)) :
-                                             std::nullopt;
+  const u32 css_code = scene == "scSelctCharacter" ? CssTitle::ReadPick(memory) : 0;
+  s_css_pick = QueuePickForCssCode(css_code);
+  // The Brawl Online page opening while this game plays alone: the line (BrawlOnlinePageEdge).
+  static BrawlOnlinePageEdge s_bo_page;
+  const bool bo_page = state.where == MenuState::Where::Menu && OnBrawlOnlinePage(memory);
+  if (s_bo_page.Step(bo_page, alone, Orca::Events::Resyncs()))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Online menu: Brawl Online page: orca menu {}",
+                   MenuEventText(OnlinePick::BrawlOnline));
+    AnnounceOnlinePick(OnlinePick::BrawlOnline);
+  }
   if (const auto pick = s_reader.Boundary(state, false, alone, Orca::Events::Resyncs()))
   {
     NOTICE_LOG_FMT(ROLLBACK, "Online menu: exit code {}: orca menu {}", state.exit_code,
@@ -238,8 +291,8 @@ void ReadOnlineMenu(const Core::CPUThreadGuard& guard, bool resimulating, bool a
     return;
   }
   // Casual or Ranked picked with friends in this game (or one about to land): the session decides
-  // at this boundary, after the hook. With Friends while friends play stays theirs.
-  if (const auto busy = s_reader.TakeBusyPick(); busy && *busy != OnlinePick::Friends)
+  // at this boundary, after the hook. With Friends (either page's) while friends play stays theirs.
+  if (const auto busy = s_reader.TakeBusyPick(); busy && QueuePick(*busy))
   {
     NOTICE_LOG_FMT(ROLLBACK, "Online menu: exit code {} ({}) while this game isn't alone",
                    state.exit_code, MenuEventText(*busy, true));
