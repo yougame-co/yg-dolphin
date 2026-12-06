@@ -18,6 +18,8 @@ void InitKeyboardMouse(IDirectInput8* const idi8, HWND hwnd);
 
 using RelativeMouseState = RelativeInputState<Common::TVec3<LONG>>;
 void SetKeyboardMouseWindow(HWND hwnd);
+// The Win32 virtual key that reads a DirectInput key (DIK_*) in a keyboard layout; 0 for none.
+UINT DInputKeyToVirtualKey(BYTE dik, HKL layout);
 
 class KeyboardMouse : public Core::Device
 {
@@ -102,6 +104,7 @@ private:
 public:
   Core::DeviceRemoval UpdateInput() override;
 
+  // A null device is read through the Win32 key state, only while the window is in front.
   KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device, const LPDIRECTINPUTDEVICE8 mo_device);
   ~KeyboardMouse() override;
 
@@ -112,9 +115,18 @@ public:
 
 private:
   void UpdateCursorInput();
+  void UpdateDInputMouse();
+  bool WindowInFront() const;
+  void ReadWin32Keyboard();
+  void ReadWin32MouseButtons();
 
   const LPDIRECTINPUTDEVICE8 m_kb_device;
   const LPDIRECTINPUTDEVICE8 m_mo_device;
+
+  // DirectInput key code to virtual key, for the layout last read.
+  UINT m_win32_virtual_keys[256]{};
+  HKL m_win32_layout = nullptr;
+  bool m_win32_keys_mapped = false;
 
   DWORD m_last_update;
   State m_state_in;

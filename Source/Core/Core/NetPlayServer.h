@@ -5,6 +5,8 @@
 
 #include <SFML/Network/Packet.hpp>
 
+#include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -52,6 +54,9 @@ public:
   bool StartGame();
   bool RequestStartGame();
   void AbortGameStart();
+  // Orca netplay: drop the player connected from 127.0.0.1:`port` now, as if ENet had timed them out (their
+  // controllers go idle and the game goes on). Any thread; the server thread does it on its next pass.
+  void DropOrcaPeerAtPort(u16 port);
 
   PadMappingArray GetPadMapping() const;
   void SetPadMapping(const PadMappingArray& mappings);
@@ -63,6 +68,9 @@ public:
   void SetWiimoteMapping(const PadMappingArray& mappings);
 
   void AdjustPadBufferSize(unsigned int size);
+  // Orca netplay, joining mid-game: the next start sends every client this state file with the
+  // saves, and each boots from it (as the host does: NetPlayClient::SetJoinStatePath). Main thread.
+  void SetJoinState(std::string path) { m_join_state_path = std::move(path); }
   void SetHostInputAuthority(bool enable);
 
   void KickPlayer(PlayerId player);
@@ -144,6 +152,13 @@ private:
   void UpdatePadMapping();
   void UpdateGBAConfig();
   void UpdateWiimoteMapping();
+  // Orca netplay: a player who leaves mid-game no longer stops it for everyone. Their controllers become
+  // ghosts: once each client has used the last input the server forwarded from them, it reads them as idle
+  // (the PlayerLeave packet names them; NetPlayClient::OnPlayerLeave), so the game goes on. The ghosts are
+  // freed (mappings cleared) when the game stops, before anyone else can connect. Returns the ghosts' mask:
+  // bits 0-3 GameCube pads, 4-7 Wii Remotes.
+  u8 OrcaGhostDeparted(PlayerId pid);
+  void OrcaReleaseGhosts();
   std::vector<std::pair<std::string, std::string>> GetInterfaceListInternal() const;
   void ChunkedDataThreadFunc();
   void ChunkedDataSend(sf::Packet&& packet, PlayerId pid, const TargetMode target_mode);
@@ -170,9 +185,12 @@ private:
   PadMappingArray m_pad_map;
   GBAConfigArray m_gba_config;
   PadMappingArray m_wiimote_map;
+  std::array<bool, 4> m_orca_ghost_pad{};
+  std::array<bool, 4> m_orca_ghost_wiimote{};
   unsigned int m_save_data_synced_players = 0;
   unsigned int m_codes_synced_players = 0;
   bool m_saves_synced = true;
+  std::string m_join_state_path;
   bool m_codes_synced = true;
   bool m_start_pending = false;
   bool m_host_input_authority = false;
@@ -194,6 +212,8 @@ private:
   } m_crit;
 
   Common::SPSCQueue<AsyncQueueEntry> m_async_queue;
+  // DropOrcaPeerAtPort's request (0: none).
+  std::atomic<u16> m_orca_drop_port = 0;
   Common::SPSCQueue<ChunkedDataQueueEntry> m_chunked_data_queue;
 
   SyncIdentifier m_selected_game_identifier;

@@ -69,7 +69,7 @@ u64 Timer::ElapsedMs() const
 }
 
 // Local time from the C runtime: the fallback on Windows, the only path elsewhere.
-static u64 LocalTimeFromCRuntime()
+u64 Timer::GetLocalTimeSinceJan1970FromCRuntime()
 {
   time_t sysTime, tzDiff, tzDST;
   time(&sysTime);
@@ -103,10 +103,10 @@ u64 Timer::GetLocalTimeSinceJan1970()
   }
   catch (const std::exception&)
   {
-    return LocalTimeFromCRuntime();
+    return GetLocalTimeSinceJan1970FromCRuntime();
   }
 #else
-  return LocalTimeFromCRuntime();
+  return GetLocalTimeSinceJan1970FromCRuntime();
 #endif
 }
 
