@@ -155,6 +155,30 @@ TEST_F(FileUtilTest, CreateFullPath)
   EXPECT_TRUE(File::IsFile(p3file));
 }
 
+TEST_F(FileUtilTest, RenameSyncReplacesAnExistingFile)
+{
+  const std::string source = m_parent_directory + "/replacement.tmp";
+  ASSERT_TRUE(File::WriteStringToFile(m_file_path, "old"));
+  ASSERT_TRUE(File::WriteStringToFile(source, "new"));
+
+  ASSERT_TRUE(File::RenameSync(source, m_file_path));
+  EXPECT_FALSE(File::Exists(source));
+
+  std::string contents;
+  ASSERT_TRUE(File::ReadFileToString(m_file_path, contents));
+  EXPECT_EQ(contents, "new");
+}
+
+TEST_F(FileUtilTest, RenameSyncFailsWithoutASource)
+{
+  ASSERT_TRUE(File::WriteStringToFile(m_file_path, "kept"));
+  EXPECT_FALSE(File::RenameSync(m_invalid_path, m_file_path));
+
+  std::string contents;
+  ASSERT_TRUE(File::ReadFileToString(m_file_path, contents));
+  EXPECT_EQ(contents, "kept");
+}
+
 TEST_F(FileUtilTest, DirectIOFile)
 {
   static constexpr std::array<u8, 3> u8_test_data = {42, 7, 99};

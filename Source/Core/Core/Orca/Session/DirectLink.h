@@ -109,6 +109,10 @@ struct DirectOptions
   // Scheduled packet drops, sharing the room's clock; independent of delay and test-direct.
   std::optional<std::pair<std::chrono::steady_clock::time_point,
                           std::chrono::steady_clock::time_point>> blackout;
+  // Each link's receive limit: packets a second and the burst above it. Rollback inputs stay well
+  // under the defaults; Dolphin's netplay (Orca/Netplay.h) carries ENet traffic and raises them.
+  double flood_rate = 300;
+  double flood_burst = 64;
 };
 
 // Options from the environment; nullopt when ORCA_DIRECT=0 (relay only).

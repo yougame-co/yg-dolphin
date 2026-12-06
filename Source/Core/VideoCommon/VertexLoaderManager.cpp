@@ -284,10 +284,20 @@ bool IndexedReadsFit(std::span<const IndexedRead> reads, const u8* src, u32 coun
 
 void MarkAllDirty()
 {
+  MarkMainDirty();
+  MarkPreprocessDirty();
+}
+
+void MarkMainDirty()
+{
   g_bases_dirty = true;
   g_main_vat_dirty = BitSet8::AllTrue(8);
-  g_preprocess_vat_dirty = BitSet8::AllTrue(8);
   g_needs_cp_xf_consistency_check = true;
+}
+
+void MarkPreprocessDirty()
+{
+  g_preprocess_vat_dirty = BitSet8::AllTrue(8);
 }
 
 NativeVertexFormat* GetOrCreateMatchingFormat(const PortableVertexDeclaration& decl)

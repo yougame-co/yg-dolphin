@@ -4,13 +4,18 @@
 #include "VideoCommon/Fifo.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <string>
+
+#include <fmt/format.h>
 
 #include "Common/Assert.h"
 #include "Common/BlockingLoop.h"
 #include "Common/ChunkFile.h"
 #include "Common/Event.h"
 #include "Common/FPURoundMode.h"
+#include "Common/Logging/Log.h"
 #include "Common/MemoryUtil.h"
 #include "Common/MsgHandler.h"
 
@@ -20,6 +25,7 @@
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#include "Core/Orca/Profile.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AsyncRequests.h"
@@ -28,9 +34,12 @@
 #include "VideoCommon/DataReader.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/OpcodeDecoding.h"
+#include "VideoCommon/Present.h"
 #include "VideoCommon/VertexLoaderManager.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoBackendBase.h"
+#include "VideoCommon/VideoConfig.h"
+#include "VideoCommon/VideoState.h"
 
 namespace Fifo
 {
@@ -68,6 +77,39 @@ void FifoManager::DoState(PointerWrap& p)
   {
     // We're good and paused, right?
     m_video_buffer_seen_ptr = m_video_buffer_pp_read_ptr = m_video_buffer_read_ptr;
+    // Whatever the CPU thread queued before the load runs before the loaded commands.
+    RebaseStreamActions(m_video_buffer + FIFO_SIZE + 1, 0, m_video_buffer_read_ptr);
+  }
+
+  p.Do(m_sync_ticks);
+  p.Do(m_syncing_suspended);
+}
+
+void FifoManager::DoStreamState(PointerWrap& p)
+{
+  u32 tail = static_cast<u32>(m_video_buffer_write_ptr.load() - m_video_buffer_pp_read_ptr);
+  p.Do(tail);
+  if (p.IsReadMode())
+  {
+    // After the drain both read pointers are at the start of the buffer and the video thread is
+    // idle, with the seen pointer at the write pointer.
+    if (tail > FIFO_SIZE || m_video_buffer_pp_read_ptr != m_video_buffer ||
+        m_video_buffer_read_ptr != m_video_buffer ||
+        m_fifo_aux_read_ptr != m_fifo_aux_write_ptr)
+    {
+      ERROR_LOG_FMT(VIDEO, "Rollback snapshot: the video thread was not drained before a load");
+      p.SetMeasureMode();
+      return;
+    }
+    p.DoArray(m_video_buffer, tail);
+    // The restore is already queued at the start of the buffer, so a video thread that looks
+    // between these two restores first, and then finds only a partial command.
+    m_video_buffer_write_ptr = m_video_buffer + tail;
+    m_video_buffer_seen_ptr = m_video_buffer + tail;
+  }
+  else
+  {
+    p.DoArray(m_video_buffer_pp_read_ptr, tail);
   }
 
   p.Do(m_sync_ticks);
@@ -99,6 +141,7 @@ void FifoManager::Init()
 
   // Padded so that SIMD overreads in the vertex loader are safe
   m_video_buffer = static_cast<u8*>(Common::AllocateMemoryPages(FIFO_SIZE + 4));
+  DropStreamActions();
   ResetVideoBuffer();
   if (m_system.IsDualCoreMode())
     m_gpu_mainloop.Prepare();
@@ -110,6 +153,7 @@ void FifoManager::Shutdown()
   if (m_gpu_mainloop.IsRunning())
     PanicAlertFmt("FIFO shutting down while active");
 
+  DropStreamActions();
   Common::FreeMemoryPages(m_video_buffer, FIFO_SIZE + 4);
   m_video_buffer = nullptr;
   m_video_buffer_write_ptr = nullptr;
@@ -177,6 +221,8 @@ void FifoManager::SyncGPU(SyncGPUReason reason, bool may_move_read_ptr)
       // what's left over in the buffer
       size_t size = write_ptr - m_video_buffer_pp_read_ptr;
 
+      RebaseStreamActions(m_video_buffer_pp_read_ptr, m_video_buffer_pp_read_ptr - m_video_buffer,
+                          m_video_buffer);
       memmove(m_video_buffer, m_video_buffer_pp_read_ptr, size);
       // This change always decreases the pointers.  We write seen_ptr
       // after write_ptr here, and read it before in RunGpuLoop, so
@@ -272,14 +318,36 @@ void FifoManager::ReadDataFromFifoOnCPU(u32 read_ptr)
   }
   auto& memory = m_system.GetMemory();
   memory.CopyFromEmu(m_video_buffer_write_ptr, read_ptr, GPFifo::GATHER_PIPE_SIZE);
+  u8* const commands = m_video_buffer_pp_read_ptr;
   m_video_buffer_pp_read_ptr = OpcodeDecoder::RunFifo<true>(
-      DataReader(m_video_buffer_pp_read_ptr, write_ptr + GPFifo::GATHER_PIPE_SIZE), nullptr);
+      DataReader(commands, write_ptr + GPFifo::GATHER_PIPE_SIZE), nullptr);
+  if (m_xfb_copy_pending)
+  {
+    // The time goes in front of the copy, the count behind it. The video thread cannot see the
+    // data the copy is in yet, so it is at `commands` at most.
+    m_xfb_copy_pending = false;
+    const u64 ticks = m_next_field_ticks;
+    const TimePoint due = m_system.GetCoreTiming().GetTargetHostTime(static_cast<s64>(ticks));
+    QueueStreamAction(commands, [ticks, due] {
+      if (g_presenter)
+        g_presenter->SetNextSwapEstimatedTime(ticks, due);
+    });
+    QueueSwap([] {});
+  }
+  if (m_sync_point_pending)
+  {
+    // Right after the command, before the video thread can see the data it is in.
+    m_sync_point_pending = false;
+    const u64 point = ++m_sync_points_queued;
+    QueueAtStreamPosition([this, point] { PublishStreamCounter(m_sync_points_done, point); });
+  }
   // This would have to be locked if the GPU thread didn't spin.
   m_video_buffer_write_ptr = write_ptr + GPFifo::GATHER_PIPE_SIZE;
 }
 
 void FifoManager::ResetVideoBuffer()
 {
+  RebaseStreamActions(m_video_buffer + FIFO_SIZE + 1, 0, m_video_buffer);
   m_video_buffer_read_ptr = m_video_buffer;
   m_video_buffer_write_ptr = m_video_buffer;
   m_video_buffer_seen_ptr = m_video_buffer;
@@ -296,6 +364,8 @@ void FifoManager::RunGpuLoop()
       [this] {
         // Run events from the CPU thread.
         AsyncRequests::GetInstance()->PullEvents();
+        if (g_presenter)
+          g_presenter->PresentPending();
 
         // Do nothing while paused
         if (!m_emu_running_state.IsSet())
@@ -309,10 +379,46 @@ void FifoManager::RunGpuLoop()
           // See comment in SyncGPU
           if (write_ptr > seen_ptr)
           {
+            // Stop at each stream action: what it changes applies from that command on. The
+            // write pointer is read before the actions, so every action queued before the data
+            // up to it is seen here.
+            for (u8* next = RunReachedStreamActions(); next != nullptr && next < write_ptr;
+                 next = RunReachedStreamActions())
+            {
+              SetVideoPhase(VideoPhase::Decoding);
+              m_video_buffer_read_ptr =
+                  OpcodeDecoder::RunFifo(DataReader(m_video_buffer_read_ptr, next), nullptr);
+              m_video_decoded_ptr.store(m_video_buffer_read_ptr, std::memory_order_relaxed);
+              if (m_video_buffer_read_ptr < next)
+              {
+                // The action sits inside a command: the preprocessor and the decoder split the
+                // stream differently. Waiting for the decoder to reach it would stall both
+                // threads for good, so run it here, a partial command early. Only the picture
+                // can differ.
+                if (!m_reported_split_action)
+                {
+                  m_reported_split_action = true;
+                  ERROR_LOG_FMT(VIDEO,
+                                "Next-gen dual core: a stream action at +{} lies inside a command "
+                                "at +{} (write +{}); run early",
+                                next - m_video_buffer, m_video_buffer_read_ptr - m_video_buffer,
+                                write_ptr - m_video_buffer);
+                }
+                RunReachedStreamActions(next);
+              }
+            }
+            SetVideoPhase(VideoPhase::Decoding);
             m_video_buffer_read_ptr =
                 OpcodeDecoder::RunFifo(DataReader(m_video_buffer_read_ptr, write_ptr), nullptr);
+            m_video_decoded_ptr.store(m_video_buffer_read_ptr, std::memory_order_relaxed);
             m_video_buffer_seen_ptr = write_ptr;
           }
+          RunReachedStreamActions();
+          SetVideoPhase(VideoPhase::Idle);
+          // Sleep once caught up (Orca::GpuIdleSleep): the loop still runs this once more first,
+          // and any wakeup in between keeps it awake.
+          if (m_gpu_idle_sleep)
+            m_gpu_mainloop.AllowSleep();
         }
         else
         {
@@ -392,7 +498,215 @@ void FifoManager::RunGpuLoop()
           g_framebuffer_manager->RefreshPeekCache();
         }
       },
-      100);
+      // Often enough to show a pending frame on time. Chosen once, when the video thread starts,
+      // which can be before next-gen dual core is known; a video thread that sleeps when idle
+      // must never hold a pending frame for 100 ms.
+      (m_dualcore_ng || Orca::GpuIdleSleep()) ? 1 : 100);
+}
+
+void FifoManager::QueueAtStreamPosition(Common::MoveOnlyFunction<void()> action)
+{
+  QueueStreamAction(m_video_buffer_pp_read_ptr, std::move(action));
+}
+
+void FifoManager::QueueStreamAction(u8* position, Common::MoveOnlyFunction<void()> action)
+{
+  {
+    std::lock_guard lock(m_stream_actions_lock);
+    m_stream_actions.push_back({position, std::move(action)});
+    m_stream_action_count.store(m_stream_actions.size(), std::memory_order_release);
+  }
+  m_gpu_mainloop.Wakeup();
+}
+
+u8* FifoManager::RunReachedStreamActions(const u8* reached)
+{
+  while (m_stream_action_count.load(std::memory_order_acquire) != 0)
+  {
+    Common::MoveOnlyFunction<void()> action;
+    {
+      std::lock_guard lock(m_stream_actions_lock);
+      if (m_stream_actions.empty())
+        return nullptr;
+      // Read here, not once before the loop: SyncGPU may have moved the buffer since, and a stale
+      // pointer would run actions queued after that before the commands ahead of them.
+      if (m_stream_actions.front().position > (reached ? reached : m_video_buffer_read_ptr))
+        return m_stream_actions.front().position;
+      if (reached == nullptr && m_stream_actions.front().position < m_video_buffer_read_ptr &&
+          !m_reported_passed_action)
+      {
+        m_reported_passed_action = true;
+        ERROR_LOG_FMT(VIDEO,
+                      "Next-gen dual core: a stream action at +{} was passed, the decoder is at "
+                      "+{}",
+                      m_stream_actions.front().position - m_video_buffer,
+                      m_video_buffer_read_ptr - m_video_buffer);
+      }
+      action = std::move(m_stream_actions.front().action);
+      m_stream_actions.pop_front();
+      m_stream_action_count.store(m_stream_actions.size(), std::memory_order_release);
+    }
+    SetVideoPhase(VideoPhase::Action);
+    action();
+  }
+  return nullptr;
+}
+
+void FifoManager::SetVideoPhase(VideoPhase phase)
+{
+  if (m_video_phase.load(std::memory_order_relaxed) == phase)
+    return;
+  m_video_phase.store(phase, std::memory_order_relaxed);
+  m_video_phase_since_us.store(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count(),
+                               std::memory_order_relaxed);
+}
+
+void FifoManager::RebaseStreamActions(const u8* from, std::ptrdiff_t shift, u8* to)
+{
+  std::lock_guard lock(m_stream_actions_lock);
+  for (StreamAction& queued : m_stream_actions)
+    queued.position = queued.position >= from ? queued.position - shift : to;
+}
+
+void FifoManager::DropStreamActions()
+{
+  {
+    std::lock_guard lock(m_stream_actions_lock);
+    m_stream_actions.clear();
+    m_stream_action_count.store(0, std::memory_order_release);
+  }
+  ResetStreamCounters();
+}
+
+u64 FifoManager::QueueSwap(Common::MoveOnlyFunction<void()> present)
+{
+  const u64 swap = ++m_swaps_queued;
+  QueueAtStreamPosition([this, swap, present = std::move(present)]() mutable {
+    present();
+    PublishStreamCounter(m_swaps_done, swap);
+  });
+  return swap;
+}
+
+void FifoManager::WaitForSwap(u64 swap)
+{
+  WaitForStreamCounter(m_swaps_done, swap, "present");
+}
+
+void FifoManager::NotePreprocessedXFBCopy()
+{
+  // Re-run frames are not shown.
+  if (m_dualcore_ng && g_ActiveConfig.bImmediateXFB && !VideoCommon_CPUSkipsRender())
+    m_xfb_copy_pending = true;
+}
+
+void FifoManager::WaitForSyncPoints()
+{
+  WaitForStreamCounter(m_sync_points_done, m_sync_points_queued, "draw done");
+}
+
+void FifoManager::PublishStreamCounter(std::atomic<u64>& counter, u64 value)
+{
+  {
+    std::lock_guard lock(m_stream_counter_lock);
+    counter.store(value, std::memory_order_release);
+  }
+  m_stream_counter_cv.notify_all();
+}
+
+void FifoManager::WaitForStreamCounter(const std::atomic<u64>& counter, u64 target,
+                                       const char* what)
+{
+  if (counter.load(std::memory_order_acquire) >= target)
+    return;
+  m_gpu_mainloop.Wakeup();
+  // A stall is logged after 2 s and again every 10 s, with where each thread is. Only a test rig
+  // gives up (ORCA_DUALCORE_STALL_GIVEUP=1): the CPU thread would then run on before the video
+  // thread is done, so the rig fails the run rather than counting it.
+  constexpr auto REPORT_AFTER = std::chrono::seconds(2);
+  constexpr auto REPORT_EVERY = std::chrono::seconds(10);
+  const auto start = std::chrono::steady_clock::now();
+  auto next_report = start + REPORT_AFTER;
+  std::unique_lock lock(m_stream_counter_lock);
+  // Checked again now and then: a video thread that stops (shutdown, pause) never gets there.
+  while (counter.load(std::memory_order_acquire) < target && m_gpu_mainloop.IsRunning() &&
+         m_emu_running_state.IsSet())
+  {
+    m_stream_counter_cv.wait_for(lock, std::chrono::milliseconds(2));
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_report)
+      continue;
+    const double waited_ms = std::chrono::duration<double, std::milli>(now - start).count();
+    const bool give_up = m_dualcore_stall_give_up && next_report > start + REPORT_AFTER;
+    next_report = now + REPORT_EVERY;
+    lock.unlock();
+    ReportStreamStall(counter, target, what, waited_ms);
+    m_gpu_mainloop.Wakeup();
+    if (give_up)
+    {
+      ++m_stream_stalls;
+      ERROR_LOG_FMT(VIDEO,
+                    "Next-gen dual core: gave up waiting for the {} after {:.0f} ms ({} so far); "
+                    "this run does not count",
+                    what, waited_ms, m_stream_stalls);
+      return;
+    }
+    lock.lock();
+  }
+}
+
+void FifoManager::ReportStreamStall(const std::atomic<u64>& counter, u64 target, const char* what,
+                                    double waited_ms)
+{
+  static constexpr const char* PHASES[] = {"idle", "decoding", "in a stream action"};
+  const auto offset = [this](const u8* ptr) -> s64 {
+    return ptr != nullptr ? static_cast<s64>(ptr - m_video_buffer) : -1;
+  };
+  s64 next_action = -1;
+  size_t actions;
+  {
+    std::lock_guard lock(m_stream_actions_lock);
+    actions = m_stream_actions.size();
+    if (!m_stream_actions.empty())
+      next_action = offset(m_stream_actions.front().position);
+  }
+  const s64 now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  const VideoPhase phase = m_video_phase.load(std::memory_order_relaxed);
+  // The start of the command the decoder stopped at.
+  std::string command;
+  const u8* const write_ptr = m_video_buffer_write_ptr.load();
+  if (const u8* ptr = m_video_decoded_ptr.load(std::memory_order_relaxed); ptr != nullptr)
+  {
+    for (int i = 0; i < 16 && ptr + i < write_ptr; ++i)
+      command += fmt::format("{:02x}", ptr[i]);
+  }
+  ERROR_LOG_FMT(VIDEO,
+                "Next-gen dual core: the {} wait has waited {:.0f} ms: reached {} of {} (presents "
+                "{}/{}, draw dones {}/{}); video thread {} for {} ms, decoded +{}, seen +{}; CPU "
+                "preprocessed +{}, wrote +{}; {} stream actions, next at +{}; loop {}; aux unread {}; command {}",
+                what, waited_ms, counter.load(std::memory_order_acquire), target,
+                m_swaps_done.load(std::memory_order_acquire), m_swaps_queued,
+                m_sync_points_done.load(std::memory_order_acquire), m_sync_points_queued,
+                PHASES[static_cast<int>(phase)],
+                (now_us - m_video_phase_since_us.load(std::memory_order_relaxed)) / 1000,
+                offset(m_video_decoded_ptr.load(std::memory_order_relaxed)),
+                offset(m_video_buffer_seen_ptr.load()), offset(m_video_buffer_pp_read_ptr),
+                offset(m_video_buffer_write_ptr.load()), actions, next_action,
+                m_gpu_mainloop.IsRunning() ? "running" : "stopped",
+                m_fifo_aux_write_ptr - m_fifo_aux_read_ptr, command);
+}
+
+void FifoManager::ResetStreamCounters()
+{
+  std::lock_guard lock(m_stream_counter_lock);
+  m_swaps_done.store(m_swaps_queued, std::memory_order_release);
+  m_sync_points_done.store(m_sync_points_queued, std::memory_order_release);
+  m_sync_point_pending = false;
+  m_xfb_copy_pending = false;
 }
 
 void FifoManager::FlushGpu()
@@ -406,6 +720,12 @@ void FifoManager::FlushGpu()
 void FifoManager::GpuMaySleep()
 {
   m_gpu_mainloop.AllowSleep();
+}
+
+void FifoManager::WakeGpuThread()
+{
+  if (m_system.IsDualCoreMode())
+    m_gpu_mainloop.Wakeup();
 }
 
 bool AtBreakpoint(Core::System& system)
@@ -520,6 +840,10 @@ void FifoManager::UpdateWantDeterminism(bool want)
   }
 
   gpu_thread = gpu_thread && m_system.IsDualCoreMode();
+  m_dualcore_ng = gpu_thread && Orca::SessionDualCoreNG();
+  m_dualcore_read_wait = m_dualcore_ng && Orca::DualCoreReadWait();
+  m_dualcore_stall_give_up = m_dualcore_ng && Orca::DualCoreStallGiveUp();
+  m_gpu_idle_sleep = m_dualcore_ng && Orca::GpuIdleSleep();
 
   if (m_use_deterministic_gpu_thread != gpu_thread)
   {
@@ -585,12 +909,31 @@ void FifoManager::SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLat
 
 void FifoManager::SyncGPUForRegisterAccess()
 {
-  SyncGPU(SyncGPUReason::Other);
+  // In deterministic mode every register the game can read is CPU-thread state, so waiting for the
+  // video thread here only compacts the buffers. Next-gen dual core skips the wait.
+  if (!m_dualcore_ng)
+    SyncGPU(SyncGPUReason::Other);
 
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     RunGpuOnCpu(GPU_TIME_SLOT_SIZE);
   else if (m_config_sync_gpu)
     WaitForGpuThread(GPU_TIME_SLOT_SIZE);
+}
+
+// Ported from Brawl Online (FifoManager::RunGpuAtLoopTop).
+void FifoManager::RunGpuAtFrameBoundary()
+{
+  if (m_system.IsDualCoreMode() && !m_use_deterministic_gpu_thread)
+    return;
+  // Single core: everything sent so far, past the usual tick budget.
+  if (!m_system.IsDualCoreMode())
+    m_sync_ticks.store(std::max(m_sync_ticks.load(), 0));
+  const int next = RunGpuOnCpu(m_system.IsDualCoreMode() ? GPU_TIME_SLOT_SIZE : 1 << 24);
+  if (next >= 0 && m_syncing_suspended)
+  {
+    m_syncing_suspended = false;
+    m_system.GetCoreTiming().ScheduleEvent(next, m_event_sync_gpu, next);
+  }
 }
 
 // Initialize GPU - CPU thread syncing, this gives us a deterministic way to start the GPU thread.

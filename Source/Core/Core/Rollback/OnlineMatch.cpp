@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Common/Timer.h"
+#include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
@@ -241,6 +243,9 @@ struct Match
   int last_percent = -1;
 
   u32 round_trip_sequence = 0;
+  // The session's input delay and window: picked from ping when it started and held for the
+  // match, unless the player chose a delay (PickDelay, RelinkDelay).
+  HeldDelay delay;
   std::optional<Clock::time_point> last_return;
   Common::EventHook on_state_changed;
 
@@ -447,6 +452,14 @@ bool SoloIdle(const Match& match)
          match.plugging.empty() && !match.port->CatchingUp();
 }
 
+// Other players are in this game or on their way into it (Online::SetFriendsInGame).
+bool FriendsIn(const Match& match)
+{
+  return match.started && !match.finished &&
+         (match.session || match.joining || !match.waiting.empty() || !match.menu_waiting.empty() ||
+          !match.plugging.empty());
+}
+
 // Emulation is stopping, or the host asked the CPU thread to pause and waits for it: a loop holding
 // the CPU thread must give up rather than deadlock.
 bool Stopping(Core::System& system)
@@ -466,8 +479,8 @@ constexpr std::chrono::seconds LEAVE_SILENCE_LIMIT{3};
 // Host: frames the session keeps running after everyone left, so a leaving friend still gets the
 // host's last acknowledgement if a packet is lost.
 constexpr int IDLE_GRACE_FRAMES = 12;
-// The rollback window (Config::max_rollback); RingPort keeps this many snapshots plus two.
-constexpr int MAX_ROLLBACK = 7;
+// The rollback window (Config::max_rollback) starts at BASE_WINDOW and ping may widen it
+// (HeldDelay::Window); every online RingPort keeps MAX_WINDOW snapshots plus two for that.
 // No keyframe in a boot's first frames: Project+'s frames 3-9 after its launcher run differently
 // when the JIT holds other blocks, as a joiner's does. Early friends wait for frame 300 (5 s).
 constexpr int FIRST_KEYFRAME_FRAME = 300;
@@ -490,21 +503,15 @@ constexpr std::chrono::seconds RANKED_STALL_LIMIT{15};
 // Set over: holding B this long on the results screen leaves the room.
 constexpr std::chrono::milliseconds SET_OVER_HOLD{1500};
 
-// Orca's input delay when the page chooses none (no "caps delay", no "delay N" yet, or an old
-// page's "delay auto"): a fixed three frames, the page's own default. Never the session's adaptive
-// delay: players want a delay that never moves with the link; lag shows as rollbacks or stalls.
-constexpr int DEFAULT_DELAY = 3;
-
-// The input delay this player plays at: the page's "delay N" (with "caps delay"), else
-// DEFAULT_DELAY. Always fixed.
-std::optional<int> ChosenDelay()
+// The player's own input delay: the page's "delay N" (with "caps delay"). nullopt when the page
+// set none, or sent "delay auto": the session picks it from ping (HeldDelay). Never the session's
+// adaptive delay: players want a delay that never moves with the link; lag shows as rollbacks or
+// stalls.
+std::optional<int> PlayerDelay()
 {
   if (Orca::Status::Cap("delay"))
-  {
-    if (const std::optional<int> chosen = Orca::Online::ChosenDelay())
-      return chosen;
-  }
-  return DEFAULT_DELAY;
+    return Orca::Online::ChosenDelay();
+  return std::nullopt;
 }
 
 // ---- Test knobs (UX/Probe.h TestKnobsAllowed) ----
@@ -653,12 +660,73 @@ Orca::Net::Config SessionConfig()
   Orca::Net::Config config;
   config.seats = Orca::Net::MAX_SEATS;
   config.per_peer_inputs = Orca::Online::RoomDoubles();
-  config.max_rollback = MAX_ROLLBACK;
+  config.max_rollback = BASE_WINDOW;
+  // Each player's window follows its own ping.
+  config.widest_rollback = MAX_WINDOW;
   // Snapshot spacing is local only (it changes no frame's result); a test may fix it.
   config.snapshot_every = Orca::TestSnapshotEvery();
-  // So is the input delay.
-  config.fixed_delay = ChosenDelay();
+  // So are the input delay and the window (PickDelay).
+  config.fixed_delay = PlayerDelay().value_or(DEFAULT_DELAY);
+  // Fine time sync paces this machine only. YG_TIMESYNC_FINE=0 turns it off for a comparison.
+  static const bool fine = [] {
+    const bool on = Orca::GetEnv("YG_TIMESYNC_FINE") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Fine time sync {}", on ? "on" : "off (YG_TIMESYNC_FINE=0)");
+    return on;
+  }();
+  config.fine_time_sync = fine;
+  // Saving a confirmed frame every frame keeps each save small (only what one frame wrote). Local
+  // only, like the snapshot spacing. YG_CONFIRMED_SAVE_EVERY=0 turns it off (Cow.cpp then keeps
+  // changing pages hot for longer).
+  static const int confirmed_every = [] {
+    const bool on = Orca::GetEnv("YG_CONFIRMED_SAVE_EVERY") != "0";
+    NOTICE_LOG_FMT(ROLLBACK, "Per-frame saves {}", on ? "on" : "off (YG_CONFIRMED_SAVE_EVERY=0)");
+    return on ? 1 : 0;
+  }();
+  config.confirmed_snapshot_every = confirmed_every;
   return config;
+}
+
+// A new session's input delay and window (HeldDelay): the delay picked from the room's recent
+// round trips and held for the match, unless the player chose one.
+void PickDelay(Match& match, Orca::Net::Config& config)
+{
+  u32 sequence = 0;
+  const std::vector<int> round_trips = Orca::Online::RecentRoundTrips(&sequence);
+  const std::optional<int> chosen = PlayerDelay();
+  config.fixed_delay = match.delay.Start(chosen, round_trips);
+  config.max_rollback = match.delay.Window(*config.fixed_delay);
+  if (!match.delay.Picked())
+    return;
+  NOTICE_LOG_FMT(
+      ROLLBACK,
+      "input delay {} frames{}, window {}: picked {} from a {:.0f} ms round trip (median "
+      "of {}), held for the match",
+      *config.fixed_delay, chosen ? " (the player's)" : "", config.max_rollback,
+      *match.delay.Picked(), match.delay.OneWayMs(), round_trips.size());
+}
+
+// The start pick took this player's round trip to the room server for the one way to the
+// opponent. Once the session knows both players' (the opponent's comes in its packets), the pick
+// is made again from the real one way (LinkOneWayMs) and held from then on; the window grows with
+// it when it must.
+void RelinkDelay(Match& match)
+{
+  // Runs every frame, and Orca::Online::Direct takes the room's lock.
+  if (!match.session || match.delay.Final())
+    return;
+  const Orca::Net::Stats& stats = match.session->GetStats();
+  const Orca::Net::DirectSummary direct = Orca::Online::Direct();
+  const int direct_rtt_ms = direct.transport != 0 ? direct.rtt_ms : -1;
+  const std::optional<int> was =
+      match.delay.Relink(stats.rtt_median, stats.peer_rtt_median, direct_rtt_ms);
+  if (!was)
+    return;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "input delay pick {} frames (was {}), from round trips of {} ms here and {} ms "
+                 "there{} ({:.0f} ms one way), held for the match",
+                 *match.delay.Picked(), *was, stats.rtt_median, stats.peer_rtt_median,
+                 direct_rtt_ms >= 0 ? fmt::format(", {} ms direct", direct_rtt_ms) : "",
+                 match.delay.OneWayMs());
 }
 
 // ---- Host ----
@@ -1052,6 +1120,26 @@ u8 RoomFlags()
   return Orca::Status::Cap("queue2") ? Orca::Engine::FLAG_QUEUE2 : u8{0};
 }
 
+// A cup match's room: no queue of its own, but its ticket carries rules, so it plays under casual's
+// locked rules (no queue flags: its character select is the friends room's).
+bool CupRulesRoom()
+{
+  return QueueMode(Orca::Online::RoomQueue()) == Orca::Engine::Mode::None &&
+         Orca::Online::RoomCupRules();
+}
+
+// The online rules' mode for this room: its queue's, casual for a cup match with rules, else none.
+Orca::Engine::Mode RoomRulesMode()
+{
+  return CupRulesRoom() ? Orca::Engine::Mode::Casual : QueueMode(Orca::Online::RoomQueue());
+}
+
+// The queue flags this room's header carries (RoomFlags; none in a cup match's room).
+u8 RoomHeaderFlags()
+{
+  return CupRulesRoom() ? u8{0} : RoomFlags();
+}
+
 // The header this game should carry, written only where HeaderFreeAt allows: a queue room's while
 // hosting it on port 1, or while waiting for or staying after a ranked verdict; the queue's own
 // character select's (FLAG_SOLO) while waiting there with `queue2`; otherwise none.
@@ -1061,13 +1149,12 @@ std::pair<Orca::Engine::Mode, u8> WantedRulesMode(const Match& match)
   namespace MB = Orca::Engine;
   if (match.joining)
     return {Mode::None, 0};
-  const Mode mode =
-      Orca::Online::RoomEnded() ? Mode::None : QueueMode(Orca::Online::RoomQueue());
+  const Mode mode = Orca::Online::RoomEnded() ? Mode::None : RoomRulesMode();
   if (mode != Mode::None &&
       (match.local_seat == 0 ||
        ((match.linger_until || Orca::Online::SetOver()) && mode == Mode::Ranked)))
   {
-    return {mode, RoomFlags()};
+    return {mode, RoomHeaderFlags()};
   }
   if (mode == Mode::None && Orca::UX::QueueApp::Active() && Orca::Status::Cap("queue2") &&
       match.local_seat == 0 && !match.session && !match.linger_until)
@@ -1520,6 +1607,9 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   const bool in_room = test_room ? test_room->Connected() : Orca::Online::InRoom();
   const bool in_queue_room = test_room ? QueueMode(test_room->PlayQueue()) != Orca::Engine::Mode::None :
                                          InQueueRoom();
+  // A keyframe waits for the room's header in a queue room, and in a cup match's (its rules).
+  const bool header_room =
+      in_queue_room || (!test_room && !Orca::Online::RoomEnded() && CupRulesRoom());
   // `host` also opens private/tournament rooms. Only a confirmed welcome can disarm the queue
   // start: before it, "private" is also the default for a queue room still connecting.
   if (match.fresh_queue_armed && in_room && !in_queue_room)
@@ -1668,7 +1758,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     const bool in_place = Orca::UX::Game().Header().HeaderInPlace();
     int waited = match.header_waited;
     const bool header_ready = HeaderWaitAt(&waited, InTail(match), Unseen(match), in_place,
-                                           true, in_queue_room) == HeaderWait::Ready;
+                                           true, header_room) == HeaderWait::Ready;
     const auto capture = ChooseJoinCapture(match.session.get(), match.doubles, next,
         std::max(match.replay.first_frame + 1, match.recovery_keyframe_from));
     const char* fresh_reason = !match.fresh ? "none" :
@@ -1880,7 +1970,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   // A fresh start's tail can't write the header (it runs as a re-run), so its boundaries don't
   // count toward the header's limit; nor do its unseen hold's, which run unthrottled.
   const HeaderWait header = HeaderWaitAt(&match.header_waited, InTail(match), Unseen(match),
-                                         in_place, !match.waiting.empty(), in_queue_room);
+                                         in_place, !match.waiting.empty(), header_room);
   if (header == HeaderWait::Fail)
   {
     FailHeaderWait(match);
@@ -1983,6 +2073,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
         continue;
       }
       Orca::Net::Config config = SessionConfig();
+      PickDelay(match, config);
       config.per_peer_inputs = match.doubles;
       config.local_seat = 0;
       config.co_seats = match.co_seats;
@@ -2359,7 +2450,7 @@ Restore RestoreLocal(Core::System& system, Match& match, MachineImage image,
   if (nand)
     nand->CloseHostFiles();
   match.port.reset();
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
   if (nand)
   {
     if (!Orca::Net::ReplaceNandTree(nand->HostRoot(), nand_entries))
@@ -2625,6 +2716,7 @@ void FinishReplay(Match& match)
   match.log_base = frame;
   ClearQueuedLocal(match);
   Orca::Net::Config config = SessionConfig();
+  PickDelay(match, config);
   config.local_seat = match.local_seat;
   config.co_seats = match.co_seats;
   config.authority_seat = match.host_seat;
@@ -2641,8 +2733,8 @@ void FinishReplay(Match& match)
   match.running = frame - 1;
   match.stats_frame = -1;
   EndQueueForJoin(match);
-  Orca::UX::Game().Header().ExpectHeader(QueueMode(Orca::Online::RoomQueue()), Orca::Online::Code(),
-                                RoomFlags(), Orca::Online::KnownSetGames());
+  Orca::UX::Game().Header().ExpectHeader(RoomRulesMode(), Orca::Online::Code(), RoomHeaderFlags(),
+                                         Orca::Online::KnownSetGames());
   NOTICE_LOG_FMT(ROLLBACK, "Drop-in: rebuilt replay frame {} locally in {:.0f} ms", frame,
                  MsSince(match.loaded_time));
   match.replaying.reset();
@@ -2843,6 +2935,16 @@ std::optional<int> StepReplayPlayer(Core::System& system, Match& match, const Fr
     match.port->SetPads(frame, pads);
   };
   host.stopping = [&system] { return Stopping(system); };
+  host.in_fight = [&system]() -> std::optional<bool> {
+    const SConfig& config = SConfig::GetInstance();
+    if (!Orca::UX::Game().ScenesReadable(config.GetGameID(), config.GetRevision()))
+      return std::nullopt;
+    const Core::CPUThreadGuard guard(system);
+    const std::string scene = Orca::UX::Game().SceneName(guard);
+    if (scene.empty())
+      return std::nullopt;
+    return scene == "scMelee";
+  };
   host.stop = [&system](const std::string& message) { StopEmulation(system, message); };
   const std::optional<int> rewound = match.replay_play->Step(
       system, host, &match.running, match.origin_hash, match.origin_frame, on_frame);
@@ -2890,6 +2992,9 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
     pump = PumpJoin(match, &match.join_status);
     if (pump != JoinPump::Waiting)
       break;
+    // Nothing else presents during this wait, so the join's line ("Joining ...", or that the host
+    // is playing a match) would never be drawn.
+    Orca::UX::RepresentDuringJoinWait();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   if (pump == JoinPump::Waiting)
@@ -3805,7 +3910,7 @@ void ConfirmResults(Match& match)
   {
     if (match.session->Resimulating())
       return;
-    confirmed = std::min(confirmed, match.session->ConfirmedFrame() + 1);
+    confirmed = std::min(confirmed, match.session->FinalFrame());
     int plugged = 0, latest = -1;
     for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
     {
@@ -4093,6 +4198,7 @@ std::optional<int> Boundary(Core::System& system,
       match.store->Cancel();
     match.session.reset();
     Orca::Online::SetSessionActive(false);
+    Orca::Online::SetFriendsInGame(false);
     match.port.reset();
     match.job.reset();
     match.download.reset();
@@ -4148,12 +4254,12 @@ std::optional<int> Boundary(Core::System& system,
       // Until the keyframe is in, run this boot unthrottled and unseen to its origin.
       match.boot_time = Clock::now();
       Orca::Status::State("joining 0");
-      match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+      match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
       match.port->SetCatchingUp(true);
     }
     else
     {
-      match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+      match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
       Orca::Status::State("playing");
       NOTICE_LOG_FMT(ROLLBACK, "Drop-in: playing solo on port 1; room {}", Orca::Online::StatusLine());
     }
@@ -4488,11 +4594,22 @@ std::optional<int> Boundary(Core::System& system,
   if (!match.session)
     return std::nullopt;
 
-  // Round trips go to the session's stats (the delay is always fixed: ChosenDelay); each player's
-  // delay is its own.
+  // Round trips go to the session's stats (the delay is always fixed: the picked delay, else the
+  // player's choice); each player's delay is its own, and so is the window.
   if (const auto round_trip_ms = NewRoundTrip(&match.round_trip_sequence))
     match.session->OnRoundTrip(*round_trip_ms);
-  match.session->SetFixedDelay(ChosenDelay());
+  RelinkDelay(match);
+  {
+    const int delay = match.delay.Delay(PlayerDelay());
+    match.session->SetFixedDelay(delay);
+    if (const int window = match.delay.Window(delay); window > match.session->MaxRollback())
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "rollback window {} frames (was {}) for a {:.0f} ms one way at delay {}",
+                     window, match.session->MaxRollback(), match.delay.OneWayMs(), delay);
+      match.session->RaiseMaxRollback(window);
+    }
+  }
   // A frame over two frame periods was a local hitch (disc read, shader compile). Time the game
   // itself held it (a load, the same on every machine) is not this machine's: a frame slow only by
   // that is counted apart, so a gate can still compare the raw count with an older build's.
@@ -5039,6 +5156,7 @@ std::optional<int> OnBoundary(Core::System& system,
   if (TheMatch().replaying || (was_replaying && !TheMatch().session))
   {
     s_solo_idle = SoloIdle(TheMatch());
+    Orca::Online::SetFriendsInGame(FriendsIn(TheMatch()));
     return rewound_to;
   }
   ConfirmResults(TheMatch());
@@ -5046,6 +5164,7 @@ std::optional<int> OnBoundary(Core::System& system,
   SetOverLeave(TheMatch());
   Orca::UX::Game().SetLocalPort(TheMatch().local_seat);
   s_solo_idle = SoloIdle(TheMatch());
+  Orca::Online::SetFriendsInGame(FriendsIn(TheMatch()));
   return rewound_to;
 }
 
@@ -5121,6 +5240,7 @@ void End(const char* reason)
   match.finished = true;
   Orca::UX::SetLocalPadCount(1);
   s_solo_idle = false;
+  Orca::Online::SetFriendsInGame(false);
   LogStats(fmt::format("ended ({})", reason).c_str());
   // Transfers in flight give up now; their threads are joined below.
   if (match.store)
@@ -5472,7 +5592,7 @@ std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<i
   Match match;
   match.co_seats = co_seats;
   match.origin_frame = 0;
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
   if (fresh_tail)
     match.fresh.emplace();
   for (int frame = 0; frame < frames; ++frame)
@@ -5486,7 +5606,7 @@ Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room)
 {
   const Common::ScopeGuard reset_count([] { Orca::UX::SetLocalPadCount(1); });
   Match match;
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
   match.origin_frame = 0;
   HostEvents(system, match, &room, true);
   RunSolo(match, [](int) { return Pad{}; });
@@ -5521,7 +5641,7 @@ std::vector<Pads> PumpJoinerSoloForTest(std::unique_ptr<Orca::Net::Session> sess
   match.local_seat = session->LocalSeat();
   match.origin_frame = 0;
   match.running = session->CurrentFrame() - 1;
-  match.port = std::make_unique<RingPort>(Core::System::GetInstance(), MAX_ROLLBACK);
+  match.port = std::make_unique<RingPort>(Core::System::GetInstance(), MAX_WINDOW);
   match.session = std::move(session);
   GoSolo(match, "test match over", nullptr);
   Reseat(match);
@@ -5540,7 +5660,7 @@ LaunchJoinBoundaryResult PumpLaunchJoinBoundaryForTest()
   match.joining = true;
   match.local_seat = Orca::Online::Seat();
   match.boot_time = Clock::now();
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK, true);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW, true);
   match.port->SetCatchingUp(true);
   Boundary(system, [](int) { return Pad{}; }, [](int, bool, const auto&, bool) {}, {});
   return {match.finished, match.joining, match.port != nullptr, match.running, match.local_seat,
@@ -5568,7 +5688,7 @@ int PumpRoomReopenFailureForTest(const std::function<void()>& wait_for_failure)
 {
   Core::System& system = Core::System::GetInstance();
   Match match;
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK, true);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW, true);
   match.running = 0;
   KeepRoomOpen(match);
   if (!match.joining || !match.reopen_join)
@@ -5598,7 +5718,7 @@ static HostRecoveryResult PumpHostForTest(Core::System& system, Orca::Net::YouGa
   // This adapter supplies a headless game's history to the actual HostEvents/StartKeyframe path.
   // The room runs its real I/O thread; packing, encryption and keyframe offers are unchanged.
   Match match;
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
   match.store = std::move(store);
   match.origin_frame = replay.first_frame;
   match.origin_rule = OriginRule::Menu;
@@ -5707,7 +5827,7 @@ int PumpFriendsHostBoundaryForTest(std::unique_ptr<Orca::Net::Session>& session,
 {
   Core::System& system = Core::System::GetInstance();
   Match match;
-  match.port = std::make_unique<RingPort>(system, MAX_ROLLBACK, true);
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW, true);
   match.joining = joining;
   match.local_seat = joining ? 1 : 0;
   match.running = completed;
@@ -5754,6 +5874,86 @@ std::optional<std::vector<int>> DropMissingFriends(Orca::Net::Session& session, 
   for (const int lead : leads)
     session.DropSeat(lead);
   return group_seats;
+}
+
+namespace
+{
+constexpr double FRAME_MS = 1000.0 / 60;
+// The most link time, in frames, the picked delay leaves for rollbacks to cover (DelayForOneWay).
+// A rollback that short stays inside the frame; about two and a half frames don't.
+constexpr double ROLLBACK_FRAMES = 1.75;
+// The window covers the one way, the frame an input may wait for the receiver's next boundary, and
+// this much jitter.
+constexpr double WINDOW_JITTER_FRAMES = 2.0;
+}  // namespace
+
+std::optional<double> LinkOneWayMs(int my_rtt_ms, int peer_rtt_ms, int direct_rtt_ms)
+{
+  if (my_rtt_ms < 0 || peer_rtt_ms < 0)
+    return std::nullopt;
+  // Through the room server an input goes half this player's round trip up and half the
+  // opponent's down. A direct link carries it in half that link's round trip, when shorter.
+  double one_way_ms = (my_rtt_ms + peer_rtt_ms) / 2.0;
+  if (direct_rtt_ms >= 0)
+    one_way_ms = std::min(one_way_ms, direct_rtt_ms / 2.0);
+  return one_way_ms;
+}
+
+int DelayForOneWay(double one_way_ms)
+{
+  const double frames =
+      std::ceil(std::max(one_way_ms, 0.0) / FRAME_MS - ROLLBACK_FRAMES - 1e-6);
+  return std::clamp(static_cast<int>(frames), PING_DELAY_MIN, PING_DELAY_MAX);
+}
+
+int WindowForOneWay(double one_way_ms, int delay)
+{
+  const double needed =
+      std::ceil(std::max(one_way_ms, 0.0) / FRAME_MS + 1 + WINDOW_JITTER_FRAMES - 1e-6) - delay;
+  return std::clamp(static_cast<int>(needed), BASE_WINDOW, MAX_WINDOW);
+}
+
+int HeldDelay::Start(std::optional<int> chosen, const std::vector<int>& round_trips)
+{
+  *this = {};
+  std::vector<int> ms;
+  std::ranges::copy_if(round_trips, std::back_inserter(ms), [](int v) { return v >= 0; });
+  if (!ms.empty())
+  {
+    // An input goes up to the room server and down to the opponent: about one of this player's
+    // round trips when both players' links are alike.
+    std::ranges::nth_element(ms, ms.begin() + ms.size() / 2);
+    m_one_way_ms = ms[ms.size() / 2];
+    m_picked = DelayForOneWay(m_one_way_ms);
+  }
+  return Delay(chosen);
+}
+
+std::optional<int> HeldDelay::Relink(int my_rtt_ms, int peer_rtt_ms, int direct_rtt_ms)
+{
+  if (Final())
+    return std::nullopt;
+  ++m_frames;
+  const std::optional<double> one_way_ms = LinkOneWayMs(my_rtt_ms, peer_rtt_ms, direct_rtt_ms);
+  if (!one_way_ms)
+    return std::nullopt;
+  m_relinked = true;
+  m_one_way_ms = *one_way_ms;
+  const int was = m_picked.value_or(DEFAULT_DELAY);
+  m_picked = DelayForOneWay(*one_way_ms);
+  return was;
+}
+
+int HeldDelay::Delay(std::optional<int> chosen) const
+{
+  if (chosen)
+    return *chosen;
+  return m_picked.value_or(DEFAULT_DELAY);
+}
+
+int HeldDelay::Window(int delay) const
+{
+  return m_one_way_ms < 0 ? BASE_WINDOW : WindowForOneWay(m_one_way_ms, delay);
 }
 
 int WaitingFriendSeat(int local_seat, const std::vector<int>& missing, bool joining,
