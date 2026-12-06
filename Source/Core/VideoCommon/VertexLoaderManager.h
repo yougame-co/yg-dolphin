@@ -32,6 +32,9 @@ void Init();
 void Clear();
 
 void MarkAllDirty();
+// The video thread's side (main) and the CPU thread's (preprocess) in deterministic dual core.
+void MarkMainDirty();
+void MarkPreprocessDirty();
 
 // Creates or obtains a pointer to a VertexFormat representing decl.
 // If this results in a VertexFormat being created, if the game later uses a matching vertex

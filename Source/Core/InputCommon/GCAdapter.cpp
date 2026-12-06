@@ -168,6 +168,7 @@ static u64 s_last_init = 0;
 static std::optional<Config::ConfigChangedCallbackID> s_config_callback_id = std::nullopt;
 
 static std::atomic_bool s_is_adapter_wanted = false;
+static std::atomic_bool s_always_wanted = false;
 static std::array<std::atomic_bool, SerialInterface::MAX_SI_CHANNELS> s_config_rumble_enabled{};
 
 static std::atomic<double> s_adapter_poll_rate{};
@@ -518,7 +519,7 @@ static void StopScanThread()
 
 static void RefreshConfig()
 {
-  bool is_adapter_wanted = false;
+  bool is_adapter_wanted = s_always_wanted.load(std::memory_order_relaxed);
 
   for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)
   {
@@ -534,6 +535,11 @@ static void RefreshConfig()
     StartScanThread();
   else
     StopScanThread();
+}
+
+void AlwaysWant()
+{
+  s_always_wanted.store(true, std::memory_order_relaxed);
 }
 
 void Init()
@@ -984,6 +990,15 @@ bool DeviceConnected(int chan)
 {
   std::lock_guard lk(s_read_mutex);
   return s_port_states[chan].controller_type != ControllerType::None;
+}
+
+std::optional<GCPadStatus> Origin(int chan)
+{
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  if (pad_state.controller_type == ControllerType::None)
+    return std::nullopt;
+  return pad_state.origin;
 }
 
 void ResetDeviceType(int chan)

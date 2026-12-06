@@ -153,7 +153,7 @@ u32 ReadPick(const GuestMemory& m)
   if (!Named(m, sequence, "sqVsMelee") || !Pointer(m, sequence + SEQUENCE_PICK))
     return 0;
   const u32 code = m.Read32(sequence + SEQUENCE_PICK);
-  return code >= 24 && code <= 31 ? code : 0;
+  return code >= 24 && code <= 33 ? code : 0;
 }
 
 Title Wanted(const GuestMemory& m, int players)
@@ -164,11 +164,11 @@ Title Wanted(const GuestMemory& m, int players)
   if (header.present && header.mode == Rules::Mode::Ranked)
     return Title::Ranked;
   const u32 pick = ReadPick(m);
-  if (pick >= 24 && pick <= 27)
+  if ((pick >= 24 && pick <= 27) || pick == 33)
     return Title::Friends;
   if (players >= 2)
     return Title::Friends;
-  if (pick == 30)
+  if (pick == 30 || pick == 32)
     return Title::Casual;
   if (pick == 31)
     return Title::Ranked;

@@ -509,6 +509,41 @@ add_library(core
   NetPlayServer.h
   BroadcastSink.cpp
   BroadcastSink.h
+  Omc/BrawlMatch.cpp
+  Omc/BrawlMatch.h
+  Omc/CardFat.cpp
+  Omc/CardFat.h
+  Omc/CardFingerprint.cpp
+  Omc/CardFingerprint.h
+  Omc/Guest.cpp
+  Omc/Guest.h
+  Omc/Hooks.cpp
+  Omc/Hooks.h
+  Omc/JoinPanel.cpp
+  Omc/JoinPanel.h
+  Omc/Live.cpp
+  Omc/LoadWait.cpp
+  Omc/LoadWait.h
+  Omc/LocalPad.cpp
+  Omc/LocalPad.h
+  Omc/Match.cpp
+  Omc/Match.h
+  Omc/MenuCombo.h
+  Omc/Picks.cpp
+  Omc/Picks.h
+  Omc/QueueRules.cpp
+  Omc/QueueRules.h
+  Omc/Replay.cpp
+  Omc/SecondSeat.cpp
+  Omc/SecondSeat.h
+  Omc/SelectExit.cpp
+  Omc/SelectExit.h
+  Omc/Signing.cpp
+  Omc/Signing.h
+  Omc/YouGameLink.cpp
+  Omc/YouGameLink.h
+  Omc/YouGameMatch.cpp
+  Omc/YouGameMatch.h
   Orca/Activity.cpp
   Orca/Activity.h
   Orca/BootAudit.cpp
@@ -523,6 +558,8 @@ add_library(core
   Orca/BootMemory.h
   Orca/Branding.cpp
   Orca/Branding.h
+  Orca/BrawlOnlineAccount.cpp
+  Orca/BrawlOnlineAccount.h
   Orca/Bridge.cpp
   Orca/Bridge.h
   Orca/CrashNote.cpp
@@ -579,6 +616,8 @@ add_library(core
   Orca/SafeJson.h
   Orca/Sandbox.cpp
   Orca/Sandbox.h
+  Orca/Netplay.cpp
+  Orca/Netplay.h
   Orca/Status.cpp
   Orca/Status.h
   Orca/ThreadPriority.cpp
@@ -605,6 +644,8 @@ add_library(core
   Orca/Games/Brawl/BrawlStages.h
   Orca/Games/Brawl/CharOrder.cpp
   Orca/Games/Brawl/CharOrder.h
+  Orca/UX/BrawlOnlineSignIn.cpp
+  Orca/UX/BrawlOnlineSignIn.h
   Orca/UX/Chat.cpp
   Orca/UX/Chat.h
   Orca/Games/Brawl/CssTitle.cpp
@@ -666,6 +707,8 @@ add_library(core
   Orca/UX/Search.h
   Orca/Games/Brawl/StageCursors.cpp
   Orca/Games/Brawl/StageCursors.h
+  Orca/UX/TextEntry.cpp
+  Orca/UX/TextEntry.h
   Orca/UX/UX.cpp
   Orca/UX/UX.h
   Orca/UX/Widgets.cpp
@@ -674,6 +717,8 @@ add_library(core
   Orca/UX/YgCard.h
   Orca/UX/OrbCombo.cpp
   Orca/UX/OrbCombo.h
+  Orca/UX/PadKeys.cpp
+  Orca/UX/PadKeys.h
   Orca/UX/OverlayKey.cpp
   Orca/UX/OverlayKey.h
   Orca/UX/YgOrb.cpp
@@ -898,6 +943,8 @@ PRIVATE
   ed25519
   imgui
   LibJuice::LibJuice
+  omc
+  yougame
   zstd::zstd
   FatFs
   fmt::fmt
@@ -955,6 +1002,31 @@ endforeach()
 target_include_directories(core PRIVATE "${ORCA_EMBED_DIR}")
 if(ORCA_BUNDLE_TRUST_TEST_KEY)
   set_source_files_properties(Orca/UX/UX.cpp PROPERTIES COMPILE_DEFINITIONS ORCA_BUNDLE_TRUST_TEST_KEY)
+endif()
+# The Brawl Online sign-in screen's screenshot preview (ORCA_BO_SIGNIN_PREVIEW=form|error|verify
+# over canned in-process answers, UX/BrawlOnlineSignIn.cpp). Off, the build holds no code that fakes
+# a sign-in; release scripts and Tools/orca/bundle-key-guard.py refuse it on.
+option(ORCA_SIGNIN_PREVIEW "Build the sign-in screen's screenshot preview (tests only, never a release)" OFF)
+if(ORCA_SIGNIN_PREVIEW)
+  set_property(SOURCE Orca/UX/BrawlOnlineSignIn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               ORCA_SIGNIN_PREVIEW)
+  message(WARNING "Orca: the sign-in screen's screenshot preview is built in (ORCA_SIGNIN_PREVIEW): never a release")
+endif()
+# Whether the Brawl Online account sign-in can reach Brawl Online's real servers
+# (Orca/BrawlOnlineAccount.h). Off, the default and every release and staging build: only the
+# in-process stand-in is compiled in, no host or URL of the service is in the program, and its links
+# are kept apart from real ones. Public, so the unit tests see the same switch. The package scripts
+# and Tools/orca/bundle-key-guard.py refuse a program built with it on, and a packaging, pinned-key
+# or staging configuration refuses it here.
+option(ORCA_BO_LIVE "Let the Brawl Online sign-in reach Brawl Online's real servers (never a release yet)" OFF)
+if(ORCA_BO_LIVE)
+  if(ORCA_MACOS_BUNDLE OR NOT "${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL "" OR
+     "$ENV{ORCA_STAGING_BUILD}" STREQUAL "1")
+    message(FATAL_ERROR "ORCA_BO_LIVE=ON is refused in a packaging, pinned-key or staging build "
+                        "(ORCA_MACOS_BUNDLE, ORCA_BUNDLE_PUBLIC_KEY, ORCA_STAGING_BUILD=1)")
+  endif()
+  target_compile_definitions(core PUBLIC ORCA_BO_LIVE)
+  message(WARNING "Orca: the Brawl Online sign-in talks to the real Brawl Online servers (ORCA_BO_LIVE)")
 endif()
 # The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
 if(WIN32)
