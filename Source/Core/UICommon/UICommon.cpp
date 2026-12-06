@@ -39,6 +39,7 @@
 #include "Core/HotkeyManager.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/STM/STM.h"
+#include "Core/Omc/LocalPad.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/System.h"
@@ -205,8 +206,12 @@ void InitControllers(const WindowSystemInfo& wsi)
                                       "mappings intended for the default device may not work.");
   }
 
-  // Orca: in a session the app's helper owns the GameCube adapter (Orca/Sandbox.h).
-  if (Orca::Sandbox::AdapterAllowed(Orca::SessionActive()))
+  // Orca: in a session the app's helper owns the GameCube adapter (Orca/Sandbox.h). A contract match
+  // reads it itself when the player's ports are set to it.
+  const bool match_adapter = Omc::WantsAdapter();
+  if (match_adapter)
+    GCAdapter::AlwaysWant();
+  if (match_adapter || Orca::Sandbox::AdapterAllowed(Orca::SessionActive()))
     GCAdapter::Init();
   Pad::Initialize();
   Pad::InitializeGBA();

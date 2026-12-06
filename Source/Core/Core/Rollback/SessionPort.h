@@ -8,8 +8,11 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Core/CoreTiming.h"
@@ -44,7 +47,10 @@ public:
   void SetPads(int frame, const Orca::Net::Pads& pads) override;
   void SetResimulating(bool resimulating) override;
   std::optional<u64> SnapshotChecksum(int frame) override;
+  std::vector<u16> BlockMap(int frame) const override;
+  std::string HostCpu() const override;
   void ResetPacing() override;
+  void StretchPacing(std::chrono::microseconds per_frame, int frames) override;
   double SaveMs() const override { return m_save_ms; }
 
   // What port `port` (0-3) reports this frame. The local pad also comes from the session, so both
@@ -70,6 +76,9 @@ private:
   // max_rollback frames past the confirmed one, so any frame it loads or checksums has at most
   // max_rollback newer saves. This also holds with sparse snapshots (Config::snapshot_every).
   SnapshotRing m_ring;
+  // The block maps of the newest checksummed frames. The snapshot itself is gone by the time a
+  // peer's checksum shows a desync, so each map is made with its checksum.
+  std::map<int, std::vector<u16>> m_block_maps;
   // Smoothed wall time of one Save; 0 until measured. Saves that allocate are skipped.
   double m_save_ms = 0;
   std::array<GCPadStatus, Orca::Net::MAX_SEATS> m_pads;
@@ -80,7 +89,18 @@ private:
   int m_saved_since_run = -1;
   // The throttle reference from before a rollback load, restored when the re-run ends.
   std::optional<std::pair<s64, TimePoint>> m_reference_before_load;
+  // StretchPacing: moved onto the throttle reference as each of the next m_stretch_frames frames
+  // starts its first run.
+  std::chrono::microseconds m_stretch_per_frame{};
+  int m_stretch_frames = 0;
 };
+
+// Rollbacks in a frame's spare time, with CoreTiming::SetEarlyPoll. Next-gen dual core only.
+bool CanRollBackEarly(Core::System& system);
+// At a boundary reached before its frame is due: waits until then. True if a rollback fits in before
+// that: run it, then ask again at the next boundary. `wrong_frames` reads the packets that are in and
+// returns how many frames have to run again.
+bool EarlyRollbackDue(Core::System& system, const std::function<int()>& wrong_frames);
 
 // Runs one session frame boundary: reports the completed frame and the local pad, then loops on
 // stalls (sleeping `stall_wait`) and time-sync waits (sleeping one frame) until the session moves

@@ -18,6 +18,7 @@
 #include "Core/HLE/HLE_OS.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#include "Core/Omc/Hooks.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -29,7 +30,7 @@ namespace HLE
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 24> os_patches{{
+constexpr std::array<Hook, 31> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -65,6 +66,14 @@ constexpr std::array<Hook, 24> os_patches{{
 
     // Orca rollback: once per game frame, at the address the game's profile names (Core/Rollback)
     {"OrcaFrameBoundary",            HLE_Misc::OrcaFrameBoundary,           HookType::Start,   HookFlag::Fixed},
+    // A contract match (Core/Omc/Hooks.h)
+    {"OmcLoopTop",                      Omc::Hooks::LoopTop,                         HookType::Replace, HookFlag::Fixed},
+    {"OmcPacingElapsed",                Omc::Hooks::PacingElapsed,                   HookType::Start,   HookFlag::Fixed},
+    {"OmcPacingSteps",                  Omc::Hooks::PacingSteps,                     HookType::Start,   HookFlag::Fixed},
+    {"OmcPadThread",                    Omc::Hooks::PadThread,                       HookType::Start,   HookFlag::Fixed},
+    {"OmcStageCreate",                  Omc::Hooks::StageCreate,                     HookType::Start,   HookFlag::Fixed},
+    {"OmcStageFile",                    Omc::Hooks::StageFile,                       HookType::Start,   HookFlag::Fixed},
+    {"OmcMatchSetup",                   Omc::Hooks::MatchSetup,                      HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -110,6 +119,12 @@ void PatchFixedFunctions(Core::System& system)
   // This has to always be installed even if cheats are not enabled because of the possibility of
   // loading a savestate where PC is inside the code handler while cheats are disabled.
   Patch(system, Gecko::HLE_TRAMPOLINE_ADDRESS, "GeckoHandlerReturnTrampoline");
+
+  if (Omc::Hooks::Enabled())
+  {
+    for (const auto& hook : Omc::Hooks::FIXED_HOOKS)
+      Patch(system, hook.address, hook.name);
+  }
 
   // Orca rollback frame boundary, in a session whose profile names one, after checking the
   // instruction there.

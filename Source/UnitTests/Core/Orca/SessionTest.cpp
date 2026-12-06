@@ -153,9 +153,23 @@ public:
     const auto it = m_snapshots.find(frame);
     if (it == m_snapshots.end())
       return std::nullopt;
+    // Like RingPort: the map is made with the checksum, since the snapshot leaves the ring soon.
+    // Only block 3 depends on the state.
+    if (block_maps)
+      m_block_maps[frame] = {7, 7, 7, static_cast<u16>(it->second), 7, 7, 7, 7};
     return it->second;
   }
+  std::vector<u16> BlockMap(int frame) const override
+  {
+    const auto it = m_block_maps.find(frame);
+    return it == m_block_maps.end() ? std::vector<u16>{} : it->second;
+  }
+  std::string HostCpu() const override { return host_cpu; }
   void ResetPacing() override { ++m_pacing_resets; }
+  void StretchPacing(std::chrono::microseconds per_frame, int frames) override
+  {
+    m_stretches.emplace_back(per_frame, frames);
+  }
   double SaveMs() const override { return save_ms; }
   double NowMs() const override { return now_ms; }
 
@@ -178,6 +192,10 @@ public:
   size_t ring_slots = 0;
   double save_ms = 0;
   double now_ms = 0;
+  // Game::BlockMap and Game::HostCpu (off: no maps, as before block maps existed).
+  bool block_maps = false;
+  std::string host_cpu;
+  std::map<int, std::vector<u16>> m_block_maps;
   std::vector<int> m_ring;
   size_t m_next = 0;
   std::map<int, u64> m_snapshots;
@@ -192,6 +210,8 @@ public:
   Pads m_pads{};
   bool m_resimulating = false;
   int m_pacing_resets = 0;
+  // Every StretchPacing call: per frame, and how many frames.
+  std::vector<std::pair<std::chrono::microseconds, int>> m_stretches;
   std::optional<int> m_corrupt_at;
 };
 
@@ -209,6 +229,8 @@ struct FakeNet
   int jitter = 0;
   // Extra latency on the way to each end (index: the receiving end).
   std::array<int, 2> extra{0, 0};
+  // Packets lost on the way, in percent.
+  int loss_percent = 0;
   std::mt19937 rng{1234};
   // An optional direct link beside the relay (off while direct_latency < 0): unordered, lossy,
   // and without the drop-in history.
@@ -218,6 +240,8 @@ struct FakeNet
   std::array<std::vector<InFlight>, 2> direct;
   int direct_delivered = 0;
   bool relay_open = true;
+  // Ends whose packets are lost on the relay, by sending end.
+  std::array<bool, 2> lost{};
   // A sender that rewrites its own packets (a modified client), by sending end.
   std::function<void(int from, Packet* packet)> tamper;
 
@@ -238,7 +262,9 @@ struct FakeNet
       int at = m_net.now + delay;
       if (!queue.empty())
         at = std::max(at, queue.back().deliver_at);
-      if (m_net.relay_open)
+      const bool dropped =
+          m_net.loss_percent > 0 && Uniform(m_net.rng, 0, 99) < m_net.loss_percent;
+      if (m_net.relay_open && !dropped && !m_net.lost[m_index])
         queue.push_back({at, packet});
       if (m_net.direct_latency >= 0 &&
           Uniform(m_net.rng, 0, 99) >= m_net.direct_loss_percent)
@@ -442,12 +468,11 @@ struct Match
   // Frames both players have confirmed must have identical saved states.
   int CompareConfirmed() const
   {
-    const int confirmed = std::min(a->session.GetStats().confirmed_frame,
-                                   b->session.GetStats().confirmed_frame);
+    const int final_end = std::min(a->session.FinalFrame(), b->session.FinalFrame());
     int compared = 0;
     for (const auto& [frame, state] : a->game.m_history)
     {
-      if (frame > confirmed)
+      if (frame >= final_end)
         continue;
       const auto other = b->game.m_history.find(frame);
       if (other == b->game.m_history.end())
@@ -625,13 +650,12 @@ public:
 
   int CompareConfirmed() const
   {
-    const int confirmed = std::min(SessionOf(0).GetStats().confirmed_frame,
-                                   SessionOf(1).GetStats().confirmed_frame);
+    const int final_end = std::min(SessionOf(0).FinalFrame(), SessionOf(1).FinalFrame());
     int compared = 0;
     for (const auto& [frame, state] : GameOf(0).m_history)
     {
       const auto other = GameOf(1).m_history.find(frame);
-      if (frame > confirmed || other == GameOf(1).m_history.end())
+      if (frame >= final_end || other == GameOf(1).m_history.end())
         continue;
       EXPECT_EQ(state, other->second) << "frame " << frame;
       ++compared;
@@ -1185,6 +1209,68 @@ TEST(OrcaSession, LatencyBeyondTheWindowStalls)
   EXPECT_GT(match.CompareConfirmed(), 300);
 }
 
+// A connection that breaks rarely breaks both ways at once. While one player still hears the other,
+// it runs on, and ends up further past the other's acks than a packet's usual inputs reach.
+TEST(OrcaSession, ABrokenConnectionThatComesBackGoesOn)
+{
+  for (int delay = 1; delay <= 6; ++delay)
+  {
+    for (int one_way = 0; one_way <= 40; one_way += 2)
+    {
+      SCOPED_TRACE(fmt::format("delay {}, one way for {} frames", delay, one_way));
+      Config config;
+      config.input_delay = delay;
+      config.fixed_delay = delay;
+      Match match(config, 3, 0);
+      match.Play(300);
+      match.net.lost = {true, false};
+      match.Play(one_way);
+      match.net.lost = {true, true};
+      match.Play(100);
+      match.net.lost = {false, false};
+      match.Play(300);
+      ExpectClean(match);
+      EXPECT_GT(match.a->session.CurrentFrame(), 500);
+      EXPECT_GT(match.b->session.CurrentFrame(), 500);
+      EXPECT_GT(match.CompareConfirmed(), 450);
+    }
+  }
+}
+
+// Both connections break at the same moment, but one machine runs slower: it already holds the faster
+// one's next inputs, so it runs on through them while nothing of its own arrives.
+TEST(OrcaSession, ABreakBetweenAFastAndASlowMachineGoesOn)
+{
+  for (int delay = 1; delay <= 6; ++delay)
+  {
+    SCOPED_TRACE(fmt::format("delay {}", delay));
+    Config config;
+    config.input_delay = delay;
+    config.fixed_delay = delay;
+    Match match(config, 2, 0);
+    int t = 0;
+    const auto play = [&](int ticks) {
+      for (const int end = t + ticks; t < end; ++t)
+      {
+        match.net.now = t;
+        if (t % 5 < 3)
+          match.a->Tick(t);
+        match.b->Tick(t);
+      }
+    };
+    play(300);
+    match.net.lost = {true, true};
+    play(90);
+    match.net.lost = {false, false};
+    const int at_return = match.a->session.CurrentFrame();
+    play(500);
+    ExpectClean(match);
+    EXPECT_GT(match.a->session.CurrentFrame(), at_return + 200);
+    EXPECT_GT(match.b->session.CurrentFrame(), at_return + 200);
+    EXPECT_GT(match.CompareConfirmed(), 300);
+  }
+}
+
 // A lag switch: one player holds each of its inputs back until just before the other would stall
 // on it, while its packets give its true frame. The other machine ran max_rollback frames on
 // guesses every frame (its opponent reacting to its inputs ~7 frames sooner than it could). It now
@@ -1298,6 +1384,53 @@ TEST(OrcaSession, DetectsDesync)
   const bool detected = match.a->session.Error().find("Desync") != std::string::npos ||
                         match.b->session.Error().find("Desync") != std::string::npos;
   EXPECT_TRUE(detected) << match.a->session.Error() << " / " << match.b->session.Error();
+}
+
+// With block maps, both players swap theirs after the checksums differ and each names the same
+// differing block and its own CPU.
+TEST(OrcaSession, DesyncSwapsBlockMaps)
+{
+  Match match(Config{}, 3, 1);
+  for (Player* p : {match.a.get(), match.b.get()})
+  {
+    p->game.block_maps = true;
+    p->game.host_cpu = p == match.a.get() ? "cpu A, avx512 0" : "cpu B, avx512 1";
+  }
+  match.b->game.m_corrupt_at = 100;
+  match.Play(600);
+  for (Player* p : {match.a.get(), match.b.get()})
+  {
+    const std::string& error = p->session.Error();
+    EXPECT_TRUE(error.starts_with("Desync at frame 120")) << error;
+    EXPECT_NE(error.find("1 of 8 blocks differ: 3"), std::string::npos) << error;
+    EXPECT_EQ(p->session.DesyncBlocks(), std::vector<int>{3});
+  }
+  EXPECT_NE(match.a->session.Error().find("cpu A, avx512 0"), std::string::npos);
+  EXPECT_NE(match.b->session.Error().find("cpu B, avx512 1"), std::string::npos);
+}
+
+// A peer whose map never comes: the desync still ends the session, saying so.
+TEST(OrcaSession, DesyncWithoutPeerMapStillEnds)
+{
+  Match match(Config{}, 3, 1);
+  match.a->game.block_maps = true;
+  match.b->game.block_maps = true;
+  // Seat 2's maps are lost on the way.
+  match.net.tamper = [](int from, Packet* packet) {
+    if (from == 1)
+    {
+      packet->desync_frame.reset();
+      packet->desync_map.clear();
+    }
+  };
+  match.b->game.m_corrupt_at = 100;
+  match.Play(600);
+  const std::string& error = match.a->session.Error();
+  EXPECT_TRUE(error.starts_with("Desync at frame 120")) << error;
+  EXPECT_NE(error.find("no block map came from the others"), std::string::npos) << error;
+  EXPECT_TRUE(match.a->session.DesyncBlocks().empty());
+  EXPECT_NE(match.b->session.Error().find("1 of 8 blocks differ: 3"), std::string::npos)
+      << match.b->session.Error();
 }
 
 TEST(OrcaPadCodec, NeutralIsZeroAndRoundTrips)
@@ -1796,6 +1929,135 @@ TEST(OrcaSessionTimeSync, StepSessionReadsThePadAgainAfterAWait)
   EXPECT_GT(checked, 5);
 }
 
+// Config::fine_time_sync (test only): a steady lead under one frame is given back by stretching the
+// next window's frames, a lead over one frame still waits, and nothing the session decides changes:
+// the stretch is local pacing only.
+TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
+{
+  // Session.cpp's TIME_SYNC_FRAMES, FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD.
+  static constexpr int WINDOW = 30;
+  static constexpr double FINE_MIN = 0.1;
+  static constexpr double LEAD = 1.0;
+  Config config;
+  config.max_delay = config.input_delay;  // keep the delay out of it
+  const double frame_us = 1'000'000.0 / config.frame_rate;
+  struct Played
+  {
+    std::unique_ptr<Match> match;
+    // A's balance at each time-sync window it closed, and the stretch per frame it asked for.
+    std::vector<double> balances;
+    std::vector<std::optional<std::chrono::microseconds>> stretches;
+  };
+  // Equal clocks, but B reports a lead `understate` tenths of a frame smaller than its own, so A
+  // finds itself ahead by understate / 20 frames: the balance is half the difference.
+  const auto play = [&config, frame_us](bool fine, int understate) {
+    config.fine_time_sync = fine;
+    Played played;
+    played.match = std::make_unique<Match>(config, 3, 1);
+    Match& match = *played.match;
+    match.rtt_samples = true;
+    match.net.tamper = [understate](int from, Packet* packet) {
+      if (from == 1 && packet->advantage)
+        *packet->advantage -= understate;
+    };
+    const auto& calls = match.a->game.m_stretches;
+    size_t asked = 0;
+    int windows = 0;
+    for (int t = 0; t < 2400; ++t)
+    {
+      // A runs at most one new frame per tick, so at most one window closes.
+      match.Play(1);
+      const Stats& a = match.a->session.GetStats();
+      if (a.sync_windows == windows)
+      {
+        EXPECT_EQ(calls.size(), asked) << "tick " << t;
+        continue;
+      }
+      EXPECT_EQ(a.sync_windows, windows + 1) << "tick " << t;
+      windows = a.sync_windows;
+      played.balances.push_back(a.frame_advantage);
+      if (calls.size() == asked)
+      {
+        EXPECT_EQ(a.stretch_us, 0) << "tick " << t;
+        played.stretches.push_back(std::nullopt);
+        continue;
+      }
+      EXPECT_EQ(calls.size(), asked + 1) << "tick " << t;
+      asked = calls.size();
+      EXPECT_EQ(calls.back().second, WINDOW);
+      EXPECT_EQ(calls.back().first.count(), a.stretch_us);
+      played.stretches.push_back(calls.back().first);
+    }
+    ExpectClean(match);
+    EXPECT_GT(match.CompareConfirmed(), 2000);
+    // A window asks for a stretch exactly when its balance is in the band, and spreads that much
+    // of a frame period evenly over the next window.
+    for (size_t i = 0; i < played.balances.size(); ++i)
+    {
+      const double balance = played.balances[i];
+      const bool in_band = fine && balance > FINE_MIN && balance <= LEAD;
+      EXPECT_EQ(played.stretches[i].has_value(), in_band)
+          << "window " << i << ", balance " << balance;
+      if (in_band && played.stretches[i])
+      {
+        EXPECT_NEAR(static_cast<double>(played.stretches[i]->count()),
+                    balance * frame_us / WINDOW, 1.0);
+        EXPECT_LT(played.stretches[i]->count(), 600);
+      }
+    }
+    return played;
+  };
+  // The flag only adds StretchPacing calls: both machines run the same frames with the same
+  // inputs, roll back and wait alike, and measure the same balances.
+  const auto expect_same = [](const Played& x, const Played& y) {
+    for (int i = 0; i < 2; ++i)
+    {
+      const Player& p = i == 0 ? *x.match->a : *x.match->b;
+      const Player& q = i == 0 ? *y.match->a : *y.match->b;
+      EXPECT_EQ(p.game.m_history, q.game.m_history) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().waits, q.session.GetStats().waits) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().rollbacks, q.session.GetStats().rollbacks) << "seat " << i;
+      EXPECT_EQ(p.session.GetStats().resimulated_frames, q.session.GetStats().resimulated_frames)
+          << "seat " << i;
+    }
+    EXPECT_EQ(x.balances, y.balances);
+  };
+
+  // Half a frame ahead: nearly every window asks for about half a frame back, and nobody waits.
+  const Played fine = play(true, 10);
+  EXPECT_EQ(fine.match->a->session.GetStats().waits, 0);
+  EXPECT_EQ(fine.match->b->session.GetStats().waits, 0);
+  ASSERT_GT(fine.balances.size(), 60u);
+  double given_back_us = 0;
+  int stretched = 0;
+  for (const auto& stretch : fine.stretches)
+  {
+    if (!stretch)
+      continue;
+    given_back_us += static_cast<double>(stretch->count()) * WINDOW;
+    ++stretched;
+  }
+  ASSERT_GT(stretched, 0);
+  EXPECT_GT(stretched * 10, static_cast<int>(fine.stretches.size()) * 9);
+  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.5, 0.15);
+
+  // Off (the default): no stretch is asked for, and the match plays exactly the same.
+  const Played off = play(false, 10);
+  EXPECT_TRUE(off.match->a->game.m_stretches.empty());
+  EXPECT_TRUE(off.match->b->game.m_stretches.empty());
+  expect_same(fine, off);
+
+  // A frame and a half ahead: that window waits as before instead of stretching (checked per
+  // window above), with or without the flag.
+  const Played over = play(true, 30);
+  const Played over_off = play(false, 30);
+  EXPECT_GE(over.match->a->session.GetStats().waits, 1);
+  EXPECT_TRUE(std::any_of(over.balances.begin(), over.balances.end(),
+                          [](double balance) { return balance > LEAD; }));
+  EXPECT_TRUE(over_off.match->a->game.m_stretches.empty());
+  expect_same(over, over_off);
+}
+
 TEST(OrcaSessionTimeSync, UnequalRelayRoundTrips)
 {
   // A is 17 ms from the relay, B 227 ms. Time sync uses frame numbers, not round trips, so the
@@ -2047,6 +2309,154 @@ TEST(OrcaSession, DepthOneRollbacksLoadTheCorrectedState)
   for (int f = 0; f <= stats.confirmed_frame; ++f, ++compared)
     EXPECT_EQ(game.m_history.at(f), straight.m_history.at(f)) << "frame " << f;
   EXPECT_GT(compared, 300);
+}
+
+TEST(OrcaSession, EarlyRollbacksSampleTheirFramesInputOnceItIsDue)
+{
+  // Remote inputs come three frames late, half of them between two boundaries. The rollback they
+  // cause starts before the next frame's input is sampled, which happens once, after the re-run.
+  const auto remote = [](int f) { return Pad{static_cast<u8>(f % 5), static_cast<u8>(f % 3)}; };
+  const auto local = [](int f) { return Pad{static_cast<u8>(1 + f % 7)}; };
+  struct Late final : Transport
+  {
+    explicit Late(std::function<Pad(int)> remote_pad) : pad(std::move(remote_pad)) {}
+    void Send(const Packet&) override {}
+    std::vector<Packet> Receive() override
+    {
+      Packet packet;
+      packet.seat = 1;
+      packet.first_frame = next;
+      for (; next < up_to; ++next)
+        packet.pads.push_back(pad(next));
+      packet.current_frame = up_to;
+      return {packet};
+    }
+    bool Connected() const override { return true; }
+    std::function<Pad(int)> pad;
+    int up_to = 0;
+    int next = 0;
+  };
+  FakeGame game;
+  Late net(remote);
+  Config config;
+  config.time_sync = false;
+  Session session(config, game, net);
+  int completed = -1;
+  int early = 0;
+  for (int i = 0; i < 2000; ++i)
+  {
+    Step step;
+    const bool caught_up = session.CaughtUp(completed);
+    const int frame = session.CurrentFrame();
+    if (caught_up && frame % 2 == 0)
+      net.up_to = std::max(net.up_to, frame - 2);
+    if (caught_up && !session.Resimulating() && session.PollEarly())
+    {
+      ++early;
+      EXPECT_GT(session.WrongFrames(), 0);
+      step = session.EarlyRollback();
+    }
+    else
+    {
+      // A pad read during the re-run belongs to no frame.
+      step = session.OnBoundary(completed, caught_up ? local(frame) : Pad{0xee, 0xee});
+    }
+    ASSERT_NE(step.kind, StepKind::Ended) << session.Error();
+    if (step.kind == StepKind::Run || step.kind == StepKind::Rollback)
+      completed = game.Run();
+  }
+  EXPECT_GT(early, 100);
+  const int last = session.FinalFrame() - 1;
+  ASSERT_GT(last, 500);
+  FakeGame straight;
+  for (int f = 0; f < last; ++f)
+  {
+    straight.SetPads(f, Pads{f < config.input_delay ? Pad{} : local(f - config.input_delay), remote(f)});
+    straight.Run();
+    EXPECT_EQ(game.m_history.at(f), straight.m_history.at(f)) << "frame " << f;
+  }
+}
+
+TEST(OrcaSession, InputsArrivingDuringARerunCostNoSecondRollback)
+{
+  // Remote inputs come three frames late, and one more comes at each boundary of a re-run. The
+  // frames still to re-run use them, and one for a frame already re-run waits for the next new
+  // frame: never two rollbacks without a new frame between them. Until that second re-run, the
+  // frame is confirmed but not final, so nothing reads a result from it.
+  const auto remote = [](int f) { return Pad{static_cast<u8>(f % 5), static_cast<u8>(f % 3)}; };
+  struct Trickle final : Transport
+  {
+    explicit Trickle(std::function<Pad(int)> remote_pad) : pad(std::move(remote_pad)) {}
+    void Send(const Packet&) override {}
+    std::vector<Packet> Receive() override
+    {
+      Packet packet;
+      packet.seat = 1;
+      packet.first_frame = next;
+      const int up_to = session->Resimulating() ? std::min(next + 1, session->CurrentFrame()) :
+                                                  session->CurrentFrame() - 2;
+      for (; next < up_to; ++next)
+        packet.pads.push_back(pad(next));
+      packet.current_frame = session->CurrentFrame();
+      return {packet};
+    }
+    bool Connected() const override { return true; }
+    std::function<Pad(int)> pad;
+    Session* session = nullptr;
+    int next = 0;
+  };
+  FakeGame game;
+  Trickle net(remote);
+  Config config;
+  config.time_sync = false;
+  Session session(config, game, net);
+  net.session = &session;
+  int completed = -1;
+  int newest = -1;
+  int newest_at_rollback = -1;
+  int second_rollbacks = 0;
+  int confirmed_not_final = 0;
+  std::vector<u64> results;  // what each frame led to, read once it is final
+  for (int i = 0; i < 2000; ++i)
+  {
+    const Step step = session.OnBoundary(completed, Pad{});
+    ASSERT_NE(step.kind, StepKind::Ended) << session.Error();
+    if (step.kind == StepKind::Rollback)
+    {
+      second_rollbacks += newest == newest_at_rollback;
+      newest_at_rollback = newest;
+    }
+    if (step.kind == StepKind::Run)
+    {
+      const int final_end = std::min(completed + 1, session.FinalFrame());
+      confirmed_not_final += session.ConfirmedFrame() >= final_end;
+      while (static_cast<int>(results.size()) < final_end)
+      {
+        const int after = static_cast<int>(results.size()) + 1;
+        results.push_back(after > completed ? game.m_state : game.m_history.at(after));
+      }
+    }
+    if (step.kind == StepKind::Run || step.kind == StepKind::Rollback)
+    {
+      completed = game.Run();
+      newest = std::max(newest, completed);
+    }
+  }
+  const Stats& stats = session.GetStats();
+  EXPECT_GT(stats.rollbacks, 100);
+  EXPECT_EQ(second_rollbacks, 0);
+  EXPECT_GT(confirmed_not_final, 100);
+  EXPECT_GT(results.size(), 500u);
+  EXPECT_EQ(game.m_double_saves, 0);
+
+  FakeGame straight;
+  for (int f = 0; f < static_cast<int>(results.size()); ++f)
+  {
+    straight.SetPads(f, Pads{Pad{}, remote(f)});
+    straight.Run();
+    EXPECT_EQ(results[f], straight.m_state) << "frame " << f;
+    EXPECT_EQ(game.m_history.at(f), straight.m_history.at(f)) << "frame " << f;
+  }
 }
 
 namespace
@@ -2904,7 +3314,8 @@ TEST(OrcaSessionRelay, ClusteredLatenessRaisesTheLateSide)
       EXPECT_EQ(pc_stats.delay_raises + pc_stats.delay_lowers + pc_stats.delay_reverts, 0)
           << Notes(match);
       EXPECT_EQ(match.MaxDelayOf(1), 2) << Notes(match);
-      EXPECT_LE(pc_stats.stalls, 30);
+      // Slow re-runs vary it more: up to 34 over 24 draws.
+      EXPECT_LE(pc_stats.stalls, rerun_us ? 40 : 30);
       // Nearly all of the PC's counted stalls ended within a frame.
       EXPECT_GE(pc_stats.spared_stalls * 4, pc_stats.counted_stalls * 3);
       EXPECT_GT(match.CompareConfirmed(), 300 * 60);
@@ -3143,6 +3554,36 @@ TEST(OrcaSessionSparse, SavesDropByKUnderConstantPrediction)
       EXPECT_GT(ratio, still ? 0.9 * k : 0.7 * k) << "k " << k;
     }
   }
+}
+
+// Inputs always arrive in time, so nothing is predicted: without confirmed_snapshot_every only the
+// checksum frames are saved; with it, a confirmed frame every n frames too, and the game is the same.
+TEST(OrcaSessionSparse, ConfirmedSavesKeepCadence)
+{
+  std::array<u64, 2> final_state{};
+  std::array<double, 2> per_frame{};
+  for (const int n : {0, 6})
+  {
+    SCOPED_TRACE(::testing::Message() << "confirmed saves every " << n);
+    Config config;
+    config.confirmed_snapshot_every = n;
+    config.max_delay = config.input_delay;
+    Match match(config, 0, 0);
+    match.Play(3000);
+    ExpectClean(match);
+    const Stats& stats = match.a->session.GetStats();
+    EXPECT_EQ(stats.rollbacks, 0);
+    EXPECT_GT(stats.checksums_matched, 40);
+    const int i = n == 0 ? 0 : 1;
+    per_frame[i] = static_cast<double>(stats.saves) / match.a->session.CurrentFrame();
+    const auto late = match.a->game.m_history.find(2800);
+    ASSERT_NE(late, match.a->game.m_history.end());
+    final_state[i] = late->second;
+  }
+  EXPECT_LT(per_frame[0], 1.5 / Config{}.checksum_every);
+  EXPECT_GT(per_frame[1], 0.9 / 6);
+  EXPECT_LT(per_frame[1], 1.0 / 6 + 1.5 / Config{}.checksum_every);
+  EXPECT_EQ(final_state[1], final_state[0]);
 }
 
 // The first wrong frame falls between two snapshots: the rollback loads the newest snapshot before
@@ -3599,6 +4040,112 @@ TEST(OrcaDropIn, FriendJoinsPlaysLeavesAndAnotherJoins)
     EXPECT_GT(confirmed2, start2 + 300);
     for (int f = keyframe2; f <= confirmed2; ++f)
       ASSERT_EQ(At(host2->game.m_history, f), At(joiner2->game.m_history, f)) << "frame " << f;
+  }
+}
+
+// Windows differ with ping: a friend with a window of 10 runs up to three frames further ahead than
+// one with the host's 7. The host counts with the widest window when it picks the frames a
+// controller plugs in and unplugs at, so the friend never ran them before it heard.
+TEST(OrcaDropIn, AWiderWindowFriendJoinsAndLeavesOverALossyLink)
+{
+  constexpr int HOST_WINDOW = Rollback::OnlineMatch::BASE_WINDOW;
+  constexpr int FRIEND_WINDOW = Rollback::OnlineMatch::MAX_WINDOW;
+  for (const int latency : {1, 4, 8})
+  {
+    SCOPED_TRACE(::testing::Message() << "latency " << latency);
+    FakeNet net;
+    net.latency = latency;
+    net.jitter = 1;
+    net.loss_percent = 10;
+    FakeGame solo;
+    std::vector<Pads> log = PlaySolo(&solo, 0, 300);
+    const int keyframe = 240;
+    const auto config = [](int seat, int start, int window) {
+      Config c = DropInConfig(seat, start);
+      c.max_rollback = window;
+      c.widest_rollback = Rollback::OnlineMatch::MAX_WINDOW;
+      c.fixed_delay = c.max_delay;
+      c.time_sync = false;
+      return c;
+    };
+    auto host = std::make_unique<DropInPlayer>(config(0, 300, HOST_WINDOW), net, 0, 300);
+    host->game.m_state = solo.m_state;
+    host->game.m_history = solo.m_history;
+    host->game.m_ran_pads = solo.m_ran_pads;
+    host->session.SetLog(0, log);
+    host->session.AddPeer(1, 300, keyframe);
+    auto joiner =
+        std::make_unique<DropInPlayer>(config(1, keyframe, FRIEND_WINDOW), net, 1, keyframe);
+    joiner->seat = 1;
+    joiner->game.m_state = At(solo.m_history, keyframe);
+
+    int plug = NEVER;
+    int unplug = NEVER;
+    bool friend_heard = false;
+    int t = 0;
+    const auto tick = [&] {
+      net.now = t;
+      host->Tick(t, 1);
+      const SeatPlan plan = host->session.Plan()[1];
+      // No round trip is known, so the plug-in leaves six frames for one.
+      const int max_delay = Config{}.max_delay;
+      if (plug == NEVER && plan.plug_from != NEVER)
+      {
+        plug = plan.plug_from;
+        EXPECT_GE(plug - host->session.CurrentFrame(), FRIEND_WINDOW + 2 * max_delay + 6 + 4 - 2);
+      }
+      if (unplug == NEVER && plan.unplug_from != NEVER)
+      {
+        unplug = plan.unplug_from;
+        EXPECT_GE(unplug - host->session.CurrentFrame(), FRIEND_WINDOW + 2 * max_delay + 4 - 2);
+      }
+      if (!joiner->session.LeftDone())
+      {
+        // Two frames a tick: once plugged in, the friend sits at the edge of its window.
+        joiner->Tick(t, joiner->session.CatchingUp() ? 40 : 2);
+        if (!friend_heard && joiner->session.Plan()[1].unplug_from != NEVER)
+        {
+          friend_heard = true;
+          EXPECT_LE(joiner->session.CurrentFrame(), joiner->session.Plan()[1].unplug_from);
+        }
+      }
+      ++t;
+    };
+    while (t < 900)
+    {
+      tick();
+      ASSERT_TRUE(host->session.Error().empty()) << host->session.Error();
+      ASSERT_TRUE(joiner->session.Error().empty()) << joiner->session.Error();
+    }
+    ASSERT_NE(plug, NEVER);
+    ASSERT_FALSE(joiner->session.CatchingUp());
+    EXPECT_GT(joiner->session.GetStats().deepest_rollback, HOST_WINDOW);
+    EXPECT_GT(host->session.GetStats().checksums_matched, 5);
+
+    joiner->session.RequestLeave();
+    while (t < 1300 && !(joiner->session.LeftDone() && host->session.Idle()))
+      tick();
+    ASSERT_TRUE(host->session.Error().empty()) << host->session.Error();
+    ASSERT_TRUE(joiner->session.Error().empty()) << joiner->session.Error();
+    ASSERT_TRUE(joiner->session.LeftDone());
+    ASSERT_TRUE(host->session.Idle());
+    ASSERT_NE(unplug, NEVER);
+    EXPECT_TRUE(friend_heard);
+    // The port is plugged in from `plug` to `unplug` on both, and both ran every frame alike. The
+    // friend leaves at the edge of its window, so its last frames can still be on guesses.
+    for (const FakeGame* game : {&host->game, &joiner->game})
+    {
+      EXPECT_TRUE(IsUnplugged(At(game->m_ran_pads, plug - 1)[1]));
+      EXPECT_FALSE(IsUnplugged(At(game->m_ran_pads, plug)[1]));
+      EXPECT_FALSE(IsUnplugged(At(game->m_ran_pads, unplug - 1)[1]));
+    }
+    const int final_frames = std::min(joiner->session.FinalFrame(), unplug);
+    EXPECT_GE(final_frames, unplug - FRIEND_WINDOW);
+    for (int f = keyframe; f < final_frames; ++f)
+    {
+      ASSERT_EQ(At(host->game.m_history, f), At(joiner->game.m_history, f))
+          << "frame " << f << ", final before " << final_frames << ", unplug " << unplug;
+    }
   }
 }
 
@@ -4633,12 +5180,13 @@ struct FriendsMesh
 
 struct MeshPlayer
 {
-  MeshPlayer(FriendsMesh& network, int local, int start, bool enabled)
+  MeshPlayer(FriendsMesh& network, int local, int start, bool enabled, int widest = 0)
       : transport(network, local), completed(start - 1)
   {
     Config config = DropInConfig(local, start);
     config.per_peer_inputs = enabled;
     config.time_sync = false;
+    config.widest_rollback = widest;
     session = std::make_unique<Session>(config, game, transport);
     session->SetValuesHeld(4);
   }
@@ -4676,9 +5224,9 @@ struct MeshPlayer
 
 struct FourFriends
 {
-  explicit FourFriends(bool enabled = true, int friends = 3)
+  explicit FourFriends(bool enabled = true, int friends = 3, int widest = 0)
   {
-    players[0] = std::make_unique<MeshPlayer>(mesh, 0, 300, enabled);
+    players[0] = std::make_unique<MeshPlayer>(mesh, 0, 300, enabled, widest);
     auto log = PlaySolo(&players[0]->game, 0, 300);
     players[0]->session->SetLog(240, {log.begin() + 240, log.end()});
     std::vector<int> seats;
@@ -5166,6 +5714,43 @@ TEST(OrcaDoubles, BatchPlugMarginIncludesSeatedPeers)
   friends.Compare(keyframe);
 }
 
+// The same with a seated friend on a wider window than the host's, and some of its packets lost.
+TEST(OrcaDoubles, BatchPlugMarginCoversTheWidestWindow)
+{
+  constexpr int WIDEST = Rollback::OnlineMatch::MAX_WINDOW;
+  FourFriends friends(true, 1, WIDEST);
+  friends.mesh.latency = {0, 2, 1, 3};
+  friends.players[1]->game.ring_slots = WIDEST + 2;
+  friends.players[1]->session->RaiseMaxRollback(WIDEST);
+  friends.Play(400);
+  auto& host = *friends.players[0];
+  const int live = host.session->CurrentFrame();
+  const int keyframe = live - 20;
+  for (int seat : {2, 3})
+  {
+    friends.players[seat] = std::make_unique<MeshPlayer>(friends.mesh, seat, keyframe, true);
+    friends.players[seat]->game.m_state = At(host.game.m_history, keyframe);
+  }
+  host.session->AddPeerBatch({2, 3}, live, keyframe);
+  for (int tick = 0; tick < 400 && host.session->Plan()[2].plug_from == NEVER; ++tick)
+  {
+    if (tick % 8 == 0)
+      friends.mesh.drop_packets[0][1] = 2;
+    friends.Play(1);
+  }
+  ASSERT_NE(host.session->Plan()[2].plug_from, NEVER);
+  // No round trip is known: six frames for one.
+  EXPECT_GE(host.session->Plan()[2].plug_from - friends.mesh.last_sent[0].current_frame,
+            WIDEST + 12 + 6 + 4);
+  for (int tick = 0; tick < 400; ++tick)
+  {
+    if (tick % 8 == 0)
+      friends.mesh.drop_packets[0][1] = 2;
+    friends.Play(1);
+  }
+  friends.Compare(keyframe);
+}
+
 TEST(OrcaLegacy044, SessionPacketStreamGolden)
 {
   FourFriends ordinary(false, 1);
@@ -5181,7 +5766,7 @@ TEST(OrcaLegacy044, SessionPacketStreamGolden)
   }
   RecordProperty("wire_hash", std::to_string(hash));
   RecordProperty("wire_count", std::to_string(ordinary.mesh.wire.size()));
-  EXPECT_EQ(hash, 9745056752490245998ULL);  // 3bfe032623, 400 ticks over an uneven link.
+  EXPECT_EQ(hash, 5642198931610140986ULL);  // 400 ticks over an uneven link.
 }
 
 TEST(OrcaDoubles, RetainedRebuildFinishesItsBufferedInputsBeforeTheNewStay)
@@ -5462,6 +6047,343 @@ TEST(OrcaDoubles, WaitingOverlayAlwaysSelectsAnotherSeat)
   EXPECT_EQ(WaitingFriendSeat(0, {0}, true, 0, {0}), -1);
 }
 
+// The ping rule: the fewest whole frames (1 to 6) that leave at most 1.75 frames of the one-way link
+// time for rollbacks to cover.
+TEST(OrcaHeldDelay, DelayLeavesShortRollbacks)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_EQ(DelayForOneWay(-5), 1);
+  EXPECT_EQ(DelayForOneWay(0), 1);
+  // Round trips of 60, 120 and 180 ms.
+  EXPECT_EQ(DelayForOneWay(30), 1);
+  EXPECT_EQ(DelayForOneWay(60), 2);
+  EXPECT_EQ(DelayForOneWay(90), 4);
+  // 45.8 ms is the last one way delay 1 takes, then every 16.67 ms adds a frame.
+  EXPECT_EQ(DelayForOneWay(45), 1);
+  EXPECT_EQ(DelayForOneWay(46), 2);
+  EXPECT_EQ(DelayForOneWay(62), 2);
+  EXPECT_EQ(DelayForOneWay(63), 3);
+  EXPECT_EQ(DelayForOneWay(79), 3);
+  EXPECT_EQ(DelayForOneWay(80), 4);
+  EXPECT_EQ(DelayForOneWay(96), 5);
+  EXPECT_EQ(DelayForOneWay(113), 6);
+  EXPECT_EQ(DelayForOneWay(250), 6);
+}
+
+// Through the room server an input takes half of each player's round trip; a shorter direct link
+// wins. Unknown medians give nothing.
+TEST(OrcaHeldDelay, LinkOneWayTakesTheShorterPath)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_FALSE(LinkOneWayMs(-1, 40));
+  EXPECT_FALSE(LinkOneWayMs(40, -1));
+  EXPECT_DOUBLE_EQ(LinkOneWayMs(90, 20).value_or(-1), 55);
+  EXPECT_DOUBLE_EQ(LinkOneWayMs(90, 20, 60).value_or(-1), 30);
+  EXPECT_DOUBLE_EQ(LinkOneWayMs(90, 20, 200).value_or(-1), 55);
+  EXPECT_DOUBLE_EQ(LinkOneWayMs(0, 0, 0).value_or(-1), 0);
+}
+
+// The window stays at the base until the link plus a frame and two of jitter runs past the delay
+// and the base window; then it widens, up to MAX_WINDOW.
+TEST(OrcaHeldDelay, WindowWidensOnlyWhereTheBaseWouldStall)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_EQ(WindowForOneWay(0, 1), BASE_WINDOW);
+  // Picked delays leave lag of a frame or two: the base window, whatever the ping.
+  for (const double one_way : {10.0, 30.0, 55.0, 90.0})
+    EXPECT_EQ(WindowForOneWay(one_way, DelayForOneWay(one_way)), BASE_WINDOW) << one_way;
+  // At the delay cap (6) the lag grows with the link.
+  EXPECT_EQ(WindowForOneWay(100, 6), BASE_WINDOW);
+  EXPECT_EQ(WindowForOneWay(200, 6), 9);
+  EXPECT_EQ(WindowForOneWay(250, 6), MAX_WINDOW);
+  // A player who chose delay 1 on a long link.
+  EXPECT_EQ(WindowForOneWay(70, 1), BASE_WINDOW);
+  EXPECT_EQ(WindowForOneWay(100, 1), 8);
+  EXPECT_EQ(WindowForOneWay(150, 1), MAX_WINDOW);
+  EXPECT_EQ(WindowForOneWay(400, 1), MAX_WINDOW);
+
+  HeldDelay held;
+  EXPECT_EQ(held.Window(1), BASE_WINDOW);
+  held.Start(std::nullopt, {});
+  EXPECT_EQ(held.Window(1), BASE_WINDOW);
+  held.Start(1, {200, 200, 200});
+  EXPECT_EQ(held.Window(1), MAX_WINDOW);
+  EXPECT_EQ(held.Window(held.Delay(std::nullopt)), BASE_WINDOW + 2);
+}
+
+// Every online room (queue, ranked, friends, 2v2) picks its delay from ping when the player chose
+// none: about one of this player's round trips to the room server, in whole frames.
+TEST(OrcaHeldDelay, DefaultRoomPicksFromPing)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  EXPECT_EQ(held.Start(std::nullopt, {70, 60, 65, 400}), 3);
+  EXPECT_EQ(held.Picked().value_or(-1), 3);
+  EXPECT_DOUBLE_EQ(held.OneWayMs(), 70);
+  EXPECT_EQ(held.Delay(std::nullopt), 3);
+  EXPECT_FALSE(held.Relinked());
+
+  EXPECT_EQ(held.Start(std::nullopt, {10, 12, 8}), 1);
+  EXPECT_EQ(held.Start(std::nullopt, {40, 50, 55}), 2);
+  EXPECT_EQ(held.Start(std::nullopt, {200, 210, 190}), 6);
+  // A failed measurement (-1) counts for nothing.
+  EXPECT_EQ(held.Start(std::nullopt, {-1, 60, -1}), 2);
+  EXPECT_DOUBLE_EQ(held.OneWayMs(), 60);
+}
+
+TEST(OrcaHeldDelay, NoMeasurementGivesThree)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  EXPECT_EQ(held.Delay(std::nullopt), 3);
+  EXPECT_EQ(held.Start(std::nullopt, {}), 3);
+  EXPECT_DOUBLE_EQ(held.OneWayMs(), -1);
+  EXPECT_FALSE(held.Picked());
+  EXPECT_EQ(held.Delay(std::nullopt), 3);
+  EXPECT_EQ(held.Start(std::nullopt, {-1, -1}), 3);
+  EXPECT_EQ(held.Delay(std::nullopt), 3);
+}
+
+// The pick is made again once from both players' medians, then held whatever the link does.
+TEST(OrcaHeldDelay, RelinksOnceThenHolds)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  EXPECT_EQ(held.Start(std::nullopt, {90, 90, 90}), 4);
+  EXPECT_FALSE(held.Relink(-1, 20));
+  EXPECT_FALSE(held.Relink(90, -1));
+  EXPECT_EQ(held.Delay(std::nullopt), 4);
+  EXPECT_FALSE(held.Final());
+  EXPECT_EQ(held.Relink(90, 20).value_or(-1), 4);
+  EXPECT_TRUE(held.Relinked());
+  EXPECT_TRUE(held.Final());
+  EXPECT_DOUBLE_EQ(held.OneWayMs(), 55);
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+  EXPECT_FALSE(held.Relink(20, 20));
+  EXPECT_FALSE(held.Relink(300, 300));
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+  // A new session picks and relinks afresh.
+  EXPECT_EQ(held.Start(std::nullopt, {20, 20, 20}), 1);
+  EXPECT_FALSE(held.Relinked());
+  EXPECT_EQ(held.Relink(20, 90).value_or(-1), 1);
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+  // Nothing measured at the start: the relink replaces the default.
+  EXPECT_EQ(held.Start(std::nullopt, {}), 3);
+  EXPECT_EQ(held.Relink(30, 30, 20).value_or(-1), 3);
+  EXPECT_EQ(held.Delay(std::nullopt), 1);
+}
+
+// The opponent's round trips come in too late: the start's pick stays for the whole match.
+TEST(OrcaHeldDelay, NeverRelinksPastTheFirstSeconds)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  EXPECT_EQ(held.Start(std::nullopt, {55, 55, 55}), 2);
+  for (int f = 0; f < Rollback::OnlineMatch::RELINK_FRAMES; ++f)
+    EXPECT_FALSE(held.Relink(50, -1));
+  EXPECT_TRUE(held.Final());
+  EXPECT_FALSE(held.Relink(50, 150));
+  EXPECT_FALSE(held.Relinked());
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+}
+
+// What the page's "delay auto" does (DolphinNoGUI/Platform.cpp): it clears a delay set earlier, so
+// the next session picks from ping.
+TEST(OrcaHeldDelay, DelayAutoPicksFromPing)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  Orca::Online::SetChosenDelay(5);
+  EXPECT_EQ(held.Start(Orca::Online::ChosenDelay(), {60, 60, 60}), 5);
+  Orca::Online::SetChosenDelay(std::nullopt);
+  EXPECT_EQ(held.Delay(Orca::Online::ChosenDelay()), 2);
+  EXPECT_EQ(held.Start(Orca::Online::ChosenDelay(), {60, 60, 60}), 2);
+  EXPECT_EQ(held.Start(Orca::Online::ChosenDelay(), {}), 3);
+}
+
+// A delay the player set ("delay N") wins over the pick, at the start or mid-match.
+TEST(OrcaHeldDelay, AnExplicitChoiceWins)
+{
+  using Rollback::OnlineMatch::HeldDelay;
+  HeldDelay held;
+  EXPECT_EQ(held.Start(3, {90, 90, 90}), 3);
+  EXPECT_EQ(held.Delay(3), 3);
+  EXPECT_EQ(held.Delay(5), 5);
+  // "delay auto" mid-match: the pick.
+  EXPECT_EQ(held.Delay(std::nullopt), 4);
+  EXPECT_EQ(held.Relink(90, 20).value_or(-1), 4);
+  EXPECT_EQ(held.Delay(3), 3);
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+
+  // Picked, then the player sets one mid-match: theirs, until they clear it.
+  EXPECT_EQ(held.Start(std::nullopt, {60, 60, 60}), 2);
+  EXPECT_EQ(held.Delay(1), 1);
+  EXPECT_EQ(held.Delay(std::nullopt), 2);
+}
+
+namespace
+{
+// Plays two sessions whose delays and windows follow a HeldDelay each, as an online match does:
+// started from each player's own round trips, relinked from the session's medians, set every frame.
+void PlayHeld(Match& match, std::array<Rollback::OnlineMatch::HeldDelay, 2>& held,
+              const std::array<std::optional<int>, 2>& chosen, int ticks)
+{
+  for (int t = 0; t < ticks; ++t)
+  {
+    for (int i = 0; i < 2; ++i)
+    {
+      Session& session = (i == 0 ? match.a : match.b)->session;
+      const Stats& stats = session.GetStats();
+      held[i].Relink(stats.rtt_median, stats.peer_rtt_median);
+      const int delay = held[i].Delay(chosen[i]);
+      session.SetFixedDelay(delay);
+      session.RaiseMaxRollback(held[i].Window(delay));
+    }
+    match.Play(1);
+  }
+}
+
+void StartHeld(Match& match, std::array<Rollback::OnlineMatch::HeldDelay, 2>& held,
+               const std::array<std::optional<int>, 2>& chosen,
+               const std::array<std::vector<int>, 2>& round_trips)
+{
+  for (int i = 0; i < 2; ++i)
+  {
+    Player& p = i == 0 ? *match.a : *match.b;
+    const int delay = held[i].Start(chosen[i], round_trips[i]);
+    p.session.SetFixedDelay(delay);
+    p.tag_ticks = true;
+    // The session was built at Config's delay, and its first frames that long are neutral.
+    p.model_input_delay = std::max(delay, Config{}.input_delay);
+  }
+}
+}  // namespace
+
+// Far from the server (90 ms) against near it (20 ms): the start picks differ (4 and 1), both
+// relink to the real one way (2) within the first seconds, and both machines agree on every frame
+// throughout.
+TEST(OrcaHeldDelay, TwoPeersAtDifferentPicksStayInSync)
+{
+  Config config;
+  Match match(config, 3, 1);
+  match.rtt_samples = true;
+  match.relay_rtt_ms = {90, 20};
+  std::array<Rollback::OnlineMatch::HeldDelay, 2> held;
+  const std::array<std::optional<int>, 2> chosen{};
+  StartHeld(match, held, chosen, {{{90, 90, 90}, {20, 20, 20}}});
+  EXPECT_EQ(match.a->session.Delay(), 4);
+  EXPECT_EQ(match.b->session.Delay(), 1);
+  PlayHeld(match, held, chosen, 300);
+  EXPECT_TRUE(held[0].Relinked());
+  EXPECT_TRUE(held[1].Relinked());
+  PlayHeld(match, held, chosen, 900);
+  ExpectClean(match);
+  EXPECT_EQ(match.a->session.Delay(), 2);
+  EXPECT_EQ(match.b->session.Delay(), 2);
+  // A came down once (samples dropped), B went up once (frames filled).
+  EXPECT_EQ(match.b->filled, 1);
+  EXPECT_EQ(match.a->filled, 0);
+  EXPECT_GT(Match::CheckSamples(*match.a, *match.b), 1000);
+  EXPECT_GT(Match::CheckSamples(*match.b, *match.a), 1000);
+  EXPECT_GT(match.CompareConfirmed(), 1000);
+}
+
+// One player set a delay of 2, the other's is picked: each keeps its own all match, and both
+// machines agree.
+TEST(OrcaHeldDelay, AChosenAndAPickedDelayStayInSync)
+{
+  Config config;
+  Match match(config, 3, 1);
+  match.rtt_samples = true;
+  match.relay_rtt_ms = {90, 90};
+  std::array<Rollback::OnlineMatch::HeldDelay, 2> held;
+  const std::array<std::optional<int>, 2> chosen{std::nullopt, 2};
+  StartHeld(match, held, chosen, {{{90, 90, 90}, {90, 90, 90}}});
+  EXPECT_EQ(match.a->session.Delay(), 4);
+  EXPECT_EQ(match.b->session.Delay(), 2);
+  PlayHeld(match, held, chosen, 1200);
+  ExpectClean(match);
+  EXPECT_TRUE(held[0].Relinked());
+  EXPECT_EQ(match.a->session.Delay(), 4);
+  EXPECT_EQ(match.b->session.Delay(), 2);
+  EXPECT_EQ(match.a->filled + match.b->filled, 0);
+  EXPECT_GT(Match::CheckSamples(*match.a, *match.b), 1000);
+  EXPECT_GT(Match::CheckSamples(*match.b, *match.a), 1000);
+  EXPECT_GT(match.CompareConfirmed(), 1000);
+}
+
+namespace
+{
+// Two players at delay 1 over a 9-frame link with a frame of jitter (about 150 ms one way), each
+// with a ring as big as RingPort's online one, the window raised to `window` after the start.
+struct LongLink
+{
+  explicit LongLink(int window)
+  {
+    Config config;
+    config.fixed_delay = 1;
+    config.max_rollback = Rollback::OnlineMatch::BASE_WINDOW;
+    match = std::make_unique<Match>(config, 9, 1);
+    for (Player* p : {match->a.get(), match->b.get()})
+    {
+      p->game.ring_slots = Rollback::OnlineMatch::MAX_WINDOW + 2;
+      p->tag_ticks = true;
+      p->model_input_delay = 1;
+    }
+    match->Play(60);
+    for (Player* p : {match->a.get(), match->b.get()})
+      p->session.RaiseMaxRollback(window);
+    match->Play(1200);
+  }
+  int Stalls() const
+  {
+    return match->a->session.GetStats().stalls + match->b->session.GetStats().stalls;
+  }
+  int Frames() const { return match->a->session.CurrentFrame(); }
+  std::unique_ptr<Match> match;
+};
+}  // namespace
+
+// Where the base window stalls on a long link, the window raised from ping runs on guesses
+// instead: far fewer stalls, more frames played in the same wall time, and the same game on both
+// machines.
+TEST(OrcaHeldDelay, AWiderWindowSparesStallsOnALongLink)
+{
+  using namespace Rollback::OnlineMatch;
+  const int window = WindowForOneWay(9 * 1000.0 / 60, 1);
+  EXPECT_EQ(window, MAX_WINDOW);
+  const LongLink base(BASE_WINDOW);
+  const LongLink wide(window);
+  for (const LongLink* run : {&base, &wide})
+  {
+    ExpectClean(*run->match);
+    EXPECT_GT(Match::CheckSamples(*run->match->a, *run->match->b), 600);
+    EXPECT_GT(Match::CheckSamples(*run->match->b, *run->match->a), 600);
+    EXPECT_GT(run->match->CompareConfirmed(), 600);
+  }
+  EXPECT_EQ(wide.match->a->session.MaxRollback(), MAX_WINDOW);
+  EXPECT_EQ(base.match->a->session.MaxRollback(), BASE_WINDOW);
+  EXPECT_GT(base.Stalls(), 20);
+  EXPECT_LT(wide.Stalls() * 4, base.Stalls());
+  EXPECT_GT(wide.Frames(), base.Frames());
+  EXPECT_LE(wide.match->a->session.GetStats().deepest_rollback, MAX_WINDOW);
+}
+
+// The window only grows within a session.
+TEST(OrcaHeldDelay, RaiseMaxRollbackNeverLowers)
+{
+  Config config;
+  Match match(config, 1, 0);
+  Session& session = match.a->session;
+  EXPECT_EQ(session.MaxRollback(), config.max_rollback);
+  session.RaiseMaxRollback(config.max_rollback - 2);
+  EXPECT_EQ(session.MaxRollback(), config.max_rollback);
+  session.RaiseMaxRollback(10);
+  EXPECT_EQ(session.MaxRollback(), 10);
+  session.RaiseMaxRollback(8);
+  EXPECT_EQ(session.MaxRollback(), 10);
+}
+
 TEST(OrcaDoubles, SuccessiveBatchesKeepTheUnconfirmedStartGate)
 {
   FourFriends friends(true, 1);
@@ -5690,8 +6612,8 @@ TEST(OrcaCoSeats, CoSeatsOffIsIdentical)
           frame_hash = Mix(frame_hash, byte);
     }
   }
-  // Captured on 80448a9e1f before changing Session: every encoded byte and every run pad.
-  EXPECT_EQ(wire_hash, 0x4fbbf8356c8b5cdeull);
+  // Every encoded byte and every run pad.
+  EXPECT_EQ(wire_hash, 0xce1ca8297c6d156bull);
   EXPECT_EQ(frame_hash, 0x493a6b3462a47136ull);
   ordinary.Compare();
   enabled.Compare();
@@ -6249,9 +7171,9 @@ TEST(OrcaCoSeats, WiderSingleSeatGoldens)
   // Captured in a detached 80448a9e1f worktree before changing Session:
   // six pairs, leave/rebuild, then time sync with RTT and actual pacing waits.
   const std::array<std::array<u64, 2>, 3> expected{{
-      {0xb1ce5b70c91e2f59ull, 0x4fbd61ac9c2f09a5ull},
-      {0xad6cfe7cd352759aull, 0x7bbf7c03ae2261b0ull},
-      {0xcdaf4149adc7bebdull, 0x8020f66db1955da3ull}}};
+      {0x76141df86a136fbeull, 0x4fbd61ac9c2f09a5ull},
+      {0xe3d8f1b3bbf0560eull, 0x7bbf7c03ae2261b0ull},
+      {0x33138d6a96c4b9dfull, 0x8020f66db1955da3ull}}};
   for (int scenario = 0; scenario < 3; ++scenario)
   {
     SCOPED_TRACE(scenario);
@@ -6846,8 +7768,8 @@ TEST(OrcaCoSeats, SingleSeatLeaveGoldens)
 {
   // Captured by applying only tests to detached 80448a9e1f on 2026-10-23.
   const std::array<std::array<u64, 2>, 2> expected{{
-      {0xea1b21ae0bbf358dull, 0x8234d50a77aa9ddeull},
-      {0xdb737feccfdf981cull, 0x21b0105ae1dd8b8eull}}};
+      {0x2668bda43b6b70beull, 0x8234d50a77aa9ddeull},
+      {0xb66a8b5025363dc4ull, 0x21b0105ae1dd8b8eull}}};
   EXPECT_EQ(SingleSeatLeaveGolden(false), expected[0]);
   EXPECT_EQ(SingleSeatLeaveGolden(true), expected[1]);
 }

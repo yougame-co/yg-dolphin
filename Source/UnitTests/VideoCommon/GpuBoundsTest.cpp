@@ -1,6 +1,7 @@
 // Copyright 2026 YouGame
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <optional>
@@ -12,10 +13,12 @@
 
 #include "Common/CommonTypes.h"
 #include "Common/EnumMap.h"
+#include "VideoCommon/BPMemory.h"
 #include "VideoCommon/CPMemory.h"
 #include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/VertexLoaderBase.h"
 #include "VideoCommon/VertexLoaderManager.h"
+#include "VideoCommon/XFMemory.h"
 
 // Orca: the GPU's guest-chosen writes and reads into guest RAM stay inside it, and a copy or draw
 // that fits is checked exactly as before.
@@ -33,6 +36,27 @@ TEST(OrcaEfbCopyBounds, AStrideUnderARowCoversTheLastRow)
   // The largest the registers allow: no overflow.
   EXPECT_EQ(EFBCopyCheckedRange(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF),
             u64{0xFFFFFFFF} * 0xFFFFFFFF);
+}
+
+TEST(OrcaTexGenBounds, AGuestCountAboveEightIsKeptAtEight)
+{
+  // The UIDs and the software transform hold 8 texgens; the registers' 4 bits allow 15.
+  for (u32 n = 0; n <= 15; ++n)
+  {
+    NumTexGen xf;
+    xf.hex = ClampNumTexGenWrite(0xABCDE0u | n);
+    EXPECT_EQ(xf.numTexGens, std::min(n, MAX_TEXGENS));
+    EXPECT_EQ(xf.hex & ~u32{15}, 0xABCDE0u);
+
+    GenMode bp;
+    bp.hex = ClampGenModeWrite(0x0F7FF0u | n);
+    EXPECT_EQ(bp.numtexgens, std::min(n, MAX_TEXGENS));
+    // The other fields (colour channels, TEV and indirect stages, cull mode) are untouched.
+    EXPECT_EQ(bp.hex & ~u32{15}, 0x0F7FF0u);
+  }
+  // A count of 8 or less is written as it is.
+  EXPECT_EQ(ClampNumTexGenWrite(8), 8u);
+  EXPECT_EQ(ClampGenModeWrite(0x12345678u & ~u32{15}), 0x12345678u & ~u32{15});
 }
 
 namespace

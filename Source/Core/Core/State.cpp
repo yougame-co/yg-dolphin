@@ -46,6 +46,7 @@
 #include "Core/HW/Wiimote.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -87,11 +88,15 @@ static u32 s_last_state_size = 0;
 // 2. Prevent new tasks from starting.
 static Common::TransferableSharedMutex s_state_saves_in_progress;
 
+static constexpr bool s_use_compression = true;
+
 struct CompressAndDumpStateArgs
 {
   Common::UniqueBuffer<u8> buffer;
   std::string filename;
   std::shared_lock<decltype(s_state_saves_in_progress)> task_lock;
+  // False: the payload is written as is (Orca netplay's join state, compressed once for sending instead).
+  bool compress = s_use_compression;
 };
 
 // Queue for compressing and writing savestates to disk.
@@ -124,8 +129,6 @@ static const std::map<u32, std::pair<std::string, std::string>> s_old_versions =
     {35, {"4.0-3409", "4.0-3603"}}, {36, {"4.0-3610", "4.0-4480"}}, {37, {"4.0-4484", "4.0-4943"}},
     {38, {"4.0-4963", "4.0-5267"}}, {39, {"4.0-5279", "4.0-5525"}}, {40, {"4.0-5531", "4.0-5809"}},
     {41, {"4.0-5811", "4.0-5923"}}, {42, {"4.0-5925", "4.0-5946"}}};
-
-static constexpr bool s_use_compression = true;
 
 // Acquired for tasks that will write state save data to the filesystem.
 // This allows for later waiting on completion of said tasks when necessary.
@@ -203,12 +206,14 @@ static void DoState(Core::System& system, PointerWrap& p)
 #endif  // USE_RETRO_ACHIEVEMENTS
 }
 
-static bool CheckIfStateLoadIsAllowed(Core::System& system)
+static bool CheckIfStateLoadIsAllowed(Core::System& system, bool at_boot = false)
 {
   if (!Core::IsRunningOrStarting(system))
     return false;
 
-  if (NetPlay::IsNetPlayRunning())
+  // Orca netplay's mid-game join boots every player from the host's state (NetPlayClient::StartGame): only that
+  // boot may load one under NetPlay. Any other NetPlay keeps upstream's refusal.
+  if (NetPlay::IsNetPlayRunning() && !(at_boot && Orca::Netplay::Active()))
   {
     OSD::AddMessage("Loading savestates is disabled in Netplay to prevent desyncs");
     return false;
@@ -373,19 +378,20 @@ static void CompressBufferToFile(std::span<const u8> raw_buffer, File::IOFile& f
   }
 }
 
-static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size)
+static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size,
+                                 bool compress)
 {
   StateExtendedBaseHeader& base_header = extended_header.base_header;
   base_header.header_version = EXTENDED_HEADER_VERSION;
   base_header.compression_type =
-      s_use_compression ? CompressionType::LZ4 : CompressionType::Uncompressed;
+      compress ? CompressionType::LZ4 : CompressionType::Uncompressed;
   base_header.payload_offset = COMPRESSED_DATA_OFFSET;
   base_header.uncompressed_size = uncompressed_size;
 
   // If more fields are added to StateExtendedHeader, set them here.
 }
 
-static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
+static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f, bool compress)
 {
   StateHeader header{};
   SConfig::GetInstance().GetGameID().copy(header.legacy_header.game_id,
@@ -397,7 +403,7 @@ static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
   header.version_header.version_string_length = static_cast<u32>(header.version_string.length());
 
   StateExtendedHeader extended_header{};
-  CreateExtendedHeader(extended_header, uncompressed_size);
+  CreateExtendedHeader(extended_header, uncompressed_size, compress);
 
   f.WriteArray(&header.legacy_header, 1);
   f.WriteArray(&header.version_header, 1);
@@ -431,9 +437,9 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
     return;
   }
 
-  WriteHeadersToFile(buffer.size(), f);
+  WriteHeadersToFile(buffer.size(), f, save_args.compress);
 
-  if (s_use_compression)
+  if (save_args.compress)
     CompressBufferToFile(buffer, f);
   else
     f.WriteBytes(buffer.data(), buffer.size());
@@ -488,7 +494,7 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
   }
 }
 
-static void SaveAsFromCore(Core::System& system, std::string filename)
+static void SaveAsFromCore(Core::System& system, std::string filename, bool compress = s_use_compression)
 {
   // Try with a buffer a bit larger than the previous state.
   // This will often avoid the "Measure" step.
@@ -504,6 +510,7 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
         .buffer = std::move(buffer),
         .filename = std::move(filename),
         .task_lock = GetStateSaveTaskLock(),
+        .compress = compress,
     };
     Core::DisplayMessage("Saving State...", 1000);
     s_compress_and_dump_thread.EmplaceItem(std::move(dump_args));
@@ -514,12 +521,12 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
   }
 }
 
-void SaveAs(Core::System& system, std::string filename)
+void SaveAs(Core::System& system, std::string filename, bool compress)
 {
-  Core::RunOnCPUThread(
-      system, [&system, filename = std::move(filename), lock = GetStateSaveTaskLock()]() mutable {
-        SaveAsFromCore(system, std::move(filename));
-      });
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename), compress,
+                                lock = GetStateSaveTaskLock()]() mutable {
+    SaveAsFromCore(system, std::move(filename), compress);
+  });
 }
 
 static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
@@ -899,6 +906,22 @@ void LoadAs(Core::System& system, std::string filename)
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
     LoadAsFromCore(system, std::move(filename));
   });
+}
+
+void LoadAsAtBoot(Core::System& system, std::string filename)
+{
+  if (!CheckIfStateLoadIsAllowed(system, true))
+    return;
+
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
+    LoadAsFromCore(system, std::move(filename));
+  });
+}
+
+bool SavesDone()
+{
+  std::unique_lock lk{s_state_saves_in_progress, std::try_to_lock};
+  return lk.owns_lock();
 }
 
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
