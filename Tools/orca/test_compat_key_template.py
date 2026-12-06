@@ -78,11 +78,30 @@ class CompatKeyTemplate(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_every_build_key_says_next_gen_dual_core(self):
+        sys_dir = os.path.join(ROOT, "Data", "Sys")
+        release = ck.make_template(ROOT, sys_dir, "0" * 40, "9.9.9", [])
+        staging = ck.make_template(ROOT, sys_dir, "0" * 40, "9.9.9", [], staging=True)
+        self.assertRegex(release["parts"], r"\}thread=1ng\d+\|")
+        self.assertEqual(release, staging)
+
+    def test_older_builds_key_says_the_cpu_thread_setting(self):
+        for fingerprint in ck.THREAD_IS_SETTING:
+            self.assertEqual(ck.thread_value(fingerprint, "SessionDualCore() != 0", "", False), "false")
+            self.assertEqual(ck.thread_value(fingerprint, "SessionDualCore() != 0", "", True), "true")
+            self.assertEqual(ck.thread_value(fingerprint, "false", "", False), "false")
+
+    def test_a_changed_dual_core_default_refuses(self):
+        with open(os.path.join(ROOT, "Source/Core/Core/Orca/Profile.cpp"), encoding="utf-8") as f:
+            profile_cpp = f.read()
+        changed = profile_cpp.replace('GetEnv("YG_DUAL_CORE") != "0"', 'GetEnv("YG_DUAL_CORE") == "1"')
+        self.assertNotEqual(profile_cpp, changed)
+        with self.assertRaises(SystemExit):
+            ck.thread_value(ck.key_code_fingerprint(ROOT), "SessionDualCore() != 0", changed, False)
+
     def test_results_builtin_differs_from_brawl_only_in_ux(self):
         t = ck.make_template(ROOT, os.path.join(ROOT, "Data", "Sys"), "0" * 40, "9.9.9", [])
         games = t["fill"]["ux"]["games"]
-        self.assertEqual(games["brawl-rev2"], 0)
-        self.assertEqual(games["brawl-rev2-results"], 1)
         bf = next(r for r in self.v["real"] if "launcher" not in r["mod"])
         self.assertEqual(bf["mod"]["builtin"], "brawl-rev2")
         results = dict(bf["mod"], builtin="brawl-rev2-results")
@@ -91,8 +110,9 @@ class CompatKeyTemplate(unittest.TestCase):
         engine = t["fill"]["ux"]["engine"]
         self.assertEqual(len(brawl_parts), len(results_parts))
         for a, b in zip(brawl_parts, results_parts):
-            self.assertTrue(a.endswith(f"|ux={engine}"), a)
-            self.assertEqual(a + ".1", b)
+            head, ux = a.rsplit("|ux=", 1)
+            self.assertEqual(ux, f"{engine}.{games['brawl-rev2']}" if games["brawl-rev2"] else str(engine))
+            self.assertEqual(b, f"{head}|ux={engine}.{games['brawl-rev2-results']}")
 
     def test_profile_game_ids_follow_falling_through_cases(self):
         def mod_cpp(cases):

@@ -59,6 +59,7 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
 #include "Core/NetPlayClient.h"  //for NetPlayUI
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -157,14 +158,23 @@ NetPlayServer::NetPlayServer(const u16 port, const bool forward_port, NetPlayUI*
     ENetAddress serverAddr;
     serverAddr.host = ENET_HOST_ANY;
     serverAddr.port = port;
+    // Orca netplay: every player reaches this server through the YouGame room's loopback tunnel
+    // (DolphinNoGUI/Netplay.cpp), so it listens on loopback only and joins no public index.
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+      enet_address_set_host(&serverAddr, "127.0.0.1");
     m_server = enet_host_create(&serverAddr, 10, CHANNEL_COUNT, 0, 0);
     if (m_server != nullptr)
     {
-      m_server->mtu = std::min(m_server->mtu, NetPlay::MAX_ENET_MTU);
+      m_server->mtu = std::min(m_server->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                             NetPlay::MAX_ENET_MTU);
       m_server->intercept = Common::ENet::InterceptCallback;
+      if (orca_netplay)
+        enet_socket_set_option(m_server->socket, ENET_SOCKOPT_SNDBUF, 1 << 22);
     }
 
-    SetupIndex();
+    if (!orca_netplay)
+      SetupIndex();
   }
   if (m_server != nullptr)
   {
@@ -250,6 +260,7 @@ void NetPlayServer::SetupIndex()
 void NetPlayServer::ThreadFunc()
 {
   INFO_LOG_FMT(NETPLAY, "NetPlayServer starting.");
+  const bool orca_netplay = Orca::Netplay::Active();
 
   while (m_do_loop)
   {
@@ -278,6 +289,18 @@ void NetPlayServer::ThreadFunc()
     if (m_traversal_client)
       m_traversal_client->HandleResends();
     net = enet_host_service(m_server, &netEvent, 1000);
+    // Orca netplay only: with ORCA_JOIN_WINDOW set, each peer's reliable window held at Orca::Netplay::JoinWindow(). A
+    // remote's bandwidth-limit message (sent as players connect) puts it back to ENet's 64 KB, so it is set again after
+    // every service. Unset, ENet's own window stands.
+    if (orca_netplay && Orca::Netplay::JoinWindow() != 0)
+    {
+      const u32 window = Orca::Netplay::JoinWindow();
+      for (ENetPeer* peer = m_server->peers; peer < &m_server->peers[m_server->peerCount]; ++peer)
+      {
+        if (peer->state == ENET_PEER_STATE_CONNECTED && peer->windowSize < window)
+          peer->windowSize = window;
+      }
+    }
     while (!m_async_queue.Empty())
     {
       INFO_LOG_FMT(NETPLAY, "Processing async queue event.");
@@ -1830,14 +1853,25 @@ bool NetPlayServer::SyncSaveData(const SaveSyncInfo& sync_info)
 
   m_save_data_synced_players = 0;
 
+  const std::string join_state = std::exchange(m_join_state_path, {});
   {
     sf::Packet pac;
     pac << MessageID::SyncSaveData;
     pac << SyncSaveDataID::Notify;
-    pac << sync_info.save_count;
+    pac << static_cast<u8>(sync_info.save_count + (join_state.empty() ? 0 : 1));
 
     // send this on the chunked data channel to ensure it's sequenced properly
     SendAsyncToClients(std::move(pac), 0, CHUNKED_DATA_CHANNEL);
+  }
+
+  if (!join_state.empty())
+  {
+    sf::Packet pac;
+    pac << MessageID::SyncSaveData;
+    pac << SyncSaveDataID::OrcaJoinState;
+    if (!Orca::Netplay::PackJoinState(join_state, pac))
+      return false;
+    SendChunkedToClients(std::move(pac), 1, "Join state");
   }
 
   if (sync_info.save_count == 0)

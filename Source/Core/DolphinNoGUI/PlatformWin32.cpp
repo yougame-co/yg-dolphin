@@ -6,10 +6,12 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
+#include "Core/Omc/JoinPanel.h"
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/Orca/UX/YgOrb.h"
 #include "Core/System.h"
 
@@ -414,11 +416,19 @@ void PlatformWin32::ProcessEvents()
 {
   POINT point;
   const bool down = (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
-  if (GetCursorPos(&point) && WindowFromPoint(point) == m_hwnd && ScreenToClient(m_hwnd, &point))
+  const bool inside =
+      GetCursorPos(&point) && WindowFromPoint(point) == m_hwnd && ScreenToClient(m_hwnd, &point);
+  if (inside)
     Orca::UX::YgOrb::UpdateControlsPointer(static_cast<float>(point.x), static_cast<float>(point.y),
                                            down);
   else
     Orca::UX::YgOrb::UpdateControlsPointer(-1, -1, down);
+  // An Orca screen that holds the keyboard takes the mouse too (UX/TextEntry.h); Mouse passes
+  // nothing on otherwise.
+  const unsigned buttons = (down ? 1u : 0u) | ((GetKeyState(VK_RBUTTON) & 0x8000) ? 2u : 0u) |
+                           ((GetKeyState(VK_MBUTTON) & 0x8000) ? 4u : 0u);
+  Orca::UX::TextEntry::Mouse(inside ? static_cast<float>(point.x) : -1,
+                             inside ? static_cast<float>(point.y) : -1, buttons);
   MSG msg;
   while (PeekMessage(&msg, m_hwnd, 0, 0, PM_REMOVE))
   {
@@ -435,6 +445,24 @@ void PlatformWin32::ProcessEvents()
   VideoCommon::Presenter::SetSurfaceVisible(visible);
   InputCommon::Shortcuts::Get().SetFocus(IsWindowFocused() && visible);
 }
+
+namespace
+{
+// A mouse button message: logged (which button, which way), and the press handed to an Orca screen
+// that holds the keyboard, so a click between two polls still lands.
+void MouseButtonMessage(UINT msg, WPARAM wParam, LPARAM lParam)
+{
+  const int button = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 0 :
+                     msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 1 :
+                                                                    2;
+  const bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
+  Orca::UX::TextEntry::LogMouseButton(button, down);
+  const unsigned buttons = ((wParam & MK_LBUTTON) ? 1u : 0u) | ((wParam & MK_RBUTTON) ? 2u : 0u) |
+                           ((wParam & MK_MBUTTON) ? 4u : 0u);
+  Orca::UX::TextEntry::Mouse(static_cast<float>(GET_X_LPARAM(lParam)),
+                             static_cast<float>(GET_Y_LPARAM(lParam)), buttons);
+}
+}  // namespace
 
 LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wParam,
                                const LPARAM lParam)
@@ -467,6 +495,15 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     platform->m_shift_down = held(VK_LSHIFT, VK_RSHIFT);
     platform->m_control_down = held(VK_LCONTROL, VK_RCONTROL);
     platform->m_alt_down = held(VK_LMENU, VK_RMENU);
+    // An Orca screen takes typing: its keys go there, and no shortcut, Orca key or game sees a
+    // press (the input gate is closed too). Releases pass, so nothing stays held. Alt combinations
+    // still reach Windows (Alt+F4).
+    if (Orca::UX::TextEntry::Swallows(Orca::UX::TextEntry::Capturing(), !down))
+    {
+      Orca::UX::TextEntry::Press(Orca::UX::TextEntry::KeyFromWin32(static_cast<unsigned>(wParam)),
+                                 platform->m_shift_down);
+      return msg == WM_SYSKEYDOWN ? DefWindowProc(hwnd, msg, wParam, lParam) : 0;
+    }
     auto& shortcuts = InputCommon::Shortcuts::Get();
     shortcuts.SetFocus(platform->IsWindowFocused());
     const unsigned mods = (platform->m_shift_down ? InputCommon::Shortcuts::Shift : 0u) |
@@ -502,6 +539,14 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     }
   }
   break;
+
+  case WM_CHAR:
+    if (Orca::UX::TextEntry::Swallows(Orca::UX::TextEntry::Capturing(), false))
+    {
+      Orca::UX::TextEntry::TypeUtf16(static_cast<unsigned>(wParam));
+      return 0;
+    }
+    break;
 
   case WM_SIZE:
   {
@@ -545,7 +590,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     }
     else if (wParam == VK_ESCAPE)
     {
-      platform->RequestShutdown();
+      if (!Omc::JoinPanel::Reopen())
+        platform->RequestShutdown();
     }
     break;
 
@@ -621,13 +667,18 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
   // (UX/YgOrb.h) is reported as "orca orb". No CS_DBLCLKS, so a double click arrives as two
   // presses.
   case WM_LBUTTONUP:
-    Orca::UX::YgOrb::UpdateControlsPointer(static_cast<float>(GET_X_LPARAM(lParam)),
-                                           static_cast<float>(GET_Y_LPARAM(lParam)), false);
+  case WM_RBUTTONUP:
+  case WM_MBUTTONUP:
+    MouseButtonMessage(msg, wParam, lParam);
+    if (msg == WM_LBUTTONUP)
+      Orca::UX::YgOrb::UpdateControlsPointer(static_cast<float>(GET_X_LPARAM(lParam)),
+                                             static_cast<float>(GET_Y_LPARAM(lParam)), false);
     return DefWindowProc(hwnd, msg, wParam, lParam);
 
   case WM_LBUTTONDOWN:
   case WM_RBUTTONDOWN:
   case WM_MBUTTONDOWN:
+    MouseButtonMessage(msg, wParam, lParam);
     if (msg == WM_LBUTTONDOWN)
       Orca::UX::YgOrb::UpdateControlsPointer(static_cast<float>(GET_X_LPARAM(lParam)),
                                              static_cast<float>(GET_Y_LPARAM(lParam)), true);

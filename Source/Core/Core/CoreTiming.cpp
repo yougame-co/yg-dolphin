@@ -136,6 +136,8 @@ void CoreTimingManager::Shutdown()
   UnregisterAllEvents();
   CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
   m_frame_hook.reset();
+  m_early_poll = {};
+  m_early_due.reset();
 }
 
 void CoreTimingManager::RefreshConfig()
@@ -435,6 +437,22 @@ TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
   return CalculateTargetHostTimeInternal(target_cycle);
 }
 
+void CoreTimingManager::SleepSlice(TimePoint time)
+{
+  // The precision timer spins at the end of every sleep, so only the last one uses it.
+  constexpr std::chrono::milliseconds PRECISE{2};
+  const TimePoint now = Clock::now();
+  if (time - now <= PRECISE)
+  {
+    SleepUntil(time);
+    return;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const DT slept = Clock::now() - now;
+  m_system.GetPerfMetrics().CountThrottleSleep(slept);
+  Orca::Perf::AddSleep(slept);
+}
+
 void CoreTimingManager::SleepUntil(TimePoint time_point)
 {
   const bool use_precision_timer = m_use_precision_timer.load(std::memory_order_relaxed);
@@ -486,7 +504,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
         target_cycle, m_system.GetSystemTimers().GetTicksPerSecond());
   }};
 
-  if (IsSpeedUnlimited())
+  // Orca: a frame the game holds (a scene load) runs unthrottled past its first three video frames.
+  if (IsSpeedUnlimited() || Rollback::FrameHeld(target_cycle))
   {
     ResetThrottle(target_cycle);
     m_throttle_disable_vi_int = false;
@@ -520,6 +539,30 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   }
 
   UpdateVISkip(time, target_time);
+
+  if (m_early_poll && m_early_owner.expired())
+  {
+    m_early_poll = {};
+    m_early_due.reset();
+  }
+  if (m_early_due)
+  {
+    m_early_due = std::max(*m_early_due, target_time);
+    return;
+  }
+  if (m_early_poll)
+  {
+    while (Clock::now() < target_time)
+    {
+      if (m_early_poll())
+      {
+        m_early_due = target_time;
+        return;
+      }
+      SleepSlice(target_time);
+    }
+    return;
+  }
 
   SleepUntil(target_time);
 }

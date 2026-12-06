@@ -51,6 +51,10 @@ std::string DescribeWord(u32 physical_address, const std::vector<View>& views);
 // changed since they were compiled, the last exceptions taken, and the scene. Reads only.
 void DumpOnce(Core::System& system, u32 effective_address, bool write);
 
+// Whether this is the first invalid read (or write) by the instruction at `pc`. CPU thread only.
+// Never allocates or throws: it runs under JIT code. Once its table is full, nothing is first.
+bool FirstAt(u32 pc, bool write);
+
 // Guest RAM as plain host bytes, so the crash path reads it without the MMU (which could panic
 // again). Effective addresses use the OS's default BATs: 0x80000000 and 0xC0000000 map MEM1,
 // 0x90000000 and 0xD0000000 map MEM2 (physical 0x10000000).

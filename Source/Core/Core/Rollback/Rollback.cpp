@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 
@@ -29,6 +31,9 @@
 #include "Core/HW/VideoInterface.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Omc/Hooks.h"
+#include "Core/Omc/LocalPad.h"
+#include "Core/Omc/SecondSeat.h"
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/JitWarm.h"
 #include "Core/Orca/Perf.h"
@@ -40,6 +45,7 @@
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Controllers.h"
 #include "Core/Orca/UX/OverlayKey.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -72,6 +78,17 @@ std::chrono::steady_clock::time_point s_frame_start_wall{};
 double s_frame_held_ms = 0;
 int s_frame_held_frames = 0;
 double s_frame_held_carry = 0;
+// FrameHeld: the emulated tick past which the frame now running counts as held, 0 if none.
+std::atomic<s64> s_hold_after_ticks{0};
+
+bool HoldUnthrottleOn()
+{
+  static const bool on = [] {
+    const char* v = std::getenv("ORCA_HOLD_UNTHROTTLE");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
 
 // The emulated length of the frame that just ended, past one video frame, if it was shown.
 void TimeEndedFrame(Core::System& system)
@@ -98,42 +115,62 @@ constexpr u32 MEM2_VIRTUAL = 0x90000000u;
 // Effective to physical for MEM1/MEM2 and their uncached mirrors (0x8/0xC -> 0x0, 0x9/0xD -> 0x1).
 constexpr u32 PHYSICAL_MASK = 0x1FFFFFFFu;
 
-// Copies saved RAM back one page at a time, skipping pages that already match. Only changed pages
-// have their JIT blocks invalidated; clearing the whole JIT (as a normal state load does) would
-// recompile the hot code after every rollback. Changed pages are collected by physical address.
-void RestoreRam(Core::System& system, u8* live, const std::vector<u8>& saved, u32 virtual_base,
-                std::unordered_set<u32>* changed_pages)
+// Copies saved RAM back one page at a time, skipping pages that already match, and collects the
+// changed pages by physical address. `code` sees each one before it is overwritten.
+void RestoreRam(u8* live, const std::vector<u8>& saved, u32 physical_base, CodeKeepCheck* code,
+                std::vector<u32>* changed)
 {
-  auto& jit = system.GetJitInterface();
   const std::size_t size = saved.size();
   for (std::size_t offset = 0; offset < size; offset += RESTORE_PAGE)
   {
     const std::size_t length = std::min(RESTORE_PAGE, size - offset);
     if (std::memcmp(live + offset, saved.data() + offset, length) == 0)
       continue;
+    const u32 physical = physical_base + static_cast<u32>(offset);
+    code->Compare(physical, live + offset, saved.data() + offset, static_cast<u32>(length));
     std::memcpy(live + offset, saved.data() + offset, length);
-    const u32 address = virtual_base + static_cast<u32>(offset);
-    jit.InvalidateICache(address, static_cast<u32>(length), true);
-    changed_pages->insert(address & PHYSICAL_MASK);
+    changed->push_back(physical);
   }
 }
 
 // The JIT also remembers per-instruction facts (GPU FIFO writes, paired quantization, no
 // speculative constants). A restored page may hold different instructions, so forget its entries.
 // Done here in bulk because the JIT's own per-word invalidation is too slow for thousands of pages.
-void ForgetLearnedJitAddresses(Core::System& system, const std::unordered_set<u32>& changed_pages)
+void ForgetLearnedJitAddresses(Core::System& system, const std::vector<u32>& changed_pages)
 {
   // JitInterface only holds a JitBase (null for the interpreter). static_cast because MSVC builds
   // have RTTI off.
   auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore());
   if (!jit || changed_pages.empty())
     return;
-  const auto in_changed_page = [&changed_pages](u32 address) {
-    return changed_pages.contains(address & PHYSICAL_MASK & ~static_cast<u32>(RESTORE_PAGE - 1));
+  const std::unordered_set<u32> pages(changed_pages.begin(), changed_pages.end());
+  const auto in_changed_page = [&pages](u32 address) {
+    return pages.contains(address & PHYSICAL_MASK & ~static_cast<u32>(RESTORE_PAGE - 1));
   };
-  std::erase_if(jit->js.fifoWriteAddresses, in_changed_page);
-  std::erase_if(jit->js.pairedQuantizeAddresses, in_changed_page);
-  std::erase_if(jit->js.noSpeculativeConstantsAddresses, in_changed_page);
+  const std::size_t forgotten = std::erase_if(jit->js.fifoWriteAddresses, in_changed_page) +
+                                std::erase_if(jit->js.pairedQuantizeAddresses, in_changed_page) +
+                                std::erase_if(jit->js.noSpeculativeConstantsAddresses,
+                                              in_changed_page);
+  if (forgotten != 0)
+    JitBaseBlockCache::NoteCodeChanged();
+}
+
+// YG_KEEPJIT (Rollback.h CodeKeepCheck): 0 = the old rule, 2 = keep all or nothing, else the
+// default rule. It changes only what this machine recompiles, never what the game computes.
+enum class KeepRule
+{
+  Old,
+  AllOrNothing,
+  AllButChangedCode,
+};
+KeepRule KeepCodeRule()
+{
+  static const KeepRule rule = [] {
+    const char* value = std::getenv("YG_KEEPJIT");
+    const std::string_view v = value ? value : "";
+    return v == "0" ? KeepRule::Old : v == "2" ? KeepRule::AllOrNothing : KeepRule::AllButChangedCode;
+  }();
+  return rule;
 }
 
 // The NAND file system, which is always the host backend. Its journal undoes NAND writes.
@@ -144,12 +181,51 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
 }
 }  // namespace
 
-u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2)
+void CodeKeepCheck::Compare(u32 physical, const u8* live, const u8* saved, u32 length)
+{
+  if (!m_possible)
+    return;
+  constexpr u32 LINE = 32;
+  for (u32 line = 0; line < length; line += LINE)
+  {
+    const u32 line_length = std::min(LINE, length - line);
+    if (std::memcmp(live + line, saved + line, line_length) == 0)
+      continue;
+    // Most changed lines hold no code at all; one query rules a whole line out.
+    if (!m_jit.HasCompiledCode(physical + line, line_length))
+      continue;
+    for (u32 word = line; word < line + line_length; word += 4)
+    {
+      if (std::memcmp(live + word, saved + word, 4) != 0 &&
+          m_jit.HasCompiledCode(physical + word, 4))
+      {
+        m_changed_code.push_back(physical + word);
+      }
+    }
+  }
+}
+
+u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2, std::vector<u16>* blocks)
 {
   XXH3_state_t* const state = XXH3_createState();
   XXH3_64bits_reset(state);
-  XXH3_64bits_update(state, mem1.data(), mem1.size());
-  XXH3_64bits_update(state, mem2.data(), mem2.size());
+  if (blocks)
+    blocks->clear();
+  for (const std::span<const u8> area : {mem1, mem2})
+  {
+    if (!blocks)
+    {
+      XXH3_64bits_update(state, area.data(), area.size());
+      continue;
+    }
+    // Block by block while each is in cache; the digest is the same as one update.
+    for (std::size_t at = 0; at < area.size(); at += RAM_BLOCK_SIZE)
+    {
+      const std::size_t size = std::min(RAM_BLOCK_SIZE, area.size() - at);
+      XXH3_64bits_update(state, area.data() + at, size);
+      blocks->push_back(static_cast<u16>(XXH3_64bits(area.data() + at, size)));
+    }
+  }
   const u64 hash = XXH3_64bits_digest(state);
   XXH3_freeState(state);
   return hash;
@@ -160,6 +236,18 @@ bool InSnapshotDoState()
   return s_in_snapshot.load(std::memory_order_relaxed);
 }
 
+s64 HoldTicks(double refresh_rate, s64 ticks_per_second)
+{
+  const double rate = refresh_rate > 0 ? refresh_rate : 59.94;
+  return static_cast<s64>(3 * static_cast<double>(ticks_per_second) / rate);
+}
+
+bool FrameHeld(s64 ticks)
+{
+  const s64 after = s_hold_after_ticks.load(std::memory_order_relaxed);
+  return after != 0 && ticks > after;
+}
+
 bool IsResimulating()
 {
   return s_resimulating.load(std::memory_order_relaxed);
@@ -167,7 +255,14 @@ bool IsResimulating()
 
 void SetResimulating(bool resimulating)
 {
-  s_resimulating.store(resimulating, std::memory_order_relaxed);
+  const bool was = s_resimulating.exchange(resimulating, std::memory_order_relaxed);
+  if (was == resimulating || !Diag::SnapTime())
+    return;
+  static u64 s_compiled_before = 0;
+  if (resimulating)
+    s_compiled_before = JitBaseBlockCache::BlocksCompiled();
+  else
+    Diag::AddRerunCompiles(JitBaseBlockCache::BlocksCompiled() - s_compiled_before);
 }
 
 SnapshotScope::SnapshotScope()
@@ -262,6 +357,10 @@ void SnapshotRing::Reset(Core::System& system)
   Cow::Disarm(this);
   m_cow.reset();
   m_next = 0;
+  // A worker checksum still running is abandoned with the snapshots; a later session's frame of
+  // the same number must not take its result.
+  m_checksum_cow_id = 0;
+  m_checksum_frame = -1;
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
     nand->JournalStop();
 }
@@ -288,7 +387,10 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   const auto t0 = std::chrono::steady_clock::now();
   {
     SnapshotScope scope;
+    VideoCommon_SetStreamSnapshotSlot(slot);
+    slot->stream = VideoCommon_IsStreamSnapshot();
     slot->state_size = State::SaveToBufferForRollback(system, slot->state);
+    VideoCommon_SetStreamSnapshotSlot(nullptr);
   }
   const auto t1 = std::chrono::steady_clock::now();
   const auto ms = [](auto from, auto to) {
@@ -318,6 +420,7 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   }
   slot->l1_cache.assign(memory.GetL1Cache(), memory.GetL1Cache() + memory.GetL1CacheSize());
   slot->frame = frame;
+  slot->jit_generation = JitInterface::CodeGeneration();
 
   // NAND changes older than the oldest snapshot can never be undone, so trim them.
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
@@ -354,42 +457,80 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   // load writes no RAM in a session, since EFB copies stay on the GPU.
   const auto start = std::chrono::steady_clock::now();
   auto& memory = system.GetMemory();
-  std::unordered_set<u32> changed_pages;
+  auto& jit = system.GetJitInterface();
+  // Compiled code survives the load unless the JIT lost something since the snapshot; then only
+  // blocks over restored words that differ go (CodeKeepCheck, Rollback.h).
+  const KeepRule rule = KeepCodeRule();
+  CodeKeepCheck code(jit, rule != KeepRule::Old && slot->jit_generation != 0 &&
+                              slot->jit_generation == JitInterface::CodeGeneration());
+  std::vector<u32> changed_blocks;  // 4 KB, by physical address
   if (slot->cow_id != 0)
   {
     // The undo logs of this snapshot and every newer one list exactly the pages written since.
-    std::vector<u32> changed_blocks;
-    if (!Cow::Restore(slot->cow_id, [&changed_blocks](u32 physical, u32 length) {
-          for (u32 offset = 0; offset < length; offset += static_cast<u32>(RESTORE_PAGE))
-            changed_blocks.push_back(physical + offset);
-        }))
+    if (!Cow::Restore(
+            slot->cow_id,
+            [&](u32 physical, u32 length, const u8* live, const u8* saved) {
+              code.Compare(physical, live, saved, length);
+              const u32 block = physical & ~static_cast<u32>(RESTORE_PAGE - 1);
+              if (changed_blocks.empty() || changed_blocks.back() != block)
+                changed_blocks.push_back(block);
+            },
+            [&] {
+              std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
+            }))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
       return false;
     }
-    // MEM1 is at 0x80000000 and MEM2 at 0x90000000: both are physical | 0x80000000.
-    auto& jit = system.GetJitInterface();
-    for (const u32 physical : changed_blocks)
-    {
-      jit.InvalidateICache(physical | MEM1_VIRTUAL, static_cast<u32>(RESTORE_PAGE), true);
-      changed_pages.insert(physical);
-    }
+    // Granules of one page can come in more than one run.
+    std::sort(changed_blocks.begin(), changed_blocks.end());
+    changed_blocks.erase(std::unique(changed_blocks.begin(), changed_blocks.end()),
+                         changed_blocks.end());
   }
   else
   {
-    RestoreRam(system, memory.GetRAM(), slot->mem1, MEM1_VIRTUAL, &changed_pages);
+    RestoreRam(memory.GetRAM(), slot->mem1, MEM1_VIRTUAL & PHYSICAL_MASK, &code, &changed_blocks);
     if (memory.GetEXRAM() && !slot->mem2.empty())
-      RestoreRam(system, memory.GetEXRAM(), slot->mem2, MEM2_VIRTUAL, &changed_pages);
+    {
+      RestoreRam(memory.GetEXRAM(), slot->mem2, MEM2_VIRTUAL & PHYSICAL_MASK, &code,
+                 &changed_blocks);
+    }
+    std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
   }
-  std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
-  ForgetLearnedJitAddresses(system, changed_pages);
+  CodeKept kept;
+  if (code.KeepAll())
+    kept = CodeKept::All;
+  else if (code.Possible())
+    kept = rule == KeepRule::AllButChangedCode ? CodeKept::AllButCode : CodeKept::CodeChanged;
+  else if (rule == KeepRule::Old || slot->jit_generation == 0)
+    kept = CodeKept::Unknown;
+  else
+    kept = CodeKept::NotSince;
+  const std::size_t blocks_before = jit.GetBlockCount();
+  // MEM1 is at 0x80000000 and MEM2 at 0x90000000: both are physical | 0x80000000.
+  if (kept == CodeKept::AllButCode)
+  {
+    // Forced: the facts stay, being the snapshot's.
+    for (const u32 physical : code.ChangedCode())
+      jit.InvalidateICache(physical | MEM1_VIRTUAL, 4, true);
+  }
+  else if (kept != CodeKept::All)
+  {
+    for (const u32 physical : changed_blocks)
+      jit.InvalidateICache(physical | MEM1_VIRTUAL, static_cast<u32>(RESTORE_PAGE), true);
+    ForgetLearnedJitAddresses(system, changed_blocks);
+  }
+  const std::size_t blocks_dropped = blocks_before - jit.GetBlockCount();
 
   bool ok;
   {
     SnapshotScope scope;
     VideoCommon_SetSnapshotRedisplays(redisplay);
+    // A keyframe or machine image is a full state even in next-gen dual core.
+    VideoCommon_SetStreamSnapshotSlot(slot->stream ? slot : nullptr);
     ok = State::LoadFromBufferForRollback(
         system, std::span<u8>(slot->state.data(), slot->state_size));
+    VideoCommon_SetStreamSnapshotSlot(nullptr);
     VideoCommon_SetSnapshotRedisplays(false);
   }
   if (!ok)
@@ -404,6 +545,10 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
     return false;
   }
 
+  // The JIT now matches this snapshot as a fresh save would see it: what it dropped above is
+  // accounted for, so the next load of this frame compares against now.
+  slot->jit_generation = JitInterface::CodeGeneration();
+
   // Later frames are about to be re-run and re-saved, so drop their snapshots.
   for (Slot& other : m_slots)
   {
@@ -415,7 +560,7 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   {
     Diag::AddRingLoad(
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-        changed_pages.size());
+        changed_blocks.size(), kept, blocks_dropped);
   }
   return true;
 }
@@ -472,19 +617,51 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
   slot->l1_cache = std::move(image.l1_cache);
   slot->frame = frame;
   slot->nand_journal_mark = 0;
+  // Capture writes a full state.
+  slot->stream = false;
+  slot->jit_generation = 0;  // not this machine's own past: never keep code on its first load
   // A joining machine has nothing on screen yet, so show the keyframe's frame.
   return LoadSlot(system, frame, true);
 }
 
-std::optional<u64> SnapshotRing::RamChecksum(s64 frame) const
+std::optional<u64> SnapshotRing::RamChecksum(s64 frame, std::vector<u16>* blocks) const
 {
   const Slot* slot = Find(frame);
   if (!slot || slot->state_size == 0)
     return std::nullopt;
   // Copy-on-write snapshots keep no full copy: rebuild RAM from live RAM plus the undo logs.
   if (slot->cow_id != 0)
-    return Cow::Checksum(slot->cow_id);
-  return Rollback::RamChecksum(slot->mem1, slot->mem2);
+    return Cow::Checksum(slot->cow_id, blocks);
+  return Rollback::RamChecksum(slot->mem1, slot->mem2, blocks);
+}
+
+std::optional<u64> SnapshotRing::RamChecksumAsync(s64 frame, std::vector<u16>* blocks)
+{
+  if (m_checksum_cow_id != 0)
+  {
+    Cow::ChecksumResult result;
+    const Cow::ChecksumProgress progress = Cow::TakeChecksum(m_checksum_cow_id, &result);
+    if (progress == Cow::ChecksumProgress::Running)
+      return std::nullopt;
+    const s64 hashed = m_checksum_frame;
+    m_checksum_cow_id = 0;
+    m_checksum_frame = -1;
+    if (progress == Cow::ChecksumProgress::Done && hashed == frame)
+    {
+      if (blocks)
+        *blocks = std::move(result.blocks);
+      return result.hash;
+    }
+    // Abandoned, or another frame's: start over for this one.
+  }
+  const Slot* slot = Find(frame);
+  if (!slot || slot->state_size == 0)
+    return std::nullopt;
+  if (slot->cow_id == 0 || !Cow::StartChecksum(slot->cow_id))
+    return RamChecksum(frame, blocks);
+  m_checksum_cow_id = slot->cow_id;
+  m_checksum_frame = frame;
+  return std::nullopt;
 }
 
 std::span<const u8> SnapshotRing::LastState() const
@@ -506,6 +683,15 @@ std::optional<GCPadStatus> RawInputOverride(int port)
     return session_port->Pad(port);
   if (auto pad = Harness::InputOverride(port))
     return pad;
+  // A contract match has its own pads; its menus are this player's.
+  if (port == 0 && Omc::Hooks::Enabled())
+    return Omc::MenuPad();
+  // Its select screen takes a second player, who is on another machine.
+  if (port == Omc::SecondSeat::PORT)
+  {
+    if (const auto pad = Omc::SecondSeat::Pad())
+      return pad;
+  }
   // In a session, local controllers never reach the game, even during boot before the session
   // supplies pads: the game would latch a host pad's status (its origin, say) and desync later.
   if (Orca::SessionActive())
@@ -586,6 +772,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   {
     InputGate::Clear();
     s_frame_start_ticks = 0;
+    s_hold_after_ticks.store(0, std::memory_order_relaxed);
     s_frame_held_carry = 0;
     return;
   }
@@ -651,6 +838,10 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
             *from_app, first_run, live || InputCommon::VirtualPadOnly()));
       if (!lead)
         return Orca::Net::EncodePad(Orca::UX::NeutralPad());
+      // A screen holding the keyboard: Dolphin's own pad (keyboard devices included) is neutral
+      // too, from its first frame, before the input gate next moves.
+      if (Orca::UX::TextEntry::Capturing())
+        return Orca::Net::EncodePad(filter(Orca::UX::NeutralPad(), first_run, false));
       g_controller_interface.SetCurrentInputChannel(ciface::InputChannel::SerialInterface);
       g_controller_interface.UpdateInput();
       const GCPadStatus pad = Pad::GetStatus(0);
@@ -688,6 +879,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
 
   Harness::OnFrameBoundary(guard);
+  Omc::Hooks::FrameBoundary(guard);
 
   // Compute the input gate's masks for the next frame from current RAM, after any snapshot load,
   // on every pass. Must precede the relatch below. See ORCA.md, "Input gate".
@@ -723,5 +915,15 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     Orca::Activity::OnBoundary(!IsResimulating());
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();
   s_frame_start_wall = std::chrono::steady_clock::now();
+  // A re-run is unthrottled already; a first run past three video frames is the game holding it.
+  s64 hold_after = 0;
+  if (s_frame_shown && Orca::SessionActive() && HoldUnthrottleOn())
+  {
+    auto& system = guard.GetSystem();
+    hold_after = static_cast<s64>(s_frame_start_ticks) +
+                 HoldTicks(system.GetVideoInterface().GetTargetRefreshRate(),
+                           system.GetSystemTimers().GetTicksPerSecond());
+  }
+  s_hold_after_ticks.store(hold_after, std::memory_order_relaxed);
 }
 }  // namespace Rollback

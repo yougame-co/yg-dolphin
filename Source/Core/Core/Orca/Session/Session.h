@@ -6,10 +6,12 @@
 #include <algorithm>
 
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -46,6 +48,12 @@ constexpr int MAX_PADS_IN_PACKET = 64;
 constexpr int MAX_FRAMES_AHEAD = 240;
 // Drop-in history frames per packet (senders send half, so two coalesced packets still fit).
 constexpr int MAX_HISTORY_IN_PACKET = 512;
+// A block map in a packet (Packet::desync_map): at most this many blocks (Wii RAM, 88 MiB, is 1408
+// blocks of 64 KiB).
+constexpr int MAX_DESYNC_BLOCKS = 2048;
+// After a desync, how long to keep playing while the others' block maps come
+// (Session::BeginDesync), in ms.
+constexpr double DESYNC_MAP_WAIT_MS = 1000;
 // Most predicted frames between two snapshots (Config::snapshot_every). A rollback may load a
 // snapshot up to MAX_SNAPSHOT_EVERY - 1 frames before the first wrong frame and re-run from there.
 constexpr int MAX_SNAPSHOT_EVERY = 4;
@@ -79,8 +87,19 @@ public:
   // A hash of the saved state at the start of `frame`, for desync detection (nullopt if not saved).
   // Only asked every Config::checksum_every frames; it may be computed at Save time.
   virtual std::optional<u64> SnapshotChecksum(int frame) = 0;
+  // The block map of the state whose SnapshotChecksum(frame) was asked: per fixed-size block of the
+  // checksummed RAM, a short hash, the same on every machine with the same RAM (empty: none kept).
+  // After a desync both players swap theirs, so each can log which blocks differ.
+  virtual std::vector<u16> BlockMap(int frame) const { return {}; }
+  // The host's CPU for a desync's log line: model name and whether AVX-512 is on (empty: unknown).
+  virtual std::string HostCpu() const { return {}; }
   // After a stall: restart frame pacing from now, so the emulator doesn't race to make up the time.
   virtual void ResetPacing() = 0;
+  // Test only (Config::fine_time_sync): each of the next `frames` frames that runs for the first
+  // time takes `per_frame` longer in wall time, so a lead under one frame is given back without a
+  // visible hitch. Pacing only: nothing the game computes changes. A new call replaces what is
+  // left of the last one, and ResetPacing drops it.
+  virtual void StretchPacing(std::chrono::microseconds per_frame, int frames) {}
   // What one Save costs on this machine, smoothed, in ms (0: not measured). Picks
   // Config::snapshot_every: a full RAM copy is cheap on some machines and costly on others, where
   // it also evicts the cache the next frame needs.
@@ -151,6 +170,9 @@ struct Packet
   std::optional<int> rtt;
   std::optional<int> checksum_frame;
   u64 checksum = 0;
+  // After a desync at desync_frame: the sender's Game::BlockMap of that frame. Relay only, once.
+  std::optional<int> desync_frame;
+  std::vector<u16> desync_map;
 
   // Drop-in (see SeatPlan): which seats are plugged in when. Only the host's roster counts.
   std::optional<std::array<SeatPlan, MAX_SEATS>> roster;
@@ -214,8 +236,15 @@ struct Config
   int frame_rate = 60;
   // Request a one-frame wait (StepKind::Wait) while this player runs ahead of the others.
   bool time_sync = true;
+  // Test only: while the averaged balance is between FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD frames
+  // (Session.cpp), this player stretches its next window's frames slightly (Game::StretchPacing)
+  // instead of doing nothing. Needs time_sync.
+  bool fine_time_sync = false;
   // Deepest rollback allowed; beyond it the session stalls until inputs arrive.
   int max_rollback = 7;
+  // The widest max_rollback any player in the session can have (0: this player's). The host plugs
+  // and unplugs controllers at frames no player can have run yet, so it counts with this one.
+  int widest_rollback = 0;
   // Players exchange a state checksum every this many confirmed frames (a full RAM hash costs a few
   // ms, so not every frame).
   int checksum_every = 60;
@@ -226,6 +255,9 @@ struct Config
   // always saved. A rollback loads the newest snapshot at or before the first wrong frame, trading
   // up to k - 1 extra re-run frames for k times fewer snapshots.
   int snapshot_every = 0;
+  // Test only: also save a confirmed frame once it is this many frames past the newest snapshot (0:
+  // never). Keeps the always-saved checksum frames' snapshots small when nothing is predicted.
+  int confirmed_snapshot_every = 0;
 
   // Drop-in play. Defaults: every seat below `seats` plugged in and live from frame 0 (a match both
   // players start together), with nothing logged.
@@ -291,6 +323,10 @@ struct Stats
   // Time-sync waits, and the last averaged (our lead - their lead) / 2, in frames.
   int waits = 0;
   double frame_advantage = 0;
+  // Time-sync windows decided, and the stretch per frame the last one asked for, in us (0: none;
+  // Config::fine_time_sync).
+  int sync_windows = 0;
+  int stretch_us = 0;
   // Slow frames this machine reported (OnLocalHitch), and the most any other player reported.
   int hitches = 0;
   int peer_hitches = 0;
@@ -333,6 +369,13 @@ public:
   // to adaptive starts over from what the link needs.
   void SetFixedDelay(std::optional<int> frames);
   std::optional<int> FixedDelay() const { return m_fixed_delay; }
+  // The rollback window (Config::max_rollback). It may grow mid-match (the link turned out slower
+  // than the delay covers), never shrink: frames already run past the old limit stay reachable.
+  // Local only, like the delay: the game must keep snapshots for the larger window.
+  int MaxRollback() const { return m_config.max_rollback; }
+  // The widest window any player can have (Config::widest_rollback).
+  int WidestRollback() const { return std::max(m_config.max_rollback, m_config.widest_rollback); }
+  void RaiseMaxRollback(int frames);
   // This machine just had a slow frame (a disc read, a shader compile: over two frame periods
   // outside the session's own stalls and waits). Only the emulator can tell, since the session has
   // no wall clock; peers hear of it and exclude the stalls it caused from the delay.
@@ -414,6 +457,9 @@ public:
   // The error was another player's doing (a packet or a host roster no honest Orca sends), not
   // this machine's: this player can play on, and the match it was in doesn't count.
   bool ErrorFromPeer() const { return m_error_from_peer; }
+  // After a desync whose block maps were swapped: the blocks (indexes into Game::BlockMap) that
+  // differ from the first other player's map that came. Empty otherwise.
+  const std::vector<int>& DesyncBlocks() const { return m_desync_blocks; }
   // Whether `seat`'s inputs keep coming late against its own frame (a player holding them back):
   // this machine then runs fewer frames on guesses for it.
   bool LateSeat(int seat) const;
@@ -423,6 +469,17 @@ public:
   const Stats& GetStats() const { return m_stats; }
   int CurrentFrame() const { return m_frame; }
   bool Resimulating() const { return m_resim_until >= 0; }
+  // Rollback in a frame's spare time. PollEarly reads the packets that are in and says whether a
+  // frame that ran used a wrong guess; call it between boundaries, or at one whose frame isn't due
+  // yet. EarlyRollback starts that rollback at such a boundary, before its input is sampled:
+  // OnBoundary samples it once the re-run has caught up.
+  bool PollEarly();
+  Step EarlyRollback();
+  // Frames back to the earliest one that ran with a wrong guess. Only after PollEarly said yes.
+  int WrongFrames() const { return m_frame - m_dirty; }
+  bool CaughtUp(int completed_frame) const { return completed_frame >= m_frame - 1; }
+  // Expires with the session.
+  std::weak_ptr<void> Alive() const { return m_alive; }
   // Rollback can return from a boundary while its original input stall is still ongoing.
   bool InputStalled() const { return m_stalling && m_stall_ended_ms < 0; }
   std::vector<int> MissingInputSeats() const;
@@ -448,6 +505,12 @@ private:
   bool ApplyGroups(const Packet& packet);
   void AddCoPads(Packet* packet) const;
   void AddPeerChecksum(int seat, const Packet& packet);
+  void AddPeerDesyncMap(int seat, const Packet& packet);
+  // A desync at `frame`: with a local block map, send it and keep playing until a peer's map comes
+  // or DESYNC_MAP_WAIT_MS pass, then fail with the differing blocks; without one, fail now.
+  void BeginDesync(int frame, std::string error);
+  // With now, ends it with whatever maps came (the line closed).
+  void FinishDesync(bool now = false);
   void SendPacket();
   Pads PadsFor(int frame);
   bool NeedsSnapshot(int frame) const;
@@ -456,6 +519,8 @@ private:
   void UpdateLateness();
   void ResetLateness(int seat);
   Step Fail(std::string error);
+  // Loads the newest snapshot at or before the earliest wrong frame and starts the re-run.
+  Step RollbackNow();
   // Fail, for what another player sent (ErrorFromPeer).
   Step FailPeer(std::string error);
   bool SaveOnce(int frame);
@@ -497,6 +562,9 @@ private:
   int m_frame = 0;
   // While re-running: the last frame of the re-run (the newest frame run before it).
   int m_resim_until = -1;
+  // An early rollback is under way: the next boundary's local input isn't sampled yet.
+  bool m_unsampled = false;
+  std::shared_ptr<void> m_alive = std::make_shared<char>();
   // Earliest frame that ran with a wrong guess (INT_MAX: none).
   int m_dirty;
 
@@ -525,6 +593,17 @@ private:
   std::map<std::pair<int, int>, u64> m_peer_checksums;
   int m_last_checksum_frame = 0;
   std::optional<int> m_pending_checksum;
+  // A desync whose block maps are being swapped (BeginDesync): its frame, the error it will end
+  // with, this machine's map, when to give up on the others' maps (Game::NowMs), and whether ours
+  // still has to go out.
+  std::optional<int> m_desync_frame;
+  std::string m_desync_error;
+  std::vector<u16> m_desync_map;
+  double m_desync_deadline_ms = 0;
+  bool m_desync_map_pending = false;
+  // Each other seat's latest map: (frame, map).
+  std::map<int, std::pair<int, std::vector<u16>>> m_peer_desync_maps;
+  std::vector<int> m_desync_blocks;
   int m_last_sent_newest = -1;
   bool m_stalling = false;
   // The frame last saved since the last load (-1: none), so a repeated boundary on a stalled or

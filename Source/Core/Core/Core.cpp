@@ -70,6 +70,7 @@
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Branding.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -356,7 +357,7 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
 
   if (savestate_path)
   {
-    ::State::LoadAs(system, *savestate_path);
+    ::State::LoadAsAtBoot(system, *savestate_path);
     if (delete_savestate)
       File::Delete(*savestate_path);
   }
@@ -586,6 +587,11 @@ static void EmuThreadBoot(Core::System& system, std::unique_ptr<BootParameters> 
            NetPlay::IsNetPlayRunning() ? &(boot_session_data.GetNetplaySettings()->sram) :
            Orca::SessionActive()      ? Orca::SessionSram() :
                                         nullptr);
+
+  // HW::Init resets the CPU's state, and with it a Stop that came first: without this, the CPU
+  // thread would never leave its loop.
+  if (s_state.load() == State::Stopping)
+    system.GetCPU().Stop();
 
   Common::ScopeGuard hw_guard{[&system] {
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Shutting down HW"));
@@ -1067,6 +1073,13 @@ void DoFrameStep(Core::System& system)
 
 void UpdateInputGate(bool require_focus, bool require_full_focus)
 {
+  // An Orca screen holding the keyboard closes the gate even with background input on: what is
+  // typed into it reaches no emulated device.
+  if (Orca::UX::TextEntry::Capturing())
+  {
+    ControlReference::SetInputGate(false);
+    return;
+  }
   // If the user accepts background input, controls should pass even if an on screen interface is on
   const bool focus_passes =
       !require_focus ||
