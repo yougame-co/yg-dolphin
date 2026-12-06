@@ -59,6 +59,8 @@
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/NetplayPeerStats.h"
 #include "Core/NetPlayClient.h"  //for NetPlayUI
 #include "Core/NetPlayCommon.h"
 #include "Core/SyncIdentifier.h"
@@ -157,14 +159,23 @@ NetPlayServer::NetPlayServer(const u16 port, const bool forward_port, NetPlayUI*
     ENetAddress serverAddr;
     serverAddr.host = ENET_HOST_ANY;
     serverAddr.port = port;
+    // Orca netplay: every player reaches this server through the YouGame room's loopback tunnel
+    // (DolphinNoGUI/Netplay.cpp), so it listens on loopback only and joins no public index.
+    const bool orca_netplay = Orca::Netplay::Active();
+    if (orca_netplay)
+      enet_address_set_host(&serverAddr, "127.0.0.1");
     m_server = enet_host_create(&serverAddr, 10, CHANNEL_COUNT, 0, 0);
     if (m_server != nullptr)
     {
-      m_server->mtu = std::min(m_server->mtu, NetPlay::MAX_ENET_MTU);
+      m_server->mtu = std::min(m_server->mtu, orca_netplay ? Orca::Netplay::ENET_MTU :
+                                                             NetPlay::MAX_ENET_MTU);
       m_server->intercept = Common::ENet::InterceptCallback;
+      if (orca_netplay)
+        enet_socket_set_option(m_server->socket, ENET_SOCKOPT_SNDBUF, 1 << 22);
     }
 
-    SetupIndex();
+    if (!orca_netplay)
+      SetupIndex();
   }
   if (m_server != nullptr)
   {
@@ -250,6 +261,8 @@ void NetPlayServer::SetupIndex()
 void NetPlayServer::ThreadFunc()
 {
   INFO_LOG_FMT(NETPLAY, "NetPlayServer starting.");
+  const bool orca_netplay = Orca::Netplay::Active();
+  std::array<std::chrono::steady_clock::time_point, 8> orca_stats_last{};
 
   while (m_do_loop)
   {
@@ -278,12 +291,33 @@ void NetPlayServer::ThreadFunc()
     if (m_traversal_client)
       m_traversal_client->HandleResends();
     net = enet_host_service(m_server, &netEvent, 1000);
+    // Orca netplay only: each peer's reliable window held at Orca::Netplay::JoinWindow() (1 MB unless
+    // ORCA_JOIN_WINDOW says otherwise; 0 leaves ENet's own). A remote's bandwidth-limit message (sent as players
+    // connect) puts it back to ENet's 64 KB, so it is set again after every service. While any seat is on the room's
+    // relay, the window goes back to ENet's 64 KB: the relay carries about 160 KB/s and drops what overflows.
+    if (orca_netplay && Orca::Netplay::JoinWindow() != 0)
+    {
+      const bool relay = Orca::Netplay::RelayInUse();
+      const u32 window =
+          relay ? static_cast<u32>(ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE) : Orca::Netplay::JoinWindow();
+      for (ENetPeer* peer = m_server->peers; peer < &m_server->peers[m_server->peerCount]; ++peer)
+      {
+        if (peer->state == ENET_PEER_STATE_CONNECTED &&
+            (relay ? peer->windowSize > window : peer->windowSize < window))
+          peer->windowSize = window;
+      }
+    }
+    if (orca_netplay && Orca::Netplay::PeerStatsOn())
+    {
+      for (std::size_t i = 0; i < m_server->peerCount && i < orca_stats_last.size(); ++i)
+        Orca::Netplay::LogPeerStats("server", &m_server->peers[i], orca_stats_last[i]);
+    }
     while (!m_async_queue.Empty())
     {
-      INFO_LOG_FMT(NETPLAY, "Processing async queue event.");
+      DEBUG_LOG_FMT(NETPLAY, "Processing async queue event.");
       {
         std::lock_guard lkp(m_crit.players);
-        INFO_LOG_FMT(NETPLAY, "Locked player mutex.");
+        DEBUG_LOG_FMT(NETPLAY, "Locked player mutex.");
         auto& e = m_async_queue.Front();
         if (e.target_mode == TargetMode::Only)
         {
@@ -295,8 +329,29 @@ void NetPlayServer::ThreadFunc()
           SendToClients(e.packet, e.target_pid, e.channel_id);
         }
       }
-      INFO_LOG_FMT(NETPLAY, "Processing async queue event done.");
+      DEBUG_LOG_FMT(NETPLAY, "Processing async queue event done.");
       m_async_queue.Pop();
+    }
+    if (const u16 drop_port = m_orca_drop_port.exchange(0); drop_port != 0)
+    {
+      for (ENetPeer* peer = m_server->peers; peer < &m_server->peers[m_server->peerCount]; ++peer)
+      {
+        if (peer->state != ENET_PEER_STATE_CONNECTED || peer->address.port != drop_port ||
+            !peer->data)
+        {
+          continue;
+        }
+        std::lock_guard lkg(m_crit.game);
+        if (const auto it = m_players.find(*PeerPlayerId(peer)); it != m_players.end())
+        {
+          NOTICE_LOG_FMT(NETPLAY, "Orca netplay: player {} dropped (their room connection is gone)",
+                         it->second.pid);
+          OnDisconnect(it->second);
+        }
+        ClearPeerPlayerId(peer);
+        enet_peer_reset(peer);
+        break;
+      }
     }
     if (net > 0)
     {
@@ -312,7 +367,7 @@ void NetPlayServer::ThreadFunc()
       break;
       case ENET_EVENT_TYPE_RECEIVE:
       {
-        INFO_LOG_FMT(NETPLAY, "enet_host_service: receive event");
+        DEBUG_LOG_FMT(NETPLAY, "enet_host_service: receive event");
 
         sf::Packet rpac;
         rpac.append(netEvent.packet->data, netEvent.packet->dataLength);
@@ -358,7 +413,7 @@ void NetPlayServer::ThreadFunc()
           }
           else
           {
-            INFO_LOG_FMT(NETPLAY, "successfully handled packet from client {}", client.pid);
+            DEBUG_LOG_FMT(NETPLAY, "successfully handled packet from client {}", client.pid);
           }
         }
         enet_packet_destroy(netEvent.packet);
@@ -393,7 +448,7 @@ void NetPlayServer::ThreadFunc()
       default:
         // not a valid switch case due to not technically being part of the enum
         if (static_cast<int>(netEvent.type) == Common::ENet::SKIPPABLE_EVENT)
-          INFO_LOG_FMT(NETPLAY, "enet_host_service: skippable packet event");
+          DEBUG_LOG_FMT(NETPLAY, "enet_host_service: skippable packet event");
         else
           ERROR_LOG_FMT(NETPLAY, "enet_host_service: unknown event type: {}",
                         static_cast<int>(netEvent.type));
@@ -402,7 +457,7 @@ void NetPlayServer::ThreadFunc()
     }
     else if (net == 0)
     {
-      INFO_LOG_FMT(NETPLAY, "enet_host_service: no event occurred");
+      DEBUG_LOG_FMT(NETPLAY, "enet_host_service: no event occurred");
     }
     else
     {
@@ -461,7 +516,12 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
 
   // Update time in milliseconds of no acknowledgment of
   // sent packets before a connection is deemed disconnected
-  enet_peer_timeout(incoming_connection, 0, PEER_TIMEOUT.count(), PEER_TIMEOUT.count());
+  // Orca netplay: a friend whose Orca stopped (killed, crashed, lost the network) freezes everyone's game until this
+  // runs out; then their controllers go idle and the game goes on (OrcaGhostDeparted). Coming back is a new
+  // connection through the mid-game join either way, so waiting longer buys nothing but a longer freeze.
+  const auto peer_timeout = Orca::Netplay::Active() ? ORCA_PEER_TIMEOUT : PEER_TIMEOUT;
+  enet_peer_timeout(incoming_connection, 0, static_cast<enet_uint32>(peer_timeout.count()),
+                    static_cast<enet_uint32>(peer_timeout.count()));
 
   // force a ping on first netplay loop
   m_update_pings = true;
@@ -516,11 +576,19 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
 }
 
 // called from ---NETPLAY--- thread
+void NetPlayServer::DropOrcaPeerAtPort(u16 port)
+{
+  m_orca_drop_port = port;
+}
+
 unsigned int NetPlayServer::OnDisconnect(const Client& player)
 {
   const PlayerId pid = player.pid;
 
-  if (m_is_running)
+  const bool orca_ghost = m_is_running && !m_host_input_authority && Orca::Netplay::Active();
+  const u8 orca_idle = orca_ghost ? OrcaGhostDeparted(pid) : 0;
+
+  if (m_is_running && !orca_ghost)
   {
     for (PlayerId& mapping : m_pad_map)
     {
@@ -563,6 +631,10 @@ unsigned int NetPlayServer::OnDisconnect(const Client& player)
   sf::Packet spac;
   spac << MessageID::PlayerLeave;
   spac << pid;
+  // Orca netplay: which of their controllers go idle (NetPlayClient::OnPlayerLeave). This packet follows the last input
+  // forwarded from them on the same channel, so every client switches after the same input.
+  if (orca_ghost)
+    spac << orca_idle;
 
   enet_peer_disconnect(player.socket, 0);
 
@@ -574,9 +646,11 @@ unsigned int NetPlayServer::OnDisconnect(const Client& player)
   // alert other players of disconnect
   SendToClients(spac);
 
+  // A ghost keeps its mapping until the game stops (OrcaReleaseGhosts): a mapping change mid-game would reach
+  // each client at a different frame.
   for (size_t i = 0; i < m_pad_map.size(); ++i)
   {
-    if (m_pad_map[i] == pid)
+    if (m_pad_map[i] == pid && !m_orca_ghost_pad[i])
     {
       m_pad_map[i] = 0;
       m_gba_config[i].enabled = false;
@@ -585,16 +659,67 @@ unsigned int NetPlayServer::OnDisconnect(const Client& player)
     }
   }
 
-  for (PlayerId& mapping : m_wiimote_map)
+  for (size_t i = 0; i < m_wiimote_map.size(); ++i)
   {
-    if (mapping == pid)
+    if (m_wiimote_map[i] == pid && !m_orca_ghost_wiimote[i])
     {
-      mapping = 0;
+      m_wiimote_map[i] = 0;
       UpdateWiimoteMapping();
     }
   }
 
   return 0;
+}
+
+u8 NetPlayServer::OrcaGhostDeparted(PlayerId pid)
+{
+  u8 idle = 0;
+  for (size_t i = 0; i < 4; ++i)
+  {
+    if (m_pad_map[i] == pid)
+    {
+      m_orca_ghost_pad[i] = true;
+      idle = static_cast<u8>(idle | (1u << i));
+    }
+    if (m_wiimote_map[i] == pid)
+    {
+      m_orca_ghost_wiimote[i] = true;
+      idle = static_cast<u8>(idle | (0x10u << i));
+    }
+  }
+  if (idle != 0)
+  {
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca netplay: player {} left mid-game; their controllers go idle and the game goes on",
+                   pid);
+  }
+  return idle;
+}
+
+void NetPlayServer::OrcaReleaseGhosts()
+{
+  bool pads = false, wiimotes = false;
+  for (size_t i = 0; i < 4; ++i)
+  {
+    if (std::exchange(m_orca_ghost_pad[i], false))
+    {
+      m_pad_map[i] = 0;
+      m_gba_config[i].enabled = false;
+      pads = true;
+    }
+    if (std::exchange(m_orca_ghost_wiimote[i], false))
+    {
+      m_wiimote_map[i] = 0;
+      wiimotes = true;
+    }
+  }
+  if (pads)
+  {
+    UpdatePadMapping();
+    UpdateGBAConfig();
+  }
+  if (wiimotes)
+    UpdateWiimoteMapping();
 }
 
 // called from ---GUI--- thread
@@ -769,7 +894,7 @@ unsigned int NetPlayServer::OnData(sf::Packet& packet, Client& player)
   MessageID mid;
   packet >> mid;
 
-  INFO_LOG_FMT(NETPLAY, "Got client message: {:x} from client {}", static_cast<u8>(mid),
+  DEBUG_LOG_FMT(NETPLAY, "Got client message: {:x} from client {}", static_cast<u8>(mid),
                player.pid);
 
   // don't need lock because this is the only thread that modifies the players
@@ -1035,6 +1160,7 @@ unsigned int NetPlayServer::OnData(sf::Packet& packet, Client& player)
 
     std::lock_guard lkp(m_crit.players);
     SendToClients(spac);
+    OrcaReleaseGhosts();
   }
   break;
 
@@ -1830,14 +1956,25 @@ bool NetPlayServer::SyncSaveData(const SaveSyncInfo& sync_info)
 
   m_save_data_synced_players = 0;
 
+  const std::string join_state = std::exchange(m_join_state_path, {});
   {
     sf::Packet pac;
     pac << MessageID::SyncSaveData;
     pac << SyncSaveDataID::Notify;
-    pac << sync_info.save_count;
+    pac << static_cast<u8>(sync_info.save_count + (join_state.empty() ? 0 : 1));
 
     // send this on the chunked data channel to ensure it's sequenced properly
     SendAsyncToClients(std::move(pac), 0, CHUNKED_DATA_CHANNEL);
+  }
+
+  if (!join_state.empty())
+  {
+    sf::Packet pac;
+    pac << MessageID::SyncSaveData;
+    pac << SyncSaveDataID::OrcaJoinState;
+    if (!Orca::Netplay::PackJoinState(join_state, pac))
+      return false;
+    SendChunkedToClients(std::move(pac), 1, "Join state");
   }
 
   if (sync_info.save_count == 0)
@@ -2516,7 +2653,7 @@ void NetPlayServer::ChunkedDataThreadFunc()
         size_t len = std::min(CHUNKED_DATA_UNIT_SIZE, e.packet.getDataSize() - index);
         pac.append(static_cast<const u8*>(e.packet.getData()) + index, len);
 
-        INFO_LOG_FMT(NETPLAY, "Sending data chunk of {} ({} bytes at {}/{}).", id, len, index,
+        DEBUG_LOG_FMT(NETPLAY, "Sending data chunk of {} ({} bytes at {}/{}).", id, len, index,
                      e.packet.getDataSize());
 
         ChunkedDataSend(std::move(pac), e.target_pid, e.target_mode);

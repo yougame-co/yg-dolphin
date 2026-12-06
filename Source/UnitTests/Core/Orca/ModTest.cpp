@@ -1583,7 +1583,7 @@ TEST(OrcaMod, UxKeyPartIsPerGame)
   {
     ~ConfigDone() { SConfig::Shutdown(); }
   } config_done;
-  const std::string ux = fmt::format("|ux={}.2", Orca::UX::kCompatVersion);
+  const std::string ux = fmt::format("|ux={}.4", Orca::UX::kCompatVersion);
   const int before = Orca::Events::UXCompatVersion();
   // The module, the UX version and the profile as they were, whatever fails.
   struct SessionDone
@@ -1605,7 +1605,7 @@ TEST(OrcaMod, UxKeyPartIsPerGame)
     const auto profile = Orca::LoadProfileFrom(RepoPath("Data/Sys/"), name, 2, &error);
     ASSERT_TRUE(profile) << error;
     Orca::SetActiveProfile(profile);
-    EXPECT_EQ(Orca::UX::Builtin().Describe().compat, int{2});
+    EXPECT_EQ(Orca::UX::Builtin().Describe().compat, int{4});
     EXPECT_TRUE(Orca::Online::CompatibilityKeyParts().ends_with(ux));
   }
   // Mod mode's key ends the same way.
@@ -1619,7 +1619,7 @@ TEST(OrcaMod, UxKeyPartIsPerGame)
     const auto mod = Orca::LoadModProfile(bundle->dir, &error);
     ASSERT_TRUE(mod) << error;
     Orca::SetActiveProfile(mod);
-    EXPECT_EQ(Orca::UX::Builtin().Describe().compat, int{2});
+    EXPECT_EQ(Orca::UX::Builtin().Describe().compat, int{4});
     const std::string parts = Orca::Online::CompatibilityKeyParts();
     EXPECT_TRUE(parts.starts_with("orca2|")) << parts;
     EXPECT_TRUE(parts.ends_with(ux)) << parts;
@@ -1964,16 +1964,16 @@ TEST(OrcaMod, GoldenLegacyCompatibilityKey)
   const std::string revision = Common::GetScmRevGitStr();
   ASSERT_TRUE(parts.starts_with("orca|" + revision + "|"));
   parts.replace(5, revision.size(), "fixture-engine-revision");
-  // UX 32 plus Brawl revision 2 (room team colours). Normalize only that suffix
-  // to keep both earlier serialization goldens pinned.
-  ASSERT_TRUE(parts.ends_with("|ux=32.2"));
+  // UX 32 plus Brawl revision 4 (Brawl Online's rows are YouGame's). Normalize only that
+  // suffix to keep both earlier serialization goldens pinned.
+  ASSERT_TRUE(parts.ends_with("|ux=32.4"));
   std::string previous = parts;
   previous.replace(previous.size() - 8, 8, "|ux=30");
   EXPECT_EQ(fmt::format("orca2:{:016x}", XXH3_64bits(previous.data(), previous.size())),
-            "orca2:ad4097b8dd752ca6");
+            "orca2:ae52bc6f0aa911fe");
   previous.replace(previous.size() - 6, 6, "|ux=29");
   EXPECT_EQ(fmt::format("orca2:{:016x}", XXH3_64bits(previous.data(), previous.size())),
-            "orca2:395b59606b61d7e7");
+            "orca2:3e84507e3ba3bc3d");
 }
 
 namespace

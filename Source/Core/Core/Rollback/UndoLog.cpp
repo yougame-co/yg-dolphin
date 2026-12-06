@@ -14,9 +14,23 @@ constexpr std::size_t BLOCK_PAGES = 64;
 }
 
 UndoLog::UndoLog(std::size_t page_size, std::size_t page_count, u64 first_id)
-    : m_page_size(page_size), m_page_count(page_count), m_next_id(std::max<u64>(first_id, 1)),
-      m_recorded_in(page_count, 0), m_recorded_data(page_count, nullptr), m_scratch(page_count, 0)
+    : m_page_size(page_size), m_page_count(page_count),
+      m_granules(std::max<std::size_t>(1, page_size / GRANULE)), m_all(Granules::First(m_granules)),
+      m_next_id(std::max<u64>(first_id, 1)), m_recorded_in(page_count, 0),
+      m_recorded_entry(page_count, 0), m_scratch(page_count, 0), m_cover(page_count),
+      m_slot(page_count, 0)
 {
+}
+
+void UndoLog::CopyGranules(u8* to, const u8* from, const Granules& which) const
+{
+  if (which == m_all)
+  {
+    std::memcpy(to, from, m_page_size);
+    return;
+  }
+  const std::size_t size = std::min(GRANULE, m_page_size);
+  which.ForEach([&](std::size_t g) { std::memcpy(to + g * size, from + g * size, size); });
 }
 
 std::deque<UndoLog::Log>::iterator UndoLog::FindLog(u64 id)
@@ -58,18 +72,43 @@ bool UndoLog::LoggedInNewest(std::size_t page) const
   return !m_logs.empty() && m_recorded_in[page] == m_logs.back().id;
 }
 
+bool UndoLog::WholeInNewest(std::size_t page) const
+{
+  return LoggedInNewest(page) && m_logs.back().entries[m_recorded_entry[page]].held == m_all;
+}
+
 bool UndoLog::Record(std::size_t page, const u8* contents)
 {
-  if (m_logs.empty() || LoggedInNewest(page))
-    return false;
-  u8* const data = TakeBuffer();
-  std::memcpy(data, contents, m_page_size);
+  return RecordGranules(page, contents, m_all) > 0;
+}
+
+std::size_t UndoLog::RecordGranules(std::size_t page, const u8* contents, const Granules& which)
+{
+  if (m_logs.empty() || !which.Any())
+    return 0;
   Log& newest = m_logs.back();
-  newest.entries.push_back(Entry{static_cast<u32>(page), data});
+  if (LoggedInNewest(page))
+  {
+    Entry& entry = newest.entries[m_recorded_entry[page]];
+    Granules missing = which;
+    missing.Remove(entry.held);
+    if (!missing.Any())
+      return 0;
+    CopyGranules(entry.data, contents, missing);
+    entry.held.Add(missing);
+    std::size_t count = 0;
+    missing.ForEach([&](std::size_t) { ++count; });
+    return count;
+  }
+  u8* const data = TakeBuffer();
+  CopyGranules(data, contents, which);
   m_recorded_in[page] = newest.id;
-  m_recorded_data[page] = data;
+  m_recorded_entry[page] = static_cast<u32>(newest.entries.size());
+  newest.entries.push_back(Entry{static_cast<u32>(page), data, which});
   ++m_pages_held;
-  return true;
+  std::size_t count = 0;
+  which.ForEach([&](std::size_t) { ++count; });
+  return count;
 }
 
 std::vector<u32> UndoLog::NewestPages() const
@@ -114,13 +153,25 @@ void UndoLog::Drop(u64 id)
   }
   const auto older = std::prev(log);
   const u32 mark = NextMark();
-  for (const Entry& entry : older->entries)
-    m_scratch[entry.page] = mark;
+  for (std::size_t i = 0; i < older->entries.size(); ++i)
+  {
+    m_scratch[older->entries[i].page] = mark;
+    m_slot[older->entries[i].page] = static_cast<u32>(i);
+  }
   for (const Entry& entry : log->entries)
   {
     if (m_scratch[entry.page] == mark)
     {
-      // The older log already has what the page held back then.
+      // The older log's granules are what the page held back then; it takes only the ones it
+      // lacks, which did not change between the two snapshots.
+      Entry& kept = older->entries[m_slot[entry.page]];
+      Granules missing = entry.held;
+      missing.Remove(kept.held);
+      if (missing.Any())
+      {
+        CopyGranules(kept.data, entry.data, missing);
+        kept.held.Add(missing);
+      }
       m_free.push_back(entry.data);
       --m_pages_held;
     }
@@ -136,10 +187,11 @@ void UndoLog::Drop(u64 id)
   {
     // The older log is now the newest, so its pages are the ones that need no new record.
     const u64 newest = m_logs.back().id;
-    for (const Entry& entry : m_logs.back().entries)
+    const auto& entries = m_logs.back().entries;
+    for (std::size_t i = 0; i < entries.size(); ++i)
     {
-      m_recorded_in[entry.page] = newest;
-      m_recorded_data[entry.page] = entry.data;
+      m_recorded_in[entries[i].page] = newest;
+      m_recorded_entry[entries[i].page] = static_cast<u32>(i);
     }
   }
 }

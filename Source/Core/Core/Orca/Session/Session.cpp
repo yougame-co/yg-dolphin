@@ -71,6 +71,9 @@ constexpr int MAX_RTT_MS = 10000;
 // than this many frames ahead on average; anything less is jitter.
 constexpr int TIME_SYNC_FRAMES = 30;
 constexpr double TIME_SYNC_LEAD = 1.0;
+// Test only (Config::fine_time_sync): a lead above this many frames on average, up to
+// TIME_SYNC_LEAD, is given back by stretching the next TIME_SYNC_FRAMES frames instead.
+constexpr double FINE_TIME_SYNC_MIN = 0.1;
 // Input lateness. An honest packet carries its sender's inputs up to its own frame plus its delay
 // less one, whatever the link: both come from the same packet. A player whose inputs keep coming
 // after its own frame, by more than LATE_SLACK frames on average for LATE_WINDOWS windows of
@@ -837,7 +840,7 @@ void Session::UnplugSeat(int seat)
       RetireSeat(seat);
     return;
   }
-  const int unplug = std::max(m_frame, m_plan[seat].plug_from) + m_config.max_rollback +
+  const int unplug = std::max(m_frame, m_plan[seat].plug_from) + WidestRollback() +
                      2 * m_config.max_delay + 4;
   for (int member = 0; member < m_config.seats; ++member)
   {
@@ -1093,7 +1096,7 @@ void Session::PlugCaughtUpPeers()
     }
     if (ready)
     {
-      int plug = m_frame + m_config.max_rollback + 2 * m_config.max_delay + worst_rtt + 4;
+      int plug = m_frame + WidestRollback() + 2 * m_config.max_delay + worst_rtt + 4;
       for (const auto& gate : m_previous_start_gates)
         plug = std::max(plug, gate.second);
       m_start_gate->second = plug;
@@ -1127,7 +1130,7 @@ void Session::PlugCaughtUpPeers()
     const int rtt_frames = RoundTripFrames(s);
     if (m_remote_frame[s] < m_frame - CATCH_UP_SLACK - rtt_frames)
       continue;
-    plan.plug_from = m_frame + m_config.max_rollback + 2 * m_config.max_delay + rtt_frames + 4;
+    plan.plug_from = m_frame + WidestRollback() + 2 * m_config.max_delay + rtt_frames + 4;
     AdvanceReceived(s);
   }
 }
@@ -1151,6 +1154,49 @@ Step Session::Fail(std::string error)
   return {StepKind::Ended, m_frame};
 }
 
+bool Session::PollEarly()
+{
+  if (!m_error.empty() || !m_transport.Connected())
+    return false;
+  ReceivePackets();
+  return m_error.empty() && m_dirty < m_frame;
+}
+
+Step Session::EarlyRollback()
+{
+  m_unsampled = true;
+  return RollbackNow();
+}
+
+Step Session::RollbackNow()
+{
+  const int dirty = m_dirty;
+  m_dirty = INT_MAX;
+  if (m_frame - dirty > m_config.max_rollback)
+    return Fail(fmt::format("Rollback of {} frames exceeds the limit", m_frame - dirty));
+  // There is always a snapshot at most k - 1 frames before any rollback target (NeedsSnapshot).
+  const auto after = m_saved.upper_bound(dirty);
+  const int from = after == m_saved.begin() ? -1 : *std::prev(after);
+  const int depth = m_frame - from;
+  if (from < 0 || depth > m_config.max_rollback + MAX_SNAPSHOT_EVERY - 1)
+    return Fail(fmt::format("No snapshot to roll back to frame {} from", dirty));
+  m_last_saved = -1;
+  if (!m_game.Load(from))
+    return Fail(fmt::format("Loading frame {} failed", from));
+  // Snapshots after the loaded frame belong to the history being replaced.
+  m_saved.erase(m_saved.upper_bound(from), m_saved.end());
+  ++m_stats.rollbacks;
+  m_stats.resimulated_frames += depth;
+  m_stats.deepest_rollback = std::max(m_stats.deepest_rollback, depth);
+  m_guessed_frames += m_frame - dirty;
+  m_resim_until = m_frame - 1;
+  m_game.SetResimulating(true);
+  const Pads pads = PadsFor(from);
+  m_used[from] = pads;
+  m_game.SetPads(from, pads);
+  return {StepKind::Rollback, from};
+}
+
 Step Session::OnBoundary(int completed_frame, const Pad& local_pad)
 {
   return OnBoundary(completed_frame, local_pad, nullptr);
@@ -1163,16 +1209,36 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
   // A re-run needs nothing from the transport: a connection lost mid re-run fails the session at
   // the next normal boundary.
   if (!m_transport.Connected() && m_resim_until < 0)
+  {
+    // The others end a desync as soon as they have the maps, so the line can close first here.
+    if (m_desync_frame)
+    {
+      FinishDesync(true);
+      return {StepKind::Ended, m_frame};
+    }
     return Fail("Connection lost");
+  }
 
   // A re-run frame just completed.
-  if (m_resim_until >= 0)
+  const bool after_rerun = m_resim_until >= 0;
+  if (after_rerun)
   {
     const int next = completed_frame + 1;
-    if (NeedsSnapshot(next) && !SaveOnce(next))
-      return Fail(fmt::format("Saving frame {} failed", next));
     if (completed_frame < m_resim_until)
     {
+      // Inputs that came in since the re-run began: the frames still to re-run use them, which saves
+      // a second rollback. One for a frame already re-run leaves it dirty for after this re-run.
+      if (m_transport.Connected())
+      {
+        const int dirty_before = m_dirty;
+        ReceivePackets();
+        if (!m_error.empty())
+          return {StepKind::Ended, m_frame};
+        if (m_dirty >= next)
+          m_dirty = dirty_before;
+      }
+      if (NeedsSnapshot(next) && !SaveOnce(next))
+        return Fail(fmt::format("Saving frame {} failed", next));
       const Pads pads = PadsFor(next);
       m_used[next] = pads;
       m_game.SetPads(next, pads);
@@ -1182,6 +1248,19 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
     // was sampled and sent before the rollback started.
     m_resim_until = -1;
     m_game.SetResimulating(false);
+    // After an early rollback it wasn't: the frame is due only now.
+    if (m_unsampled)
+    {
+      m_unsampled = false;
+      if (m_wait_pending)
+      {
+        m_wait_pending = false;
+        m_waiting = true;
+        ++m_stats.waits;
+        return {StepKind::Wait, m_frame};
+      }
+      SampleLocal(local_pad, co_pads);
+    }
   }
   else
   {
@@ -1190,8 +1269,6 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
       return Fail(fmt::format("Frame alignment lost: frame {} ended, expected {}", completed_frame,
                               m_frame - 1));
     }
-    if (NeedsSnapshot(m_frame) && !SaveOnce(m_frame))
-      return Fail(fmt::format("Saving frame {} failed", m_frame));
 
     // Running ahead of the others: give a frame back now, before it causes a stall here and deep
     // rollbacks there. Decided before sampling, so the frame's input is sampled after the wait.
@@ -1215,41 +1292,25 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
   CheckChecksums();
   if (!m_error.empty())
     return {StepKind::Ended, m_frame};
+  FinishDesync();
+  if (!m_error.empty())
+    return {StepKind::Ended, m_frame};
   if (m_config.authority_seat == m_config.local_seat)
     PlugCaughtUpPeers();
   SendPacket();
 
   // A frame already ran with a wrong guess: load the newest snapshot at or before it and re-run to
   // the newest frame. Frames before the wrong one re-run with the same inputs, so they come out the
-  // same.
-  if (m_dirty < m_frame)
-  {
-    const int dirty = m_dirty;
-    m_dirty = INT_MAX;
-    if (m_frame - dirty > m_config.max_rollback)
-      return Fail(fmt::format("Rollback of {} frames exceeds the limit", m_frame - dirty));
-    // There is always a snapshot at most k - 1 frames before any rollback target (NeedsSnapshot).
-    const auto after = m_saved.upper_bound(dirty);
-    const int from = after == m_saved.begin() ? -1 : *std::prev(after);
-    const int depth = m_frame - from;
-    if (from < 0 || depth > m_config.max_rollback + MAX_SNAPSHOT_EVERY - 1)
-      return Fail(fmt::format("No snapshot to roll back to frame {} from", dirty));
-    m_last_saved = -1;
-    if (!m_game.Load(from))
-      return Fail(fmt::format("Loading frame {} failed", from));
-    // Snapshots after the loaded frame belong to the history being replaced.
-    m_saved.erase(m_saved.upper_bound(from), m_saved.end());
-    ++m_stats.rollbacks;
-    m_stats.resimulated_frames += depth;
-    m_stats.deepest_rollback = std::max(m_stats.deepest_rollback, depth);
-    m_guessed_frames += m_frame - dirty;
-    m_resim_until = m_frame - 1;
-    m_game.SetResimulating(true);
-    const Pads pads = PadsFor(from);
-    m_used[from] = pads;
-    m_game.SetPads(from, pads);
-    return {StepKind::Rollback, from};
-  }
+  // same. A guess found wrong during a re-run waits for the next boundary while that stays inside
+  // the rollback window: two rollbacks in one frame make it late.
+  const bool defer = after_rerun && m_frame + 1 - m_dirty < m_config.max_rollback;
+  if (m_dirty < m_frame && !defer)
+    return RollbackNow();
+
+  // Saved only now, since a rollback would drop it at once. While a wrong frame waits for the next
+  // boundary, this state is already known to be replaced.
+  if (m_dirty >= m_frame && NeedsSnapshot(m_frame) && !SaveOnce(m_frame))
+    return Fail(fmt::format("Saving frame {} failed", m_frame));
 
   // Too far ahead of the slowest player's inputs: wait without running. A player still replaying
   // the host's game runs only confirmed frames, since guessing there would only roll back.
@@ -1535,6 +1596,11 @@ void Session::SetFixedDelay(std::optional<int> frames)
     NoteDelay(from, m_fixed_delay ? "chosen by the player" : "adaptive again, from the link's");
 }
 
+void Session::RaiseMaxRollback(int frames)
+{
+  m_config.max_rollback = std::max(m_config.max_rollback, frames);
+}
+
 double Session::FramesFromMs(double ms) const
 {
   return ms * m_config.frame_rate / 1000.0;
@@ -1784,6 +1850,16 @@ void Session::TrackAdvantage()
     const double average = m_balance_sum / m_balance_samples;
     m_stats.frame_advantage = average;
     m_wait_pending = average > TIME_SYNC_LEAD;
+    // A lead under a frame is given back too, spread over the next window so no frame grows by
+    // more than a fraction of a ms. Local pacing only: frames, inputs and packets stay the same.
+    m_stats.stretch_us = 0;
+    if (m_config.fine_time_sync && average > FINE_TIME_SYNC_MIN && average <= TIME_SYNC_LEAD)
+    {
+      const double frame_us = 1'000'000.0 / m_config.frame_rate;
+      m_stats.stretch_us = static_cast<int>(std::lround(average * frame_us / TIME_SYNC_FRAMES));
+      m_game.StretchPacing(std::chrono::microseconds{m_stats.stretch_us}, TIME_SYNC_FRAMES);
+    }
+    ++m_stats.sync_windows;
   }
   m_balance_sum = 0;
   m_balance_samples = 0;
@@ -1847,7 +1923,12 @@ bool Session::NeedsSnapshot(int frame) const
   // A rollback only targets a frame that ran on a guess, which is past the newest confirmed one, so
   // the state at the start of a confirmed frame is never loaded.
   if (frame <= ConfirmedFrame())
-    return false;
+  {
+    if (m_config.confirmed_snapshot_every <= 0)
+      return false;
+    const auto newer = m_saved.lower_bound(frame);
+    return newer == m_saved.begin() || frame - *std::prev(newer) >= m_config.confirmed_snapshot_every;
+  }
   // Save a predicted frame once it is k frames past the newest snapshot of this history. Any
   // rollback target ran predicted, so it was saved or has a snapshot less than k frames before it
   // that is still there (only a rollback to an earlier frame drops it, and that re-runs the target
@@ -2141,6 +2222,7 @@ void Session::ReceiveOne(const Packet& packet, bool input_only)
   if (stale)
   {
     AddPeerChecksum(s, packet);
+    AddPeerDesyncMap(s, packet);
     return;
   }
   // How far this player ran past the newest of our inputs it had, while it needed them: how deep
@@ -2213,6 +2295,7 @@ void Session::ReceiveOne(const Packet& packet, bool input_only)
     m_last_hitch_frame = m_frame;
   }
   AddPeerChecksum(s, packet);
+  AddPeerDesyncMap(s, packet);
 }
 
 void Session::AddPeerChecksum(int seat, const Packet& packet)
@@ -2223,6 +2306,80 @@ void Session::AddPeerChecksum(int seat, const Packet& packet)
     return;
   m_peer_checksum_frame[seat] = *packet.checksum_frame;
   m_peer_checksums[{*packet.checksum_frame, seat}] = packet.checksum;
+}
+
+void Session::AddPeerDesyncMap(int seat, const Packet& packet)
+{
+  if (!packet.desync_frame || packet.desync_map.empty())
+    return;
+  m_peer_desync_maps[seat] = {*packet.desync_frame, packet.desync_map};
+  // Another player found the desync first. If this machine kept that frame's map, it answers with
+  // its own and ends the same way; otherwise its own checksums end it.
+  if (!m_desync_frame && m_error.empty() && !m_game.BlockMap(*packet.desync_frame).empty())
+  {
+    const auto mine = m_local_checksums.find(*packet.desync_frame);
+    BeginDesync(*packet.desync_frame,
+                mine == m_local_checksums.end() ?
+                    fmt::format("Desync at frame {}: seat {} found it", *packet.desync_frame,
+                                seat + 1) :
+                    fmt::format("Desync at frame {}: {:016x} here, seat {} differs",
+                                *packet.desync_frame, mine->second, seat + 1));
+  }
+}
+
+void Session::BeginDesync(int frame, std::string error)
+{
+  if (m_desync_frame || !m_error.empty())
+    return;
+  std::vector<u16> map = m_game.BlockMap(frame);
+  if (map.empty() || map.size() > static_cast<size_t>(MAX_DESYNC_BLOCKS))
+  {
+    Fail(std::move(error));
+    return;
+  }
+  m_desync_frame = frame;
+  m_desync_error = std::move(error);
+  m_desync_map = std::move(map);
+  m_desync_map_pending = true;
+  m_desync_deadline_ms = m_game.NowMs() + DESYNC_MAP_WAIT_MS;
+}
+
+void Session::FinishDesync(bool now)
+{
+  // Not before this machine's map went out, so the others can name the blocks too.
+  if (!m_desync_frame || (m_desync_map_pending && !now) || !m_error.empty())
+    return;
+  std::string blocks;
+  bool compared = false;
+  for (const auto& [seat, entry] : m_peer_desync_maps)
+  {
+    if (entry.first != *m_desync_frame || entry.second.size() != m_desync_map.size())
+      continue;
+    for (size_t i = 0; i < m_desync_map.size(); ++i)
+    {
+      if (entry.second[i] != m_desync_map[i])
+        m_desync_blocks.push_back(static_cast<int>(i));
+    }
+    compared = true;
+    break;
+  }
+  if (!compared && !now && m_game.NowMs() < m_desync_deadline_ms)
+    return;
+  if (!compared)
+  {
+    blocks = "no block map came from the others";
+  }
+  else
+  {
+    // At most 32 numbers in the line; the count says how many there were.
+    blocks = fmt::format("{} of {} blocks differ:", m_desync_blocks.size(), m_desync_map.size());
+    for (size_t i = 0; i < m_desync_blocks.size() && i < 32; ++i)
+      blocks += fmt::format(" {}", m_desync_blocks[i]);
+    if (m_desync_blocks.size() > 32)
+      blocks += " ...";
+  }
+  const std::string cpu = m_game.HostCpu();
+  Fail(fmt::format("{}; {}{}{}", m_desync_error, blocks, cpu.empty() ? "" : "; ", cpu));
 }
 
 void Session::CheckChecksums()
@@ -2251,8 +2408,8 @@ void Session::CheckChecksums()
     }
     if (mine->second != it->second)
     {
-      Fail(fmt::format("Desync at frame {}: {:016x} here, {:016x} there", it->first.first, mine->second,
-                       it->second));
+      BeginDesync(it->first.first, fmt::format("Desync at frame {}: {:016x} here, {:016x} there",
+                                               it->first.first, mine->second, it->second));
       return;
     }
     ++m_stats.checksums_matched;
@@ -2448,8 +2605,9 @@ void Session::SendPacket()
                                 std::max({oldest_unacked, newest - m_config.max_pads_per_packet + 1,
                                           m_local.begin()->first});
   int last = newest;
-  // A catching-up player needs the oldest inputs first, as many as fit.
-  if (drop_in && !m_local.empty() && oldest_unacked != INT_MAX &&
+  // A player missing more than that (catching up, or back from a broken connection) needs the oldest
+  // inputs first, as many as fit: it can't run past a gap, and nothing else sends them again.
+  if (!m_local.empty() && oldest_unacked != INT_MAX &&
       oldest_unacked >= m_local.begin()->first &&
       newest - oldest_unacked + 1 > m_config.max_pads_per_packet)
   {
@@ -2459,8 +2617,11 @@ void Session::SendPacket()
   last = std::min(last, take_up_to);
   // Nothing new and no checksum to report: stay quiet. A drop-in session always sends, since a
   // joiner paces itself on its frame, acks and roster.
-  if (!drop_in && newest == m_last_sent_newest && !m_pending_checksum && first > newest)
+  if (!drop_in && newest == m_last_sent_newest && !m_pending_checksum && !m_desync_map_pending &&
+      first > newest)
+  {
     return;
+  }
 
   Packet packet;
   packet.seat = m_config.local_seat;
@@ -2537,6 +2698,13 @@ void Session::SendPacket()
     packet.checksum_frame = m_pending_checksum;
     packet.checksum = m_local_checksums[*m_pending_checksum];
     m_pending_checksum.reset();
+  }
+  // Not beside drop-in history, which can fill the relay's message on its own.
+  if (m_desync_map_pending && packet.history.empty())
+  {
+    packet.desync_frame = m_desync_frame;
+    packet.desync_map = m_desync_map;
+    m_desync_map_pending = false;
   }
   m_last_sent_newest = newest;
   if (drop_in && m_config.per_peer_inputs && PeersInPlay() > 2)

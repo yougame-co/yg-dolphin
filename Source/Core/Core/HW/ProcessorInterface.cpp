@@ -131,8 +131,20 @@ void ProcessorInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // NOTE: GPFifo::ResetGatherPipe() only affects
                      // CPU state, so we can call it directly
 
-                     AsyncRequests::GetInstance()->PushEvent(
-                         [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     // Next-gen dual core: the CPU thread owns the preprocess position, so the
+                     // reset must happen at this write, not whenever the video thread gets to
+                     // the request. Drain the video thread first, then reset here.
+                     auto& fifo = system.GetFifo();
+                     if (fifo.DualCoreNG())
+                     {
+                       fifo.SyncGPU(Fifo::SyncGPUReason::Other);
+                       fifo.ResetVideoBuffer();
+                     }
+                     else
+                     {
+                       AsyncRequests::GetInstance()->PushEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     }
                    }
                  }));
 
