@@ -1231,14 +1231,16 @@ void MMU::GenerateDSIException(u32 effective_address, bool write)
   {
     // Orca: the first one also dumps the state behind it to stderr (Orca/PanicDiag.h).
     Orca::PanicDiag::DumpOnce(m_system, effective_address, write);
-    if (write)
+    // Orca: a game that does it every frame is reported once per instruction.
+    const bool first = Orca::PanicDiag::FirstAt(m_ppc_state.pc, write);
+    if (first && write)
     {
       PanicAlertFmtT(
           "Invalid write to {0:#010x}, PC = {1:#010x}.\n\nThe game probably would have crashed on "
           "real hardware. Enable MMU in advanced settings to accurately emulate game crashes.",
           effective_address, m_ppc_state.pc);
     }
-    else
+    else if (first)
     {
       PanicAlertFmtT(
           "Invalid read from {0:#010x}, PC = {1:#010x}.\n\nThe game probably would have crashed on "

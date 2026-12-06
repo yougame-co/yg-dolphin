@@ -188,6 +188,34 @@ TEST(OrcaRoom, PacketRoundTrips)
   ExpectSame(bare, got);
 }
 
+// A desync's block map goes by the relay, not beside drop-in history, and never over the direct
+// link; a malformed one is dropped without the packet.
+TEST(OrcaRoom, DesyncMapRoundTrips)
+{
+  Packet sent = Sample();
+  sent.desync_frame = 120;
+  for (int i = 0; i < 1408; ++i)
+    sent.desync_map.push_back(static_cast<u16>(i * 40503));
+  const std::string text = EncodePacket(sent);
+  EXPECT_LT(text.size(), 16u * 1024);
+  Packet got;
+  ASSERT_TRUE(DecodePacket(text, &got));
+  ExpectSame(sent, got);
+  EXPECT_EQ(got.desync_frame, 120);
+  EXPECT_EQ(got.desync_map, sent.desync_map);
+
+  EXPECT_EQ(EncodeDirectPacket(sent).find("\"dm\""), std::string::npos);
+  Packet with_history = sent;
+  with_history.history_seat = 1;
+  with_history.history = {Pads{}};
+  EXPECT_EQ(EncodePacket(with_history).find("\"dm\""), std::string::npos);
+
+  ASSERT_TRUE(DecodePacket(R"({"k":"p","s":1,"f":0,"c":0,"p":"","a":[-1,-1,-1,-1],"df":5,"dm":"abc"})",
+                           &got));
+  EXPECT_FALSE(got.desync_frame);
+  EXPECT_TRUE(got.desync_map.empty());
+}
+
 TEST(OrcaRoom, LegacyPacketGoldens)
 {
   // Captured with the unmodified 0.3.77 encoder (55238506e8).
@@ -1428,6 +1456,253 @@ TEST(OrcaRoom, SceneRankedWinsWithStartFramesFinishThroughTheTally)
   ASSERT_EQ(finishes.size(), 1u);
   ASSERT_EQ(trace.back().results.size(), 1u);
   EXPECT_NE(trace.back().results[0].find(R"("score":[2,0])"), std::string::npos);
+}
+
+TEST(OrcaRoom, CupRulesComeFromTheTicketsPairing)
+{
+  // Payloads: {"tr":{"p1":"a","rules":{"bestOf":3}}}, {"tr":{"rules":{"bestOf":5,"stocks":3}}},
+  // {"tr":{"rules":{"bestOf":1}}}, {"tr":{"rules":{}}}, and one with url-safe characters
+  // ({"tr":{"x":"??>>~~","rules":{"bestOf":3}}}).
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJwMSI6ImEiLCJydWxlcyI6eyJiZXN0T2YiOjN9fX0.sig"), 2);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInN0b2NrcyI6M319fQ.sig"), 3);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjF9fX0.sig"), 1);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6e319fQ.sig"), 1);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJ4IjoiPz8-Pn5-IiwicnVsZXMiOnsiYmVzdE9mIjozfX19.sig"), 2);
+  // No rules: the match plays as before. {"tr":{"p1":"a"}}, {"k":2}.
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJwMSI6ImEifX0.sig"), std::nullopt);
+  EXPECT_EQ(CupSetWins("eyJrIjoyfQ.sig"), std::nullopt);
+  // A set length the site never signs: bestOf 2, "3", 7.
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjJ9fX0.sig"), std::nullopt);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOiIzIn19fQ.sig"), std::nullopt);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjd9fX0.sig"), std::nullopt);
+  // Not a ticket's shape: no signature part, an empty payload, standard base64's characters.
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjF9fX0"), std::nullopt);
+  EXPECT_EQ(CupSetWins(".sig"), std::nullopt);
+  EXPECT_EQ(CupSetWins("eyJ0ciI6eyJ4IjoiPz8+Pn5+IiwicnVsZXMiOnsiYmVzdE9mIjozfX19.sig"), std::nullopt);
+  EXPECT_EQ(CupSetWins("loopback-fixture-1"), std::nullopt);
+}
+
+TEST(OrcaRoom, ALongerSetNeedsMoreWinsAndVoidsLater)
+{
+  SetTally tally(3);
+  EXPECT_FALSE(tally.Game("a"));
+  EXPECT_FALSE(tally.Game("b"));
+  EXPECT_FALSE(tally.Game("a"));
+  EXPECT_FALSE(tally.Game("b"));
+  const auto end = tally.Game("a");
+  ASSERT_TRUE(end);
+  EXPECT_EQ(end->winner, "a");
+  EXPECT_FALSE(tally.Game("a"));
+
+  SetTally drawn(3);
+  for (int n = 1; n < 9; ++n)
+    EXPECT_FALSE(drawn.Game(""));
+  const auto limit = drawn.Game("");
+  ASSERT_TRUE(limit);
+  EXPECT_EQ(limit->why, "limit");
+  // The default is a ranked set's: best of 3, void after 7.
+  SetTally ranked;
+  EXPECT_FALSE(ranked.Game("a"));
+  EXPECT_TRUE(ranked.Game("a"));
+}
+
+TEST(OrcaRoom, ACupTicketCarriesGamesFromALostRoom)
+{
+  bool refused = true;
+  // {"tr":{"rules":{"bestOf":3,"played":[{"winner":"u-a","report":"r0"}]}}}
+  auto one = CupCarriedGames(
+      "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifV19fX0.sig",
+      &refused);
+  ASSERT_TRUE(one);
+  EXPECT_FALSE(refused);
+  EXPECT_EQ(one->winners, std::vector<std::string>{"u-a"});
+  EXPECT_EQ(one->digest, "1a97cbb840a9577e");
+  // A best of 5 at 2-1: {"bestOf":5,"played":[u-a, u-b, u-a]}.
+  auto five = CupCarriedGames(
+      "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifSx7Indpbm5lciI6InUtYiIsInJlcG9ydCI6InIxIn0seyJ3aW5uZXIiOiJ1LWEiLCJyZXBvcnQiOiJyMiJ9XX19fQ.sig",
+      &refused);
+  ASSERT_TRUE(five);
+  EXPECT_FALSE(refused);
+  EXPECT_EQ(five->winners, (std::vector<std::string>{"u-a", "u-b", "u-a"}));
+  EXPECT_EQ(five->digest, "ec3c49506a5cedf8");
+  // Report ids that are not "g<N>" carry the games but name none of them.
+  EXPECT_FALSE(one->reports);
+  EXPECT_FALSE(five->reports);
+  // None carried: {"tr":{"rules":{"bestOf":3}}}, and not a cup ticket at all.
+  EXPECT_FALSE(CupCarriedGames("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjN9fX0.sig", &refused));
+  EXPECT_FALSE(refused);
+  EXPECT_FALSE(CupCarriedGames("loopback-fixture-1", &refused));
+  EXPECT_FALSE(refused);
+}
+
+TEST(OrcaRoom, ACupGameReportEchoesTheGamesItsSetCarried)
+{
+  bool refused = true;
+  // {"bestOf":5,"played":[{"winner":"u-a","report":"g4512"},{"winner":"u-b","report":"g9031"}]}
+  auto named = CupCarriedGames("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoiZzQ1MTIifSx7Indpbm5lciI6InUtYiIsInJlcG9ydCI6Imc5MDMxIn1dfX19.sig", &refused);
+  ASSERT_TRUE(named);
+  EXPECT_FALSE(refused);
+  ASSERT_TRUE(named->reports);
+  EXPECT_EQ(*named->reports, (std::vector<int>{4512, 9031}));
+  EXPECT_EQ(CupCarriedEcho(&*named, true), ",\"carried\":[4512,9031]");
+  // Not agreed with the opponent, or nothing carried: the set started at 0-0.
+  EXPECT_EQ(CupCarriedEcho(&*named, false), ",\"carried\":[]");
+  EXPECT_EQ(CupCarriedEcho(nullptr, false), ",\"carried\":[]");
+  // The second game's id is "g-1": the same winners, the digest unchanged, no echo to send.
+  auto unnamed = CupCarriedGames("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoiZzQ1MTIifSx7Indpbm5lciI6InUtYiIsInJlcG9ydCI6ImctMSJ9XX19fQ.sig", &refused);
+  ASSERT_TRUE(unnamed);
+  EXPECT_FALSE(refused);
+  EXPECT_EQ(unnamed->winners, named->winners);
+  EXPECT_EQ(unnamed->digest, named->digest);
+  EXPECT_FALSE(unnamed->reports);
+  EXPECT_EQ(CupCarriedEcho(&*unnamed, true), "");
+}
+
+TEST(OrcaRoom, ACarriedListTheSiteNeverSignsPlaysFromZero)
+{
+  // bestOf 3: [u-a, u-a] decides the set; [u-a, u-b, u-a] is a whole set. bestOf 1 has no set.
+  // bestOf 5: [u-a, u-b, u-c] names a third player. bestOf 3: an entry without a winner, an empty
+  // winner, "played" not a list, an empty list.
+  for (const char* ticket : {
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifSx7Indpbm5lciI6InUtYSIsInJlcG9ydCI6InIxIn1dfX19.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifSx7Indpbm5lciI6InUtYiIsInJlcG9ydCI6InIxIn0seyJ3aW5uZXIiOiJ1LWEiLCJyZXBvcnQiOiJyMiJ9XX19fQ.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjEsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifV19fX0.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInBsYXllZCI6W3sid2lubmVyIjoidS1hIiwicmVwb3J0IjoicjAifSx7Indpbm5lciI6InUtYiIsInJlcG9ydCI6InIxIn0seyJ3aW5uZXIiOiJ1LWMiLCJyZXBvcnQiOiJyMiJ9XX19fQ.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W3sicmVwb3J0IjoicjAifV19fX0.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W3sid2lubmVyIjoiIiwicmVwb3J0IjoicjAifV19fX0.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6eyJ3aW5uZXIiOiJ1LWEifX19fQ.sig",
+           "eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjMsInBsYXllZCI6W119fX0.sig",
+       })
+  {
+    bool refused = false;
+    EXPECT_FALSE(CupCarriedGames(ticket, &refused)) << ticket;
+    EXPECT_TRUE(refused) << ticket;
+  }
+}
+
+TEST(OrcaRoom, ASeededSetCountsTheCarriedGames)
+{
+  // Game 3 of a best of 3 at 1-1: the next win takes it.
+  SetTally three(2);
+  ASSERT_TRUE(three.Seed({"a", "b"}));
+  EXPECT_EQ(three.Games(), 2);
+  EXPECT_EQ(three.Wins("a"), 1);
+  const auto end = three.Game("b");
+  ASSERT_TRUE(end);
+  EXPECT_EQ(end->winner, "b");
+  // Never after a game was counted, never a list that would end the set, never empty.
+  SetTally started(2);
+  EXPECT_FALSE(started.Game("a"));
+  EXPECT_FALSE(started.Seed({"b"}));
+  EXPECT_EQ(started.Wins("b"), 0);
+  SetTally decided(2);
+  EXPECT_FALSE(decided.Seed({"a", "a"}));
+  EXPECT_EQ(decided.Games(), 0);
+  EXPECT_FALSE(decided.Seed({}));
+  // Void games after a seed still count toward the limit: best of 3 voids after 7.
+  SetTally voids(2);
+  ASSERT_TRUE(voids.Seed({"a", "b"}));
+  for (int n = 3; n < 7; ++n)
+    EXPECT_FALSE(voids.Game(""));
+  const auto limit = voids.Game("");
+  ASSERT_TRUE(limit);
+  EXPECT_EQ(limit->why, "limit");
+}
+
+namespace
+{
+// A cup match's room trace: its ticket, then a private welcome and the match's start.
+std::vector<RoomTestStep> CupSteps(const std::string& ticket)
+{
+  return {{RK::CupTicket, 0, ticket},
+          {RK::Message, 0, QueueRoster("welcome", "private", "")},
+          {RK::Message, 0, QueueRoster("start", "private", "")}};
+}
+
+void CupGame(std::vector<RoomTestStep>* steps, int at, int start, const char* ranking)
+{
+  steps->push_back({RK::ReportGame, at, "", unsigned(start)});
+  steps->push_back({RK::Tick, at + 1});
+  steps->push_back({RK::Message, at + 2,
+      fmt::format(R"({{"t":"game-result","matchId":"queue-recovery-match","id":"g{}","ranking":{}}})",
+                  start, ranking)});
+}
+
+struct CupSent
+{
+  std::vector<std::string> reports;
+  // Each report's `carried` echo as sent, "none" when it had none.
+  std::vector<std::string> carried;
+  std::vector<std::pair<size_t, std::string>> finishes;
+};
+
+CupSent SentBy(const std::vector<RoomTestSnapshot>& trace)
+{
+  CupSent out;
+  for (size_t i = 0; i < trace.size(); ++i)
+    for (const auto& wire : trace[i].sent)
+    {
+      picojson::value message;
+      if (!picojson::parse(message, wire).empty())
+        continue;
+      if (message.get("t").to_str() == "game-report")
+      {
+        out.reports.push_back(message.get("id").to_str());
+        out.carried.push_back(message.contains("carried") ? message.get("carried").serialize() :
+                                                            std::string("none"));
+      }
+      if (message.get("t").to_str() == "finish")
+        out.finishes.emplace_back(i, message.contains("winner") ? message.get("winner").to_str() :
+                                                                  std::string("void"));
+    }
+  return out;
+}
+}  // namespace
+
+TEST(OrcaRoom, ACupBestOfThreeReportsEachGameAndFinishesOnTheSet)
+{
+  // {"tr":{"p1":"a","rules":{"bestOf":3}}}
+  auto steps = CupSteps("eyJ0ciI6eyJwMSI6ImEiLCJydWxlcyI6eyJiZXN0T2YiOjN9fX0.sig");
+  CupGame(&steps, 1, 120, R"(["me","peer"])");
+  CupGame(&steps, 4, 360, R"(["peer","me"])");
+  const size_t before_last = steps.size();
+  CupGame(&steps, 7, 600, R"(["me","peer"])");
+  const auto trace = TraceRoomForTest(TraceOptions(), steps);
+  const CupSent sent = SentBy(trace);
+  EXPECT_EQ(sent.reports, (std::vector<std::string>{"g120", "g360", "g600"}));
+  // A set from 0-0 carried no games, and every report says so.
+  EXPECT_EQ(sent.carried, (std::vector<std::string>{"[]", "[]", "[]"}));
+  ASSERT_EQ(sent.finishes.size(), 1u);
+  EXPECT_GE(sent.finishes[0].first, before_last);
+  EXPECT_EQ(sent.finishes[0].second, "me");
+}
+
+TEST(OrcaRoom, ACupBestOfFiveTakesThreeWins)
+{
+  // {"tr":{"rules":{"bestOf":5,"stocks":3}}}
+  auto steps = CupSteps("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjUsInN0b2NrcyI6M319fQ.sig");
+  CupGame(&steps, 1, 120, R"(["peer","me"])");
+  CupGame(&steps, 4, 360, R"(["peer","me"])");
+  CupGame(&steps, 7, 600, R"(["me","peer"])");
+  const auto after_three = TraceRoomForTest(TraceOptions(), steps);
+  EXPECT_TRUE(SentBy(after_three).finishes.empty());
+  CupGame(&steps, 10, 840, R"(["peer","me"])");
+  const auto trace = TraceRoomForTest(TraceOptions(), steps);
+  const CupSent sent = SentBy(trace);
+  EXPECT_EQ(sent.reports.size(), 4u);
+  ASSERT_EQ(sent.finishes.size(), 1u);
+  EXPECT_EQ(sent.finishes[0].second, "peer");
+}
+
+TEST(OrcaRoom, ACupOfOneGameWithRulesFinishesOnItsGame)
+{
+  // {"tr":{"rules":{"bestOf":1}}}: the rules lock, but the game is the match, as before.
+  auto steps = CupSteps("eyJ0ciI6eyJydWxlcyI6eyJiZXN0T2YiOjF9fX0.sig");
+  steps.push_back({RK::ReportGame, 1, "", 120});
+  steps.push_back({RK::Tick, 2});
+  const CupSent sent = SentBy(TraceRoomForTest(TraceOptions(), steps));
+  EXPECT_TRUE(sent.reports.empty());
+  ASSERT_EQ(sent.finishes.size(), 1u);
 }
 
 TEST(OrcaRoom, SceneRankedGamesWithStartFramesVoidAtTheGameLimit)
@@ -2987,6 +3262,9 @@ TEST(OrcaRoom, RefusalsSayWhy)
             std::string::npos);
   EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 403) lobby_mismatch"),
             "That room is set up for a different game or mode, so your game opened its own room.");
+  EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 403) version_differs"),
+            "Your friend is playing another version of this game. Open the version from their "
+            "invite to play together.");
   EXPECT_EQ(RefusalReason("WebSocket connect failed: ... (HTTP 409)"), "That room is full");
   EXPECT_NE(RefusalReason("WebSocket connect failed: ... (HTTP 401)").find("expired"),
             std::string::npos);
@@ -3026,7 +3304,7 @@ TEST(OrcaLive, DifferentKeysAreRefusedWithAReason)
 TEST(OrcaRoom, RefusalsHaveAppCodes)
 {
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 403)"), "room_mismatch");
-  for (const std::string reason : {"host_older", "host_newer", "lobby_mismatch"})
+  for (const std::string reason : {"host_older", "host_newer", "lobby_mismatch", "version_differs"})
     EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 403) " + reason), "room_mismatch");
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 409)"), "room_full");
   EXPECT_EQ(RefusalCode("WebSocket connect failed: ... (HTTP 0)"), "network");

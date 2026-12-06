@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
@@ -120,6 +122,18 @@ private:
 
   void ProcessReadRequest(ReadRequest&& read_request);
 
+  // Reads what follows a request from the host's disc image too, on a thread nothing waits for, so
+  // a streamed file's next part comes from the host's file cache. A read not in it can take over
+  // 10 ms, on an SSD too, and the emulated CPU waits for it. What the game sees doesn't change.
+  struct ReadAheadRange
+  {
+    DiscIO::Partition partition{};
+    u64 begin = 0;
+    u64 end = 0;
+  };
+  void QueueReadAhead(const ReadRequest& request);
+  void ProcessReadAhead(ReadAheadRange&& range);
+
   using ReadResult = std::pair<ReadRequest, std::vector<u8>>;
 
   CoreTiming::EventType* m_finish_read = nullptr;
@@ -127,6 +141,14 @@ private:
   u64 m_next_id = 0;
 
   Common::WorkQueueThreadSP<ReadRequest> m_dvd_thread;
+
+  // The DVD thread adds to it and keeps the ranges read lately; its thread is all that uses the
+  // second copy of the disc.
+  Common::WorkQueueThreadSP<ReadAheadRange> m_read_ahead_thread;
+  std::unique_ptr<DiscIO::Volume> m_read_ahead_disc;
+  std::vector<u8> m_read_ahead_buffer;
+  std::array<ReadAheadRange, 8> m_read_ahead_ranges{};
+  std::size_t m_read_ahead_next = 0;
 
   Common::WaitableSPSCQueue<ReadResult> m_result_queue;
   std::map<u64, ReadResult> m_result_map;

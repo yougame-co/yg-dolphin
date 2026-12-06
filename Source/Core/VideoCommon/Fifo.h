@@ -4,7 +4,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
+#include <mutex>
 #include <optional>
 
 #include "Common/BlockingLoop.h"
@@ -12,6 +15,7 @@
 #include "Common/Config/Config.h"
 #include "Common/Event.h"
 #include "Common/Flag.h"
+#include "Common/Functional.h"
 
 class PointerWrap;
 
@@ -52,11 +56,57 @@ public:
   void Shutdown();
   void Prepare();  // Must be called from the CPU thread.
   void DoState(PointerWrap& f);
+  // Next-gen dual core, CPU thread, a rollback ring snapshot: the FIFO's CPU-thread side, which is
+  // the partial command the preprocessor stopped at. A load needs the video thread drained first
+  // (SyncGPU that may move the read pointer), and the restored command waits for it there.
+  void DoStreamState(PointerWrap& p);
   void PauseAndLock();
   void RestoreState(bool was_running);
   void UpdateWantDeterminism(bool want);
   bool UseDeterministicGPUThread() const { return m_use_deterministic_gpu_thread; }
+  // Deterministic GPU thread in an Orca session with next-gen dual core on: the video thread never
+  // changes emulated state, and the CPU thread never waits on video progress for anything the
+  // game can see.
+  bool DualCoreNG() const { return m_dualcore_ng; }
+  // Tests: next-gen dual core without a session.
+  void SetDualCoreNGForTest(bool on)
+  {
+    m_dualcore_ng = on && m_use_deterministic_gpu_thread;
+    m_dualcore_read_wait = m_dualcore_ng;
+  }
   bool UseSyncGPU() const { return m_config_sync_gpu; }
+
+  // Next-gen dual core, CPU thread: runs `action` on the video thread when it has decoded every
+  // command the CPU thread has preprocessed so far, before it decodes any later one. This is how
+  // something the CPU thread decides at a point in emulated time (skipping rendering for re-run
+  // frames) reaches the lagging video thread at the same point in the command stream.
+  void QueueAtStreamPosition(Common::MoveOnlyFunction<void()> action);
+
+  // Next-gen dual core, CPU thread: queues the present of a frame at this point in the command
+  // stream and returns its number. The video thread presents it when it gets there.
+  u64 QueueSwap(Common::MoveOnlyFunction<void()> present);
+  // Next-gen dual core, CPU thread: waits until the video thread has presented frame `swap` (a
+  // QueueSwap number), so the CPU thread runs at most a bounded distance ahead of the screen.
+  void WaitForSwap(u64 swap);
+  u64 SwapsPresented() const { return m_swaps_done.load(std::memory_order_acquire); }
+  u64 SwapsQueued() const { return m_swaps_queued; }
+
+  // Next-gen dual core, CPU thread, with Immediate XFB: the preprocessor passed a copy to the XFB,
+  // which the video thread presents when it decodes it. The present counts as a swap, and gets the
+  // time the throttle has for the next field now, as single core's does.
+  void NotePreprocessedXFBCopy();
+  // CPU thread: the emulated time of the next field.
+  void SetNextFieldTicks(u64 ticks) { m_next_field_ticks = ticks; }
+
+  // Next-gen dual core, CPU thread: the preprocessor passed a draw done or PE token. The game may
+  // reuse the memory the commands before it read once it sees that, so WaitForSyncPoints waits
+  // for the video thread to get there (when the CPU thread signals the game).
+  void NotePreprocessedSyncPoint()
+  {
+    if (m_dualcore_read_wait)
+      m_sync_point_pending = true;
+  }
+  void WaitForSyncPoints();
 
   // In deterministic GPU thread mode this waits for the GPU to be done with pending work.
   void SyncGPU(SyncGPUReason reason, bool may_move_read_ptr = true);
@@ -71,6 +121,8 @@ public:
   void FlushGpu();
   void RunGpu();
   void GpuMaySleep();
+  // Dual core: wakes the video thread so it runs queued requests now.
+  void WakeGpuThread();
   void RunGpuLoop();
   void ExitGpuLoop();
   void EmulatorState(bool running);
@@ -83,6 +135,15 @@ private:
   int RunGpuOnCpu(int ticks);
   int WaitForGpuThread(int ticks);
   static void SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLate);
+
+  // Video thread: runs the stream actions at or before `reached` (the decoder's position when null)
+  // and returns the position of the next one, or null when none is left.
+  u8* RunReachedStreamActions(const u8* reached = nullptr);
+  void QueueStreamAction(u8* position, Common::MoveOnlyFunction<void()> action);
+  // Moves every queued stream action's position as the video buffer moves: positions at or after
+  // `from` move down by `shift`, earlier ones go to `to`.
+  void RebaseStreamActions(const u8* from, std::ptrdiff_t shift, u8* to);
+  void DropStreamActions();
 
   static constexpr u32 FIFO_SIZE = 2 * 1024 * 1024;
 
@@ -98,6 +159,9 @@ private:
   // This could be in SConfig, but it depends on multiple settings
   // and can change at runtime.
   bool m_use_deterministic_gpu_thread = false;
+  bool m_dualcore_ng = false;
+  bool m_dualcore_read_wait = false;
+  bool m_dualcore_stall_give_up = false;
 
   CoreTiming::EventType* m_event_sync_gpu = nullptr;
 
@@ -118,6 +182,47 @@ private:
   // FIFO.  Maybe someday it will be under the lock.  For now, because RunGpuLoop
   // polls, it's just atomic.
   // - The pp_read_ptr is the CPU preprocessing version of the read_ptr.
+
+  struct StreamAction
+  {
+    u8* position;
+    Common::MoveOnlyFunction<void()> action;
+  };
+  std::mutex m_stream_actions_lock;
+  std::deque<StreamAction> m_stream_actions;
+  std::atomic<size_t> m_stream_action_count = 0;
+
+  // Next-gen dual core: frames presented and sync points reached, counted when the CPU thread
+  // queues them and when the video thread gets to them.
+  void PublishStreamCounter(std::atomic<u64>& counter, u64 value);
+  void WaitForStreamCounter(const std::atomic<u64>& counter, u64 target, const char* what);
+  void ReportStreamStall(const std::atomic<u64>& counter, u64 target, const char* what,
+                         double waited_ms);
+  void ResetStreamCounters();
+  u64 m_swaps_queued = 0;
+  std::atomic<u64> m_swaps_done = 0;
+  u64 m_sync_points_queued = 0;
+  std::atomic<u64> m_sync_points_done = 0;
+  bool m_sync_point_pending = false;
+  bool m_xfb_copy_pending = false;
+  u64 m_next_field_ticks = 0;
+  std::mutex m_stream_counter_lock;
+  std::condition_variable m_stream_counter_cv;
+  // Video thread, for the stall report: what it is doing (VideoPhase), since when, and how far it
+  // has decoded.
+  enum class VideoPhase : int
+  {
+    Idle,
+    Decoding,
+    Action,
+  };
+  void SetVideoPhase(VideoPhase phase);
+  std::atomic<VideoPhase> m_video_phase = VideoPhase::Idle;
+  std::atomic<s64> m_video_phase_since_us = 0;
+  std::atomic<u8*> m_video_decoded_ptr = nullptr;
+  bool m_reported_split_action = false;
+  bool m_reported_passed_action = false;
+  u64 m_stream_stalls = 0;
 
   std::atomic<int> m_sync_ticks = 0;
   bool m_syncing_suspended = false;
