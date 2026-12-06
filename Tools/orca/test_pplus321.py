@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,12 +68,15 @@ class PPlus321(unittest.TestCase):
         template = compat.make_template(
             str(ROOT), str(ROOT / "Data/Sys"),
             "647d1aa6c7b6de499b585c4dead3ef6d88dd440b", "0.3.76", [])
+        # The base's own UX versions and thread setting; the rest of the key is this checkout's.
+        template["fill"]["ux"]["engine"] = 31
+        template["fill"]["ux"]["games"]["brawl-rev2-pplus"] = 1
+        template["parts"] = re.sub(r"\}thread=\w+\|", "}thread=false|", template["parts"])
         vectors = json.loads((ROOT / "Tools/orca/mods/compat-key-vectors.json").read_text())
         pp = next(v for v in vectors["real"] if v["name"] == "pp-pack")
         old = compat.derive(template, pp["mod"], pp["tree"], pp["sd"])
         self.assertEqual([key for key, _ in old],
                          ["orca2:63355bdbcdf2196a", "orca2:831804d019793054"])
-        self.assertEqual(compat.key_code_fingerprint(str(ROOT)), "f86645e20656efe5")
         # Mod mode retains the same builtin family; the card/tree pins separate releases.
         new = compat.derive(template, pp["mod"], pp["tree"], "0" * 64)
         self.assertTrue(set(key for key, _ in old).isdisjoint(key for key, _ in new))

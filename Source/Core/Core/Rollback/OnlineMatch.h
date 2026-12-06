@@ -80,6 +80,66 @@ private:
 std::optional<std::vector<int>> FriendsMissingInputs(const Orca::Net::Session& session, bool doubles);
 int WaitingFriendSeat(int local_seat, const std::vector<int>& missing, bool joining,
                        int host_seat, const std::vector<int>& seated);
+// ---- Input delay and rollback window from ping (ORCA.md, "Input delay") ----
+// The base rollback window, the most a ping can widen it to, and the snapshot ring every online
+// port keeps for it (RingPort keeps the window plus two).
+constexpr int BASE_WINDOW = 7;
+constexpr int MAX_WINDOW = 10;
+// The delay picked from ping lies in [PING_DELAY_MIN, PING_DELAY_MAX]; with no round trip measured
+// it is DEFAULT_DELAY.
+constexpr int PING_DELAY_MIN = 1;
+constexpr int PING_DELAY_MAX = 6;
+constexpr int DEFAULT_DELAY = 3;
+// The pick may be made again only this early in a session (5 s); both medians are normally known
+// within its first packets.
+constexpr int RELINK_FRAMES = 300;
+// One way from this player to the opponent, in ms: half this player's median round trip to the
+// room server plus half the opponent's (the slowest one's in 2v2), or half the direct link's round
+// trip when that is shorter (direct_rtt_ms < 0: no direct link). nullopt while either median is
+// unknown (< 0).
+std::optional<double> LinkOneWayMs(int my_rtt_ms, int peer_rtt_ms, int direct_rtt_ms = -1);
+// The input delay for a one-way link time: the fewest whole 60 Hz frames that leave at most 1.75
+// frames of the link for rollbacks to cover, which a rollback re-runs without a late picture.
+// Clamped to the ping range.
+int DelayForOneWay(double one_way_ms);
+// The rollback window for a one-way link time at `delay`: BASE_WINDOW, widened (up to MAX_WINDOW)
+// only once the link plus a jitter allowance runs past the delay and the base window, where the
+// session would otherwise stall on every frame.
+int WindowForOneWay(double one_way_ms, int delay);
+
+// An online session's input delay: picked from this player's round trips to the room server when
+// the session starts, picked once more from both players' round trips once the opponent's is in
+// (LinkOneWayMs), then held for the match; never adaptive. No round trip measured: DEFAULT_DELAY.
+// A delay the player chose ("delay N") wins over the pick, mid-match too. Each player's delay is
+// their own: every input travels with its frame, so peers at different delays agree. The window
+// follows the held link time and the delay played (Window), and only grows within a session.
+class HeldDelay
+{
+public:
+  // A new session; returns the delay it starts at. `chosen`: the player's own delay, if any.
+  int Start(std::optional<int> chosen, const std::vector<int>& round_trips);
+  // Each frame: once both medians are known, picks again, once per session and only in its first
+  // RELINK_FRAMES, so the delay never moves in a fight. Returns the delay it replaced when it did.
+  std::optional<int> Relink(int my_rtt_ms, int peer_rtt_ms, int direct_rtt_ms = -1);
+  // The delay to play this frame at; `chosen` as in Start (the player may change it mid-match).
+  int Delay(std::optional<int> chosen) const;
+  // The rollback window for the link and `delay` (BASE_WINDOW with no link time known).
+  int Window(int delay) const;
+  // The delay picked from ping (nullopt: none measured yet).
+  std::optional<int> Picked() const { return m_picked; }
+  bool Relinked() const { return m_relinked; }
+  // The pick can't change any more this session: Relink does nothing.
+  bool Final() const { return m_relinked || m_frames >= RELINK_FRAMES; }
+  // The one-way link time the pick used, in ms (-1: none measured).
+  double OneWayMs() const { return m_one_way_ms; }
+
+private:
+  std::optional<int> m_picked;
+  bool m_relinked = false;
+  int m_frames = 0;
+  double m_one_way_ms = -1;
+};
+
 bool WaitForFriendsRoster(const Orca::Net::Session& session, bool joining, bool doubles);
 std::optional<std::vector<int>> DropMissingFriends(Orca::Net::Session& session, bool doubles);
 
