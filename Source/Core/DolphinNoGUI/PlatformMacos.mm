@@ -10,6 +10,7 @@
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
+#include "Core/Orca/UX/TextEntry.h"
 #include "Core/Orca/UX/YgOrb.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -851,7 +852,14 @@ void PlatformMacOS::ProcessEvents()
       const NSPoint pixel = [view convertPointToBacking:point];
       const NSRect bounds = [view convertRectToBacking:[view bounds]];
       Orca::UX::YgOrb::UpdateControlsPointer(pixel.x, bounds.size.height - pixel.y, m_left_down);
-      const bool hit = Orca::UX::YgOrb::HitControls(pixel.x, bounds.size.height - pixel.y);
+      // An Orca screen that holds the keyboard takes the mouse over its panel (UX/TextEntry.h);
+      // clicks elsewhere still pass through to the app's page.
+      const bool inside = point.x >= 0 && point.y >= 0 && point.x < [view bounds].size.width &&
+                          point.y < [view bounds].size.height;
+      Orca::UX::TextEntry::Mouse(inside ? pixel.x : -1, inside ? bounds.size.height - pixel.y : -1,
+                                 m_left_down ? 1u : 0u);
+      const bool hit = Orca::UX::YgOrb::HitControls(pixel.x, bounds.size.height - pixel.y) ||
+                       Orca::UX::TextEntry::OverForm(pixel.x, bounds.size.height - pixel.y);
       if (IsEmbedded() && hit != m_embed_controls_hit)
       {
         m_embed_controls_hit = hit;
@@ -874,7 +882,21 @@ void PlatformMacOS::ProcessEvents()
       shortcuts.SetFocus(IsEmbedded() ? IsWindowFocused() :
                                         ([m_window isKeyWindow] && [NSApp isActive]));
       const auto type = [event type];
-      if (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged)
+      // An Orca screen takes typing: its keys go there, and no shortcut, Orca key or game sees a
+      // press (the input gate is closed too). Releases pass, so nothing stays held.
+      if (type == NSEventTypeKeyDown &&
+          Orca::UX::TextEntry::Swallows(Orca::UX::TextEntry::Capturing(), false))
+      {
+        const auto flags = [event modifierFlags];
+        Orca::UX::TextEntry::Press(Orca::UX::TextEntry::KeyFromMac([event keyCode]),
+                                   (flags & NSEventModifierFlagShift) != 0);
+        NSString* typed = [event characters];
+        if (typed && !(flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)))
+          Orca::UX::TextEntry::Type([typed UTF8String] ? [typed UTF8String] : "");
+        handled = true;
+      }
+      if (!handled &&
+          (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged))
       {
         const auto flags = [event modifierFlags];
         const unsigned mods =
@@ -900,10 +922,13 @@ void PlatformMacOS::ProcessEvents()
         const NSRect bounds = [view convertRectToBacking:[view bounds]];
         const bool down = [event type] == NSEventTypeLeftMouseDown;
         m_left_down = down;
+        Orca::UX::TextEntry::LogMouseButton(0, down);
+        Orca::UX::TextEntry::Mouse(pixel.x, bounds.size.height - pixel.y, down ? 1u : 0u);
         Orb::UpdateControlsPointer(pixel.x, bounds.size.height - pixel.y, down);
         handled = down ? Orb::ClickControls(pixel.x, bounds.size.height - pixel.y,
                                             IsEmbedded() ? OutKey : nullptr) :
                          Orb::HitControls(pixel.x, bounds.size.height - pixel.y);
+        handled = handled || Orca::UX::TextEntry::OverForm(pixel.x, bounds.size.height - pixel.y);
       }
       // The embedded app owns keyboard focus and relays feedback / host-menu on stdin.
       else if (!handled && !IsEmbedded() && [event type] == NSEventTypeKeyDown &&

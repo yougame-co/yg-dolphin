@@ -36,6 +36,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Orca/PanicDiag.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
 #include "Core/Orca/Session/Keyframe.h"
@@ -470,8 +471,11 @@ int SyncTestLoadEvery()
 
 SnapshotRing& Ring()
 {
-  static SnapshotRing ring(static_cast<std::size_t>(std::max(s_synctest_k, s_bench_k)) +
-                           static_cast<std::size_t>(SyncTestLoadEvery()) + 1);
+  // The keyframe test loads an image that far back: undoing the NAND writes since needs the ring's
+  // oldest snapshot to be older.
+  const int keyframe_k = s_keyframe_test >= 0 ? KEYFRAME_TEST_FRAMES : 0;
+  static SnapshotRing ring(static_cast<std::size_t>(
+      std::max({s_synctest_k, s_bench_k, keyframe_k}) + SyncTestLoadEvery() + 1));
   return ring;
 }
 
@@ -1290,6 +1294,11 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   const bool first_pass_here = frame_here > s_max_frame;  // false on re-runs
   if (first_pass_here)
     s_shown_frame.store(frame_here, std::memory_order_relaxed);
+  // YG_PANICDIAG_AT=<frame>: the invalid-access dump (Orca/PanicDiag.h) at that frame's first
+  // pass, so a rig run can time it in a warm session.
+  static const int s_panic_diag_at = std::atoi(Orca::GetEnv("YG_PANICDIAG_AT").c_str());
+  if (s_panic_diag_at > 0 && first_pass_here && frame_here == s_panic_diag_at)
+    Orca::PanicDiag::DumpOnce(system, 0, false);
   // Call the in-game UI's frame hook as an online match would, before any save and on re-runs too.
   // Ports come from ORCA_UX_TEST_NAMES (comma-separated, else port 1 alone), with controls from
   // ORCA_UX_TEST_CONTROLS (comma-separated hex profiles in UX/NameTags.h layout, "-" for none).

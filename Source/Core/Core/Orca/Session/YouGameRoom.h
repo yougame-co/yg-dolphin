@@ -55,6 +55,9 @@ struct RoomOptions
   // With no room_code, ask the app whether the player opened an invite. Only at launch: a room
   // opened later, after a leave, is always new.
   bool ask_app_for_room = true;
+  // Dolphin's own netplay (Orca/Netplay.h): the room only finds the players and carries their ENet
+  // datagrams (SendNetplay, TakeNetplay). No rollback session, keyframes or drop-in.
+  bool netplay = false;
 };
 
 // Where the host's keyframe is, for a joining friend (Orca::Net::KeyframeStore).
@@ -276,6 +279,9 @@ public:
   // Process-wide generation of this room connection. Reopening creates a new room/socket, even
   // when its code is the same; immutable, so it can be read on any thread.
   u64 Generation() const;
+  // Changes when this room's replay stream starts over (a same-seat reconnect): the recorder then
+  // sends its header and the history so far again. Any thread.
+  u64 ReplayEpoch() const;
   // The roster's name for a seat (this player's included); "" when nobody holds it.
   std::string SeatName(int seat) const;
   // A joiner's own controls and queue identity exactly as its hello carries them (none past their
@@ -306,6 +312,8 @@ public:
   std::string Queue() const;
   // Gameplay policy: doubles uses the friends four-seat select until team rules/results ship.
   std::string PlayQueue() const;
+  // A cup match whose ticket carries rules (CupSetWins): it plays under the locked online rules.
+  bool CupRules() const;
   bool Doubles() const;
   // Complete seat-to-team assignment from the room, otherwise empty. No guest writes.
   std::map<int, int> Teams() const;
@@ -369,6 +377,13 @@ public:
   // ORCA_TEST_ROOM_CLOSE_CODE=1013 exercises that close classification.
   void TestDropConnection(std::chrono::seconds ticket_age = {});
 
+  // ---- Dolphin netplay (RoomOptions::netplay) ----
+  // An ENet datagram for the player at `seat`: on its direct link while that link is up and
+  // hearing from it, otherwise batched onto the relay. Any thread; never blocks.
+  void SendNetplay(int seat, std::string_view datagram);
+  // The datagrams received since the last call, as (sender's seat, bytes). Any thread.
+  std::vector<std::pair<int, std::string>> TakeNetplay();
+
 private:
   YouGameRoom(RoomOptions options, bool start_io);
   friend std::vector<RoomTestSnapshot> TraceRoomForTest(const RoomOptions&,
@@ -386,6 +401,9 @@ class SetTally
 public:
   static constexpr int SET_WINS = 2;
   static constexpr int SET_GAMES = 7;
+  SetTally() = default;
+  // A set of another length: `wins` to take it, void after `wins` * 2 + 3 games (7 for a best of 3).
+  explicit SetTally(int wins) : m_need(wins), m_limit(wins * 2 + 3) {}
   struct End
   {
     // The set's winner (a participant id); empty: the set is void.
@@ -399,12 +417,42 @@ public:
   // Games with a verdict so far, void and drawn ones included.
   int Games() const { return m_games; }
   void Reset();
+  // Games a cup set already played in a room that was lost (CupCarriedGames), before this room's
+  // first game: their winners count toward the set. False, and nothing changes, once a game was
+  // counted or when the winners would end the set.
+  bool Seed(const std::vector<std::string>& winners);
 
 private:
   std::map<std::string, int> m_wins;
+  int m_need = SET_WINS;
+  int m_limit = SET_GAMES;
   int m_games = 0;
   bool m_ended = false;
 };
+
+// A cup match's rules from its room ticket (exposed for tests), read from the signed payload's
+// tournament pairing (`tr.rules`, the site's tournaments.rules). nullopt: the pairing has no rules
+// (or the ticket can't be read), so the match plays as before: one game, the players' own rules.
+// Otherwise the wins a player needs to take the match: 1 (best of 1), 2 (best of 3) or 3 (best of
+// 5). A cup with rules plays under the locked online rules.
+std::optional<int> CupSetWins(std::string_view ticket);
+
+// A cup set's games already played in a lost room (exposed for tests), from the ticket's
+// `tr.rules.played`: [{"winner": "<participant id>", ...}], in order, void and drawn games left
+// out. nullopt with *refused false: none carried. nullopt with *refused true: a list the site never
+// signs (it decides the set, holds a whole set, names a third player or has an unreadable entry),
+// so the room plays from 0-0. `digest` (16 hex) is what both seats compare in their hellos.
+struct CupCarry
+{
+  std::vector<std::string> winners;
+  std::string digest;
+  // Each carried game's report id number (the N of "g<N>"), when every game names one.
+  std::optional<std::vector<int>> reports;
+};
+std::optional<CupCarry> CupCarriedGames(std::string_view ticket, bool* refused = nullptr);
+// The `carried` field of a cup set's game report: the games this room's tally played on from,
+// none after a 0-0 start, or nothing to send when a carried game's report id is unknown.
+std::string CupCarriedEcho(const CupCarry* carry, bool agreed);
 
 // A ranked game's `game-start` for the room's match (exposed for tests):
 // {"t":"game-start","matchId":"<match>","id":"g<start>"}, the id the game's `game-report` carries.
@@ -491,6 +539,8 @@ struct RoomTestStep
     PageEvent,
     SessionActive,
     Tournament,
+    // A cup match's ticket (`text`): a tournament ticket whose payload may carry rules.
+    CupTicket,
     OfferKeyframe,
     AppCaps,
     SocketMessage,

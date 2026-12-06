@@ -53,6 +53,7 @@ struct State
   File::IOFile file;
   std::map<Key, std::vector<u8>> entries;
   size_t read = 0;
+  size_t seeded = 0;
   size_t found = 0;
   size_t added = 0;
 };
@@ -139,12 +140,38 @@ bool ReadRecords(const std::string& path, std::map<Key, std::vector<u8>>* entrie
   }
 }
 
+// Orca: the compiled shaders a build carries beside its program (shaders/D3D-fxc.cache, made with
+// the d3dcompiler_47.dll beside it), read-only and held in memory only. A native test build's user
+// folder starts empty and nothing merges a cache into it, so without these its first boot compiled
+// every ubershader (about 30 s). A record whose key differs (another compiler or generator) is never
+// looked up, so a stale file only costs the compiles it would have saved.
+void ReadSeed(State& state)
+{
+  const std::string seed = File::GetExeDirectory() + "/shaders/D3D-fxc.cache";
+  if (!File::Exists(seed))
+    return;
+  std::map<Key, std::vector<u8>> seeded;
+  ReadRecords(seed, &seeded);
+  for (auto& [key, bytecode] : seeded)
+  {
+    if (state.entries.try_emplace(key, std::move(bytecode)).second)
+      state.seeded++;
+  }
+}
+
+void OpenUserFile(State& state);
+
 void OpenLocked(State& state)
 {
   if (state.opened)
     return;
   state.opened = true;
+  OpenUserFile(state);
+  ReadSeed(state);
+}
 
+void OpenUserFile(State& state)
+{
   const std::string path = FilePath();
   const bool whole = ReadRecords(path, &state.entries);
   state.read = state.entries.size();
@@ -265,12 +292,12 @@ void Close()
   if (!state.opened)
     return;
   NOTICE_LOG_FMT(VIDEO,
-                 "Orca: FXC cache: {} shaders read from {}, {} compiles found there, {} compiled "
-                 "and added",
-                 state.read, FilePath(), state.found, state.added);
+                 "Orca: FXC cache: {} shaders read from {}, {} more from the build's own, {} "
+                 "compiles found there, {} compiled and added",
+                 state.read, FilePath(), state.seeded, state.found, state.added);
   state.file.Close();
   state.entries.clear();
   state.opened = false;
-  state.read = state.found = state.added = 0;
+  state.read = state.seeded = state.found = state.added = 0;
 }
 }  // namespace D3DCommon::FxcCache
