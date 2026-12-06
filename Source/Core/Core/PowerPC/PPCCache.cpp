@@ -146,6 +146,15 @@ void Cache::Store(Memory::MemoryManager& memory, u32 addr)
 
 void Cache::FlushAll(Memory::MemoryManager& memory)
 {
+  // Nothing valid: nothing to write back, and the lookup tables (megabytes) are already clear. With
+  // the data cache off, every savestate and rollback load comes here.
+  if (std::ranges::all_of(valid, [](u8 ways) { return ways == 0; }))
+  {
+    plru.fill(0);
+    modified.fill(0);
+    return;
+  }
+
   for (size_t set = 0; set < CACHE_SETS; set++)
   {
     for (size_t way = 0; way < CACHE_WAYS; way++)

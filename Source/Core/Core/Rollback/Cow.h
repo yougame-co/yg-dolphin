@@ -72,14 +72,49 @@ bool IsArmedFor(const void* owner);
 // Takes a snapshot and opens an empty undo log for it. Returns its id (never 0).
 u64 Snapshot();
 bool Has(u64 id);
-// Puts RAM back as it was at snapshot `id`, calling changed() for each 4 KB block that differed.
+// Puts RAM back as it was at snapshot `id`, calling changed() once for each granule
+// (UndoLog::GRANULE bytes, or the page if smaller) written since that differs, just before it is
+// overwritten: `live` holds its current bytes and `saved` the ones it gets back. Granules that
+// already match are neither reported nor written. Calls come in no particular address order.
 // Newer snapshots are dropped and `id` becomes the newest, with an empty log. False if `id` is
 // not held.
-bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed);
-// Forgets snapshot `id`; its saved pages merge into the next older snapshot's log.
+using ChangedBlock =
+    std::function<void(u32 physical_address, u32 length, const u8* live, const u8* saved)>;
+// `alongside`, if set, runs once during the restore, on a helper thread when one is free; it must
+// not touch tracked RAM (the L1 cache, for one). It runs even when the restore fails.
+bool Restore(u64 id, const ChangedBlock& changed, const std::function<void()>& alongside = {});
+// Forgets snapshot `id`; its saved pages merge into the next older snapshot's log. While a worker
+// checksum hashes `id`, the drop waits until it ends.
 void Drop(u64 id);
 // RamChecksum (Rollback.h) of RAM as it was at snapshot `id`, rebuilt from live RAM and the logs.
-std::optional<u64> Checksum(u64 id);
+// With `blocks`, also its block map, the same as RamChecksum's.
+std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks = nullptr);
+
+// The same checksum and block map, hashed on a worker thread so the caller's frame doesn't pay
+// for all of RAM. The worker takes the lock for one batch of pages at a time, so writes, restores
+// and drops can land between batches; each batch reads each page as it was at `id` then. False
+// if `id` is not held or another worker checksum is running.
+bool StartChecksum(u64 id);
+struct ChecksumResult
+{
+  u64 hash = 0;
+  std::vector<u16> blocks;
+};
+enum class ChecksumProgress
+{
+  None,     // no worker checksum of `id` started (or its result was already taken)
+  Running,  // not done yet
+  Done,     // *result filled, handed out once
+  Abandoned,  // `id` was rewound away or tracking stopped before the worker finished
+};
+ChecksumProgress TakeChecksum(u64 id, ChecksumResult* result);
+// Tests: pages per worker batch (0: the default), and a call on the worker between batches.
+void SetChecksumBatchForTest(std::size_t pages, std::function<void()> between_batches);
+// Tests: the fewest open pages whose shadow compares are shared with helper threads (0: the
+// default), when there are helpers (YG_COW_DIFF_THREADS).
+void SetParallelDiffPagesForTest(std::size_t pages);
+// Tests: granule saves on or off (YG_COW_GRANULES=1 sets the default). Only while disarmed.
+void SetGranuleSavesForTest(bool on);
 
 // Called first by the fault handlers. True if `address` is a protected page of tracked RAM; the
 // page is then saved and made writable so the faulting write can be retried.
@@ -97,8 +132,11 @@ void StopTracking();
 struct Counters
 {
   u64 faults = 0;
+  u64 fault_ns = 0;  // in the handler, after the OS delivered the fault (rig trace)
   u64 pages_recorded = 0;  // saved by faults
-  u64 pages_copied = 0;    // hot pages copied up front
+  u64 pages_copied = 0;    // hot pages copied up front (with granule saves: shadows made)
+  u64 pages_diffed = 0;    // shadowed pages compared with their shadows (granule saves)
+  u64 granules_logged = 0;  // granules those comparisons logged
   u64 pages_reprotected = 0;
   u64 remaps = 0;  // mapping changes while armed
 };
