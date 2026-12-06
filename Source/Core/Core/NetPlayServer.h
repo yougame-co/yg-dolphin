@@ -5,6 +5,7 @@
 
 #include <SFML/Network/Packet.hpp>
 
+#include <array>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -63,6 +64,9 @@ public:
   void SetWiimoteMapping(const PadMappingArray& mappings);
 
   void AdjustPadBufferSize(unsigned int size);
+  // Orca netplay, joining mid-game: the next start sends every client this state file with the
+  // saves, and each boots from it (as the host does: NetPlayClient::SetJoinStatePath). Main thread.
+  void SetJoinState(std::string path) { m_join_state_path = std::move(path); }
   void SetHostInputAuthority(bool enable);
 
   void KickPlayer(PlayerId player);
@@ -144,6 +148,13 @@ private:
   void UpdatePadMapping();
   void UpdateGBAConfig();
   void UpdateWiimoteMapping();
+  // Orca netplay: a player who leaves mid-game no longer stops it for everyone. Their controllers become
+  // ghosts: the server sends every client neutral input for them, one entry for each entry the lowest live
+  // controller of the same kind sends, so all clients consume the same stream and the game goes on. The
+  // ghosts are freed (mappings cleared) when the game stops, before anyone else can connect.
+  void OrcaGhostDeparted(PlayerId pid);
+  void OrcaGhostTick(bool wiimote, const std::array<u32, 4>& entries);
+  void OrcaReleaseGhosts();
   std::vector<std::pair<std::string, std::string>> GetInterfaceListInternal() const;
   void ChunkedDataThreadFunc();
   void ChunkedDataSend(sf::Packet&& packet, PlayerId pid, const TargetMode target_mode);
@@ -170,9 +181,15 @@ private:
   PadMappingArray m_pad_map;
   GBAConfigArray m_gba_config;
   PadMappingArray m_wiimote_map;
+  std::array<bool, 4> m_orca_ghost_pad{};
+  std::array<bool, 4> m_orca_ghost_wiimote{};
+  std::array<u64, 4> m_orca_pad_sent{};
+  std::array<u64, 4> m_orca_wiimote_sent{};
+  u32 m_orca_sent_game = 0;
   unsigned int m_save_data_synced_players = 0;
   unsigned int m_codes_synced_players = 0;
   bool m_saves_synced = true;
+  std::string m_join_state_path;
   bool m_codes_synced = true;
   bool m_start_pending = false;
   bool m_host_input_authority = false;

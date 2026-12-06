@@ -102,10 +102,24 @@ void VideoBackendBase::Video_OutputXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride
 
   auto& system = Core::System::GetInstance();
   auto& core_timing = system.GetCoreTiming();
+  auto& fifo = system.GetFifo();
 
-  if (!g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender())
+  if (!g_ActiveConfig.bImmediateXFB && !VideoCommon_CPUSkipsRender() && fifo.DualCoreNG())
   {
-    system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Swap);
+    // Next-gen dual core: the video thread presents the frame when it gets here in the command
+    // stream, and the CPU thread goes on with the next one. It waits only for the previous frame's
+    // present, so it is never more than a frame ahead of the screen.
+    const TimePoint presentation_time = core_timing.GetTargetHostTime(ticks);
+    const u64 swap = fifo.QueueSwap([=] {
+      // As the request queue does before its events.
+      g_vertex_manager->Flush();
+      g_presenter->ViSwap(xfb_addr, fb_width, fb_stride, fb_height, ticks, presentation_time);
+    });
+    fifo.WaitForSwap(swap - 1);
+  }
+  else if (!g_ActiveConfig.bImmediateXFB && !VideoCommon_CPUSkipsRender())
+  {
+    fifo.SyncGPU(Fifo::SyncGPUReason::Swap);
 
     const TimePoint presentation_time = core_timing.GetTargetHostTime(ticks);
     AsyncRequests::GetInstance()->PushEvent([=] {
@@ -123,9 +137,15 @@ void VideoBackendBase::Video_OutputXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride
       ticks + (system.GetSystemTimers().GetTicksPerSecond() * refresh_rate_den / refresh_rate_num);
   const auto next_swap_estimated_time = core_timing.GetTargetHostTime(next_swap_estimated_ticks);
 
-  AsyncRequests::GetInstance()->PushEvent([=] {
+  auto estimate = [=] {
     g_presenter->SetNextSwapEstimatedTime(next_swap_estimated_ticks, next_swap_estimated_time);
-  });
+  };
+  // After the present above, which next-gen dual core queues in the command stream.
+  fifo.SetNextFieldTicks(next_swap_estimated_ticks);
+  if (fifo.DualCoreNG())
+    fifo.QueueAtStreamPosition(std::move(estimate));
+  else
+    AsyncRequests::GetInstance()->PushEvent(std::move(estimate));
 }
 
 u32 VideoBackendBase::Video_GetQueryResult(PerfQueryType type)
@@ -280,6 +300,19 @@ void VideoBackendBase::DoState(PointerWrap& p)
     VideoCommon_DoState(p);
     return;
   }
+
+  // Next-gen dual core: a rollback ring snapshot runs here on the CPU thread and does not wait for
+  // the video thread (see VideoCommon_SetStreamSnapshotSlot).
+  if (VideoCommon_IsStreamSnapshot())
+  {
+    VideoCommon_DoState(p);
+    return;
+  }
+  // A full state (savestate, keyframe, machine image) taken while emulation runs: the video thread
+  // must first reach the CPU thread's position, or the state pairs the CPU thread's registers with
+  // older video state and a load preprocesses the commands between them a second time.
+  if (system.GetFifo().DualCoreNG())
+    system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
 
   AsyncRequests::GetInstance()->PushBlockingEvent([&] { VideoCommon_DoState(p); });
 
