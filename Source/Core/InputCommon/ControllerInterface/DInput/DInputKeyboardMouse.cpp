@@ -4,7 +4,9 @@
 #include "InputCommon/ControllerInterface/DInput/DInputKeyboardMouse.h"
 
 #include <algorithm>
+#include <string_view>
 
+#include "Common/HRWrap.h"
 #include "Common/Logging/Log.h"
 
 #include "Core/Core.h"
@@ -60,6 +62,38 @@ static const struct
 static bool s_keyboard_mouse_exists;
 static HWND s_hwnd;
 
+// Background access, which reads keys whether or not Orca's window is in front, is refused on some
+// Windows 11 installs (E_NOTIMPL). DirectInput's foreground mode is no way out: it needs a top-level
+// window of this process, and an embedded Orca window is a child of the app's. Such a device reads
+// the same keys through the Win32 key state instead, only while the window is in front.
+static bool SetBackgroundAccess(LPDIRECTINPUTDEVICE8 device, std::string_view name)
+{
+  const HRESULT hr = device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+  if (SUCCEEDED(hr))
+    return true;
+  WARN_LOG_FMT(CONTROLLERINTERFACE,
+               "DirectInput {} refused background access ({}); reading it through the Win32 key "
+               "state while the window is in front",
+               name, Common::HRWrap(hr));
+  return false;
+}
+
+static LPDIRECTINPUTDEVICE8 CreateSystemDevice(IDirectInput8* const idi8, REFGUID guid,
+                                               LPCDIDATAFORMAT format, std::string_view name)
+{
+  LPDIRECTINPUTDEVICE8 device = nullptr;
+  HRESULT hr = idi8->CreateDevice(guid, &device, nullptr);
+  if (SUCCEEDED(hr))
+    hr = device->SetDataFormat(format);
+  if (SUCCEEDED(hr) && SetBackgroundAccess(device, name))
+    return device;
+  if (FAILED(hr))
+    ERROR_LOG_FMT(CONTROLLERINTERFACE, "DirectInput {} failed: {}", name, Common::HRWrap(hr));
+  if (device)
+    device->Release();
+  return nullptr;
+}
+
 void InitKeyboardMouse(IDirectInput8* const idi8, HWND hwnd)
 {
   if (s_keyboard_mouse_exists)
@@ -72,28 +106,55 @@ void InitKeyboardMouse(IDirectInput8* const idi8, HWND hwnd)
   // other devices
   // so there can be a separated Keyboard and mouse, as well as combined KeyboardMouse
 
-  LPDIRECTINPUTDEVICE8 kb_device = nullptr;
-  LPDIRECTINPUTDEVICE8 mo_device = nullptr;
-
   // These are "virtual" system devices, so they are always there even if we have no physical
-  // mouse and keyboard plugged into the computer
-  if (SUCCEEDED(idi8->CreateDevice(GUID_SysKeyboard, &kb_device, nullptr)) &&
-      SUCCEEDED(kb_device->SetDataFormat(&c_dfDIKeyboard)) &&
-      SUCCEEDED(kb_device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)) &&
-      SUCCEEDED(idi8->CreateDevice(GUID_SysMouse, &mo_device, nullptr)) &&
-      SUCCEEDED(mo_device->SetDataFormat(&c_dfDIMouse2)) &&
-      SUCCEEDED(mo_device->SetCooperativeLevel(nullptr, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)))
+  // mouse and keyboard plugged into the computer. A null device is read through Win32 instead.
+  const LPDIRECTINPUTDEVICE8 kb_device =
+      CreateSystemDevice(idi8, GUID_SysKeyboard, &c_dfDIKeyboard, "keyboard");
+  const LPDIRECTINPUTDEVICE8 mo_device =
+      CreateSystemDevice(idi8, GUID_SysMouse, &c_dfDIMouse2, "mouse");
+  g_controller_interface.AddDevice(std::make_shared<KeyboardMouse>(kb_device, mo_device));
+}
+
+UINT DInputKeyToVirtualKey(BYTE dik, HKL layout)
+{
+  // Keys whose scan code maps to another key's virtual key: Pause shares NumLock's code, and the
+  // numpad digits map to the navigation keys they double as with NumLock off.
+  switch (dik)
   {
-    g_controller_interface.AddDevice(std::make_shared<KeyboardMouse>(kb_device, mo_device));
-    return;
+  case DIK_PAUSE:
+    return VK_PAUSE;
+  case DIK_NUMLOCK:
+    return VK_NUMLOCK;
+  case DIK_NUMPAD0:
+    return VK_NUMPAD0;
+  case DIK_NUMPAD1:
+    return VK_NUMPAD1;
+  case DIK_NUMPAD2:
+    return VK_NUMPAD2;
+  case DIK_NUMPAD3:
+    return VK_NUMPAD3;
+  case DIK_NUMPAD4:
+    return VK_NUMPAD4;
+  case DIK_NUMPAD5:
+    return VK_NUMPAD5;
+  case DIK_NUMPAD6:
+    return VK_NUMPAD6;
+  case DIK_NUMPAD7:
+    return VK_NUMPAD7;
+  case DIK_NUMPAD8:
+    return VK_NUMPAD8;
+  case DIK_NUMPAD9:
+    return VK_NUMPAD9;
+  case DIK_DECIMAL:
+    return VK_DECIMAL;
+  default:
+    break;
   }
-
-  ERROR_LOG_FMT(CONTROLLERINTERFACE, "KeyboardMouse device failed to be created");
-
-  if (kb_device)
-    kb_device->Release();
-  if (mo_device)
-    mo_device->Release();
+  // A DirectInput key code is the scan code, with the top bit for the E0-prefixed keys.
+  UINT scan_code = dik;
+  if (scan_code & 0x80)
+    scan_code = 0xe000 | (scan_code & 0x7f);
+  return MapVirtualKeyExW(scan_code, MAPVK_VSC_TO_VK_EX, layout);
 }
 
 void SetKeyboardMouseWindow(HWND hwnd)
@@ -110,12 +171,16 @@ KeyboardMouse::~KeyboardMouse()
   // attempt, it will get stuck in an infinite (while) loop inside dinput8.dll. Given that it can't
   // be otherwise be reproduced (not even with sleeps), we can just ignore the problem.
 
-  // kb
-  m_kb_device->Unacquire();
-  m_kb_device->Release();
-  // mouse
-  m_mo_device->Unacquire();
-  m_mo_device->Release();
+  if (m_kb_device)
+  {
+    m_kb_device->Unacquire();
+    m_kb_device->Release();
+  }
+  if (m_mo_device)
+  {
+    m_mo_device->Unacquire();
+    m_mo_device->Release();
+  }
 }
 
 KeyboardMouse::KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device,
@@ -124,9 +189,9 @@ KeyboardMouse::KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device,
 {
   s_keyboard_mouse_exists = true;
 
-  if (FAILED(m_kb_device->Acquire()))
+  if (m_kb_device && FAILED(m_kb_device->Acquire()))
     WARN_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to acquire. We'll retry later");
-  if (FAILED(m_mo_device->Acquire()))
+  if (m_mo_device && FAILED(m_mo_device->Acquire()))
     WARN_LOG_FMT(CONTROLLERINTERFACE, "Mouse device failed to acquire. We'll retry later");
 
   // KEYBOARD
@@ -140,9 +205,11 @@ KeyboardMouse::KeyboardMouse(const LPDIRECTINPUTDEVICE8 kb_device,
   AddCombinedInput("Ctrl", {"LCONTROL", "RCONTROL"});
 
   // MOUSE
+  // Read through Win32, the mouse has its buttons and the cursor but no movement axes.
   DIDEVCAPS mouse_caps = {};
   mouse_caps.dwSize = sizeof(mouse_caps);
-  m_mo_device->GetCapabilities(&mouse_caps);
+  if (m_mo_device)
+    m_mo_device->GetCapabilities(&mouse_caps);
   // mouse buttons
   // We don't use caps here due to reporting inconsistencies
   for (u8 i = 0; i < std::size(m_state_in.mouse.rgbButtons); ++i)
@@ -216,10 +283,83 @@ void KeyboardMouse::UpdateCursorInput()
   m_state_in.cursor.y = (ControlState(point.y) / win_height * 2 - 1) * window_scale.y;
 }
 
+bool KeyboardMouse::WindowInFront() const
+{
+  const HWND window = s_hwnd;
+  const HWND front = GetForegroundWindow();
+  if (!window || !front)
+    return false;
+  // Embedded, the root is the app's window, which keeps the focus while the game is shown.
+  return GetAncestor(front, GA_ROOT) == GetAncestor(window, GA_ROOT);
+}
+
+void KeyboardMouse::ReadWin32Keyboard()
+{
+  std::fill(std::begin(m_state_in.keyboard), std::end(m_state_in.keyboard), BYTE(0));
+  if (!WindowInFront())
+    return;
+
+  // The key state follows the layout of the thread that has the focus.
+  const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+  if (layout != m_win32_layout || !m_win32_keys_mapped)
+  {
+    for (const auto& key : named_keys)
+      m_win32_virtual_keys[key.code] = DInputKeyToVirtualKey(key.code, layout);
+    m_win32_layout = layout;
+    m_win32_keys_mapped = true;
+  }
+
+  for (const auto& key : named_keys)
+  {
+    const UINT virtual_key = m_win32_virtual_keys[key.code];
+    if (virtual_key != 0 && (GetAsyncKeyState(static_cast<int>(virtual_key)) & 0x8000) != 0)
+      m_state_in.keyboard[key.code] = 0x80;
+  }
+}
+
+void KeyboardMouse::ReadWin32MouseButtons()
+{
+  static constexpr int buttons[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+  m_state_in.mouse = {};
+  if (!WindowInFront())
+    return;
+  for (size_t i = 0; i < std::size(buttons); ++i)
+  {
+    if ((GetAsyncKeyState(buttons[i]) & 0x8000) != 0)
+      m_state_in.mouse.rgbButtons[i] = 0x80;
+  }
+}
+
 Core::DeviceRemoval KeyboardMouse::UpdateInput()
 {
   UpdateCursorInput();
 
+  if (m_mo_device)
+    UpdateDInputMouse();
+  else
+    ReadWin32MouseButtons();
+
+  if (!m_kb_device)
+  {
+    ReadWin32Keyboard();
+    return Core::DeviceRemoval::Keep;
+  }
+
+  HRESULT kb_hr = m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
+  if (kb_hr == DIERR_INPUTLOST || kb_hr == DIERR_NOTACQUIRED)
+  {
+    INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to get state");
+    if (SUCCEEDED(m_kb_device->Acquire()))
+      m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
+    else
+      INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to re-acquire, we'll retry later");
+  }
+
+  return Core::DeviceRemoval::Keep;
+}
+
+void KeyboardMouse::UpdateDInputMouse()
+{
   DIMOUSESTATE2 tmp_mouse;
 
   // if mouse position hasn't been updated in a short while, skip a dev state
@@ -255,18 +395,6 @@ Core::DeviceRemoval KeyboardMouse::UpdateInput()
     // copy over the buttons
     std::copy_n(tmp_mouse.rgbButtons, std::size(tmp_mouse.rgbButtons), m_state_in.mouse.rgbButtons);
   }
-
-  HRESULT kb_hr = m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
-  if (kb_hr == DIERR_INPUTLOST || kb_hr == DIERR_NOTACQUIRED)
-  {
-    INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to get state");
-    if (SUCCEEDED(m_kb_device->Acquire()))
-      m_kb_device->GetDeviceState(sizeof(m_state_in.keyboard), &m_state_in.keyboard);
-    else
-      INFO_LOG_FMT(CONTROLLERINTERFACE, "Keyboard device failed to re-acquire, we'll retry later");
-  }
-
-  return Core::DeviceRemoval::Keep;
 }
 
 std::string KeyboardMouse::GetName() const

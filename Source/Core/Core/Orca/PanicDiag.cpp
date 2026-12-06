@@ -32,6 +32,19 @@ namespace Orca::PanicDiag
 const std::vector<u32> WORDS = {0x100, 0x300, 0x500, 0x504, 0x900, 0xC00,
                                 0xD8,  0xDC,  0xE0,  0xE4,  0x30,  0x34};
 
+bool FirstAt(u32 pc, bool write)
+{
+  static std::array<u32, 256> s_seen;
+  static size_t s_count = 0;
+  // Instructions are word-aligned, so bit 0 is free.
+  const u32 key = pc | (write ? 1 : 0);
+  const auto end = s_seen.begin() + s_count;
+  if (std::find(s_seen.begin(), end, key) != end || s_count == s_seen.size())
+    return false;
+  s_seen[s_count++] = key;
+  return true;
+}
+
 std::string DescribeWord(u32 physical_address, const std::vector<View>& views)
 {
   std::string line = fmt::format("orca diag word {:08x}:", physical_address);

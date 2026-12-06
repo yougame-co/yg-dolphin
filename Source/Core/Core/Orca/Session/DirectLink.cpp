@@ -96,8 +96,6 @@ constexpr auto FRESH_ICE_RETRY_MAX = 5min;
 // Token bucket on delivered packets. An honest peer sends one per frame, or one every 4 ms while
 // stalled, well under this. Excess datagrams are dropped (the relay still carries them), so a
 // modified peer holding the keys can't flood Receive on the emulator thread.
-constexpr double FLOOD_RATE = 300;
-constexpr double FLOOD_BURST = 64;
 // How often at most to answer an offer refused for an old generation with this side's (`dlr`).
 constexpr auto REFUSAL_ANSWER_GAP = 1s;
 // Candidates go out in batches at most this often (the room allows 120 messages a second).
@@ -827,19 +825,23 @@ struct Link : std::enable_shared_from_this<Link>
   int max_send_us = 0;
   u64 send_us_total = 0, sends_timed = 0, slow_sends = 0;
 
-  // Deliver's token bucket (FLOOD_RATE), under DirectLink::Impl::inbox_mutex, and the authentic
-  // packets it dropped (readable from anywhere).
-  double tokens = FLOOD_BURST;
+  // Deliver's token bucket (DirectOptions::flood_rate), under DirectLink::Impl::inbox_mutex, and
+  // the authentic packets it dropped (readable from anywhere).
+  double tokens = 0;
   std::optional<Clock::time_point> tokens_at;
   std::atomic<u64> flood_drops{0};
 
   // Under inbox_mutex: whether a packet arriving now may be delivered.
-  bool TakeToken(Clock::time_point now)
+  bool TakeToken(Clock::time_point now, double rate, double burst)
   {
     if (tokens_at)
     {
       const double seconds = std::chrono::duration<double>(now - *tokens_at).count();
-      tokens = std::min(FLOOD_BURST, tokens + std::max(0.0, seconds) * FLOOD_RATE);
+      tokens = std::min(burst, tokens + std::max(0.0, seconds) * rate);
+    }
+    else
+    {
+      tokens = burst;
     }
     tokens_at = now;
     if (tokens < 1)
@@ -1277,14 +1279,14 @@ struct DirectLink::Impl
     std::lock_guard lock(inbox_mutex);
     if (epochs[link.peer] != link.epoch)
       return;
-    if (!link.TakeToken(Clock::now()))
+    if (!link.TakeToken(Clock::now(), options.flood_rate, options.flood_burst))
     {
       if (link.flood_drops++ == 0)
       {
         WARN_LOG_FMT(NETPLAY,
                      "Orca direct link: seat {} sends over {} packets a second; the rest of them "
                      "come through the relay only (link {})",
-                     link.slot + 1, FLOOD_RATE, link.generation);
+                     link.slot + 1, options.flood_rate, link.generation);
       }
       return;
     }
