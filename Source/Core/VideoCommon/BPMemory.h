@@ -1173,6 +1173,13 @@ union GenMode
 
   u32 hex;
 };
+
+// Orca: genMode's texgen count, like XF's (XFMemory.h ClampNumTexGenWrite), is kept at 8 at most.
+constexpr u32 ClampGenModeWrite(u32 value)
+{
+  return (value & 15) > 8 ? (value & ~u32{15}) | 8 : value;
+}
+
 template <>
 struct fmt::formatter<GenMode>
 {

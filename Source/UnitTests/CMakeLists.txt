@@ -34,3 +34,6 @@ add_dolphin_test(LocalInputTest InputCommon/LocalInputTest.cpp)
 
 add_dolphin_test(ShortcutsTest InputCommon/ShortcutsTest.cpp)
 add_dolphin_test(ShortcutMappingTest InputCommon/ShortcutMappingTest.cpp)
+if(WIN32)
+  add_dolphin_test(DInputKeyboardMouseTest InputCommon/DInputKeyboardMouseTest.cpp)
+endif()
