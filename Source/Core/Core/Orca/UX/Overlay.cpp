@@ -1178,7 +1178,8 @@ void DrawScene()
                std::max(right - vis.x - pic_size.x * 0.025f, 1.0f));
   }
   const float left = vis.x + margin;
-  float y = DrawCorner(dl, f, ImVec2(corner_x, vis.y + margin), unit);
+  // Under the app's own top strip when it holds the top (osd-top), so the strip covers none of it.
+  float y = DrawCorner(dl, f, ImVec2(corner_x, CornerTop(vis.y, margin, app_top, unit)), unit);
   // Without the button, Dolphin's messages start below the corner.
   if (!yg_top && corner_now > 0)
     OSD::SetObscuredPixelsTop(std::max(static_cast<int>(y), app_top));
@@ -1334,6 +1335,14 @@ int OsdTopPixels(int pixels, float display_height)
   if (pixels <= 0 || !(static_cast<float>(pixels) <= display_height))
     return 0;
   return pixels;
+}
+
+float CornerTop(float vis_top, float margin, int app_top, float unit)
+{
+  const float top = vis_top + margin;
+  if (app_top <= 0)
+    return top;
+  return std::max(top, static_cast<float>(app_top) + 0.8f * unit);
 }
 
 float OverlayUnit(float display_height)

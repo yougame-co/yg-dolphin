@@ -271,6 +271,8 @@ struct Match
   std::chrono::nanoseconds slow_held{};
   SlowPace::Verdict slow_shown = SlowPace::Verdict::Normal;
   Clock::time_point slow_shown_at{};
+  // s_paused_total_ns when the pace last started: paused time is not slow play.
+  s64 slow_paused_ns = 0;
 
   // Each port's player name and own controls, and the frame they apply from. The host decides them
   // and sends them with keyframe offers, so every game writes the same values each frame. A short
@@ -666,10 +668,15 @@ void ClearSlowPace(Match& match)
   match.slow_pace.Clear();
   match.slow_held = {};
   match.slow_shown = SlowPace::Verdict::Normal;
+  match.slow_paused_ns = s_paused_total_ns.load();
 }
 
 void NoteSlowPace(Match& match, int frame)
 {
+  // A pause since the last step (allowed alone, or in a session with no room) left a gap of wall
+  // time with no frames. That is not a slow match: start the pace again from here.
+  if (s_paused_total_ns.load() != match.slow_paused_ns)
+    ClearSlowPace(match);
   const auto now = Clock::now();
   const SlowPace::Verdict verdict = match.slow_pace.Update(
       now, frame, std::chrono::duration_cast<SlowPace::Clock::duration>(match.slow_held));
@@ -4985,7 +4992,7 @@ static std::optional<int> SessionBoundary(
         Orca::UX::SetEnd::Current().OpponentLeftAfterSet(Orca::UX::SetEnd::NowMs());
       if (!room_gone && !ranked_stall && !set_over)
       {
-        Core::DisplayMessage(peer_silent ? std::string(PEER_SILENT_SENTENCE) :
+        Core::DisplayMessage(peer_silent ? std::string(PeerSilentSentence(match.slow_shown)) :
                                            fmt::format("Your friend was disconnected: {}", error),
                              6000);
       }
@@ -5091,7 +5098,7 @@ static std::optional<int> SessionBoundary(
     if (Soft() && survivable && match.joining)
     {
       // Unplugged from the host's game; this one goes on.
-      Orca::UX::ShowNotice(peer_silent ? std::string(PEER_SILENT_SENTENCE) :
+      Orca::UX::ShowNotice(peer_silent ? std::string(PeerSilentSentence(match.slow_shown)) :
                                          "The connection to your friend's game ended. You're "
                                          "playing on your own.");
       BecomeSolo(match, "the session ended", "host-left");
@@ -5099,7 +5106,7 @@ static std::optional<int> SessionBoundary(
       return rewound_to;
     }
     End("session ended");
-    StopEmulation(system, peer_silent ? std::string(PEER_SILENT_SENTENCE) :
+    StopEmulation(system, peer_silent ? std::string(PeerSilentSentence(match.slow_shown)) :
                                         fmt::format("Online match ended: {}",
                                                     error.empty() ? "stopped" : error));
     return rewound_to;
@@ -5487,6 +5494,19 @@ StallBudget::Stalled(Clock::time_point now, std::optional<Clock::time_point> ong
   if (ongoing_since)
     add(*ongoing_since, now);
   return total;
+}
+
+const char* PeerSilentSentence(SlowPace::Verdict slow)
+{
+  switch (slow)
+  {
+  case SlowPace::Verdict::Mine:
+    return "This match couldn't keep running smoothly between your two computers.";
+  case SlowPace::Verdict::Theirs:
+    return "The other player's computer couldn't keep up with this match.";
+  default:
+    return PEER_SILENT_SENTENCE;
+  }
 }
 
 SlowPace::Verdict SlowPace::Update(Clock::time_point now, int frame, Clock::duration held)

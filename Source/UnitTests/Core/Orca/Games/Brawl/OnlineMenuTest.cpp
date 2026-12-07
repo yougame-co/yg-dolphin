@@ -2481,6 +2481,19 @@ TEST(OrcaStallBudget, ASlowButSteadySeatIsNotSilent)
   EXPECT_FALSE(crawl.Steady(t));
 }
 
+// A silent friend ends a slow match in the page's words; any other silence stays plain.
+TEST(OrcaSlowPace, SilenceAfterASlowMatchSaysWhy)
+{
+  using Rollback::OnlineMatch::PeerSilentSentence;
+  using Rollback::OnlineMatch::SlowPace;
+  EXPECT_STREQ(PeerSilentSentence(SlowPace::Verdict::Mine),
+               "This match couldn't keep running smoothly between your two computers.");
+  EXPECT_STREQ(PeerSilentSentence(SlowPace::Verdict::Theirs),
+               "The other player's computer couldn't keep up with this match.");
+  EXPECT_STREQ(PeerSilentSentence(SlowPace::Verdict::Normal),
+               "Your friend's game stopped responding");
+}
+
 // The slow notice: ten whole seconds under 45 fps in a row show it, on the slow side as "mine"
 // and on the side held waiting as "theirs"; a single hitch never does; full speed clears it.
 TEST(OrcaSlowPace, TenSlowSecondsShowItOneHitchNever)

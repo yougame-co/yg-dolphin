@@ -563,6 +563,10 @@ private:
   std::vector<Second> m_seconds;  // the last SLOW_FOR whole seconds, oldest first
   Verdict m_verdict = Verdict::Normal;
 };
+// What a game says when the other side goes silent and the match ends for it. A match that was
+// running slowly (`slow`, the slow notice's verdict) says so in the same words as the page; any
+// other silence keeps the plain "stopped responding".
+const char* PeerSilentSentence(SlowPace::Verdict slow);
 
 // A joiner's own port values: its name in the room (empty: unknown), and its controls and queue
 // identity as its hello sent them (Online::HelloControls, HelloQueue).
