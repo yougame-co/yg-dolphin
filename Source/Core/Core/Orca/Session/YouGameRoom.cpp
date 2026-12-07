@@ -5098,7 +5098,9 @@ struct YouGameRoom::Impl
       std::set<int> away;
       for (const auto& [id, peer] : peers)
       {
-        if (peer.presence.away_since && peer.slot >= 0)
+        // A peer marked away only because our own room socket is reconnecting is not gone: their relay datagrams
+        // ride that socket too, so they go quiet with it. Only the room's word that they left counts.
+        if (peer.presence.away_since && peer.slot >= 0 && !peer.local_room_away)
           away.insert(peer.slot);
       }
       std::lock_guard lock(mutex);

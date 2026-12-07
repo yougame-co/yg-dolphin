@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "Common/Event.h"
 #include "Common/QoSSession.h"
@@ -212,8 +213,9 @@ private:
   } m_crit;
 
   Common::SPSCQueue<AsyncQueueEntry> m_async_queue;
-  // DropOrcaPeerAtPort's request (0: none).
-  std::atomic<u16> m_orca_drop_port = 0;
+  // DropOrcaPeerAtPort's requests, every one kept so friends who drop together all drop at once.
+  std::mutex m_orca_drop_mutex;
+  std::vector<u16> m_orca_drop_ports;
   Common::SPSCQueue<ChunkedDataQueueEntry> m_chunked_data_queue;
 
   SyncIdentifier m_selected_game_identifier;

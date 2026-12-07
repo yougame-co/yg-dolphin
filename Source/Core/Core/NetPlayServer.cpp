@@ -333,7 +333,12 @@ void NetPlayServer::ThreadFunc()
       DEBUG_LOG_FMT(NETPLAY, "Processing async queue event done.");
       m_async_queue.Pop();
     }
-    if (const u16 drop_port = m_orca_drop_port.exchange(0); drop_port != 0)
+    std::vector<u16> drop_ports;
+    {
+      std::lock_guard lk(m_orca_drop_mutex);
+      drop_ports.swap(m_orca_drop_ports);
+    }
+    for (const u16 drop_port : drop_ports)
     {
       for (ENetPeer* peer = m_server->peers; peer < &m_server->peers[m_server->peerCount]; ++peer)
       {
@@ -579,7 +584,8 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
 // called from ---NETPLAY--- thread
 void NetPlayServer::DropOrcaPeerAtPort(u16 port)
 {
-  m_orca_drop_port = port;
+  std::lock_guard lk(m_orca_drop_mutex);
+  m_orca_drop_ports.push_back(port);
 }
 
 unsigned int NetPlayServer::OnDisconnect(const Client& player)
