@@ -71,8 +71,9 @@ constexpr int MAX_RTT_MS = 10000;
 // than this many frames ahead on average; anything less is jitter.
 constexpr int TIME_SYNC_FRAMES = 30;
 constexpr double TIME_SYNC_LEAD = 1.0;
-// Test only (Config::fine_time_sync): a lead above this many frames on average, up to
-// TIME_SYNC_LEAD, is given back by stretching the next TIME_SYNC_FRAMES frames instead.
+// Config::fine_time_sync: a balance beyond this many frames either way, up to TIME_SYNC_LEAD, is
+// evened out over the next TIME_SYNC_FRAMES frames: the side ahead stretches by half of it and the
+// side behind shortens by half, so the two meet without either losing time overall.
 constexpr double FINE_TIME_SYNC_MIN = 0.1;
 // Input lateness. An honest packet carries its sender's inputs up to its own frame plus its delay
 // less one, whatever the link: both come from the same packet. A player whose inputs keep coming
@@ -1850,13 +1851,19 @@ void Session::TrackAdvantage()
     const double average = m_balance_sum / m_balance_samples;
     m_stats.frame_advantage = average;
     m_wait_pending = average > TIME_SYNC_LEAD;
-    // A lead under a frame is given back too, spread over the next window so no frame grows by
-    // more than a fraction of a ms. Local pacing only: frames, inputs and packets stay the same.
+    // A balance under a frame is evened out too, spread over the next window so no frame moves by
+    // more than a fraction of a ms. Each side takes half: the one ahead stretches its frames and the
+    // one behind (a negative balance) shortens its own. Only ever stretching made the two take turns
+    // slowing down on measurement noise and never win the time back: 1015 ran ~59.5 fps, about one
+    // frame lost every 2.5 s (Gate B, 12-07). Local pacing only: frames, inputs and packets stay
+    // the same.
     m_stats.stretch_us = 0;
-    if (m_config.fine_time_sync && average > FINE_TIME_SYNC_MIN && average <= TIME_SYNC_LEAD)
+    if (m_config.fine_time_sync && std::abs(average) > FINE_TIME_SYNC_MIN &&
+        average <= TIME_SYNC_LEAD)
     {
       const double frame_us = 1'000'000.0 / m_config.frame_rate;
-      m_stats.stretch_us = static_cast<int>(std::lround(average * frame_us / TIME_SYNC_FRAMES));
+      const double shift = std::clamp(average, -TIME_SYNC_LEAD, TIME_SYNC_LEAD) / 2;
+      m_stats.stretch_us = static_cast<int>(std::lround(shift * frame_us / TIME_SYNC_FRAMES));
       m_game.StretchPacing(std::chrono::microseconds{m_stats.stretch_us}, TIME_SYNC_FRAMES);
     }
     ++m_stats.sync_windows;

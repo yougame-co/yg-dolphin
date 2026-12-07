@@ -167,8 +167,9 @@ void RingPort::SetPads(int frame, const Orca::Net::Pads& pads)
   for (std::size_t port = 0; port < pads.size(); ++port)
     m_pads[port] = Orca::Net::DecodePad(pads[port]);
   m_saved_since_run = -1;
-  // StretchPacing: a frame's first run starts per_frame later on the throttle's schedule. Not in
-  // a re-run, which is unthrottled and ends by restoring the reference saved before its load.
+  // StretchPacing: a frame's first run starts per_frame later (earlier when negative) on the
+  // throttle's schedule. Not in a re-run, which is unthrottled and ends by restoring the reference
+  // saved before its load.
   if (m_stretch_frames > 0 && !m_resimulating && !m_catching_up && !m_reference_before_load)
   {
     --m_stretch_frames;
@@ -251,7 +252,8 @@ void RingPort::ResetPacing()
 
 void RingPort::StretchPacing(std::chrono::microseconds per_frame, int frames)
 {
-  m_stretch_per_frame = std::max(per_frame, std::chrono::microseconds{});
+  // Negative shortens: the side behind catches up rather than the side ahead only slowing down.
+  m_stretch_per_frame = per_frame;
   m_stretch_frames = std::max(frames, 0);
 }
 

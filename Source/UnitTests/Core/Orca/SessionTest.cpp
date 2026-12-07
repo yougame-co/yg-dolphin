@@ -1929,9 +1929,9 @@ TEST(OrcaSessionTimeSync, StepSessionReadsThePadAgainAfterAWait)
   EXPECT_GT(checked, 5);
 }
 
-// Config::fine_time_sync (test only): a steady lead under one frame is given back by stretching the
-// next window's frames, a lead over one frame still waits, and nothing the session decides changes:
-// the stretch is local pacing only.
+// Config::fine_time_sync: a steady balance under one frame is evened out over the next window, half
+// by each side (the one ahead stretches, the one behind shortens), a lead over one frame still
+// waits, and nothing the session decides changes: the stretch is local pacing only.
 TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
 {
   // Session.cpp's TIME_SYNC_FRAMES, FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD.
@@ -1990,19 +1990,19 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
     }
     ExpectClean(match);
     EXPECT_GT(match.CompareConfirmed(), 2000);
-    // A window asks for a stretch exactly when its balance is in the band, and spreads that much
-    // of a frame period evenly over the next window.
+    // A window asks for a stretch exactly when its balance is in the band (either way), and
+    // spreads half that much of a frame period evenly over the next window.
     for (size_t i = 0; i < played.balances.size(); ++i)
     {
       const double balance = played.balances[i];
-      const bool in_band = fine && balance > FINE_MIN && balance <= LEAD;
+      const bool in_band = fine && std::abs(balance) > FINE_MIN && balance <= LEAD;
       EXPECT_EQ(played.stretches[i].has_value(), in_band)
           << "window " << i << ", balance " << balance;
       if (in_band && played.stretches[i])
       {
         EXPECT_NEAR(static_cast<double>(played.stretches[i]->count()),
-                    balance * frame_us / WINDOW, 1.0);
-        EXPECT_LT(played.stretches[i]->count(), 600);
+                    balance / 2 * frame_us / WINDOW, 1.0);
+        EXPECT_LT(std::abs(played.stretches[i]->count()), 300);
       }
     }
     return played;
@@ -2023,7 +2023,8 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
     EXPECT_EQ(x.balances, y.balances);
   };
 
-  // Half a frame ahead: nearly every window asks for about half a frame back, and nobody waits.
+  // Half a frame ahead: nearly every window asks A for about a quarter frame back (B shortens by
+  // the other quarter), and nobody waits.
   const Played fine = play(true, 10);
   EXPECT_EQ(fine.match->a->session.GetStats().waits, 0);
   EXPECT_EQ(fine.match->b->session.GetStats().waits, 0);
@@ -2039,7 +2040,12 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
   }
   ASSERT_GT(stretched, 0);
   EXPECT_GT(stretched * 10, static_cast<int>(fine.stretches.size()) * 9);
-  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.5, 0.15);
+  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.25, 0.08);
+  // B, behind by as much, shortens its frames: the pair meets without losing time overall.
+  double b_shift_us = 0;
+  for (const auto& [per_frame, frames] : fine.match->b->game.m_stretches)
+    b_shift_us += static_cast<double>(per_frame.count()) * frames;
+  EXPECT_LT(b_shift_us, 0.0);
 
   // Off (the default): no stretch is asked for, and the match plays exactly the same.
   const Played off = play(false, 10);
