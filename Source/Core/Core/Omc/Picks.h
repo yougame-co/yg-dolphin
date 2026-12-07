@@ -1,0 +1,43 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// What the two players of a 1v1 picked, as the builds tell each other (profile brawl-pplus@0, section
+// 5a), and the match it makes. Ported from Brawl Online's core.
+
+#pragma once
+
+#include <array>
+#include <span>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+#include "omc/brawl_pplus0.h"
+
+namespace Omc
+{
+constexpr u16 NO_STAGE = 0xFFFF;
+constexpr std::array<u8, 12> DEFAULT_LAYOUT{0x03, 0x03, 0x04, 0x0A, 0x0B, 0x0C,
+                                            0x00, 0x01, 0x05, 0x02, 0x02, 0x80};
+
+struct Picks
+{
+  bool ready = false;
+  u8 character = 0xFF, costume = 0;  // the costume: its file's number
+  std::array<u8, 12> layout = DEFAULT_LAYOUT;
+  u16 stage = NO_STAGE;
+};
+
+std::vector<u8> EncodePicks(const Picks& picks, u8 port);
+// Not ready when it can't be read.
+Picks DecodePicks(std::span<const u8> in);
+
+// The other machine's values index the game's own tables: only what Project+ has.
+bool ValidCharacter(u8 character);
+bool ValidStage(u32 stage);
+
+// The host's pick, else the guest's, else Battlefield.
+u16 ChooseStage(u16 host, u16 guest);
+
+// Port 0's and port 1's match, with the profile's rules.
+std::vector<u8> BuildSetup(const std::array<Picks, 2>& picks, u16 stage);
+}  // namespace Omc

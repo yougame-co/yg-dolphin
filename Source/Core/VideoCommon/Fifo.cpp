@@ -415,6 +415,10 @@ void FifoManager::RunGpuLoop()
           }
           RunReachedStreamActions();
           SetVideoPhase(VideoPhase::Idle);
+          // Sleep once caught up (Orca::GpuIdleSleep): the loop still runs this once more first,
+          // and any wakeup in between keeps it awake.
+          if (m_gpu_idle_sleep)
+            m_gpu_mainloop.AllowSleep();
         }
         else
         {
@@ -494,8 +498,10 @@ void FifoManager::RunGpuLoop()
           g_framebuffer_manager->RefreshPeekCache();
         }
       },
-      // Often enough to show a pending frame on time.
-      m_dualcore_ng ? 1 : 100);
+      // Often enough to show a pending frame on time. Chosen once, when the video thread starts,
+      // which can be before next-gen dual core is known; a video thread that sleeps when idle
+      // must never hold a pending frame for 100 ms.
+      (m_dualcore_ng || Orca::GpuIdleSleep()) ? 1 : 100);
 }
 
 void FifoManager::QueueAtStreamPosition(Common::MoveOnlyFunction<void()> action)
@@ -837,6 +843,7 @@ void FifoManager::UpdateWantDeterminism(bool want)
   m_dualcore_ng = gpu_thread && Orca::SessionDualCoreNG();
   m_dualcore_read_wait = m_dualcore_ng && Orca::DualCoreReadWait();
   m_dualcore_stall_give_up = m_dualcore_ng && Orca::DualCoreStallGiveUp();
+  m_gpu_idle_sleep = m_dualcore_ng && Orca::GpuIdleSleep();
 
   if (m_use_deterministic_gpu_thread != gpu_thread)
   {
@@ -911,6 +918,22 @@ void FifoManager::SyncGPUForRegisterAccess()
     RunGpuOnCpu(GPU_TIME_SLOT_SIZE);
   else if (m_config_sync_gpu)
     WaitForGpuThread(GPU_TIME_SLOT_SIZE);
+}
+
+// Ported from Brawl Online (FifoManager::RunGpuAtLoopTop).
+void FifoManager::RunGpuAtFrameBoundary()
+{
+  if (m_system.IsDualCoreMode() && !m_use_deterministic_gpu_thread)
+    return;
+  // Single core: everything sent so far, past the usual tick budget.
+  if (!m_system.IsDualCoreMode())
+    m_sync_ticks.store(std::max(m_sync_ticks.load(), 0));
+  const int next = RunGpuOnCpu(m_system.IsDualCoreMode() ? GPU_TIME_SLOT_SIZE : 1 << 24);
+  if (next >= 0 && m_syncing_suspended)
+  {
+    m_syncing_suspended = false;
+    m_system.GetCoreTiming().ScheduleEvent(next, m_event_sync_gpu, next);
+  }
 }
 
 // Initialize GPU - CPU thread syncing, this gives us a deterministic way to start the GPU thread.

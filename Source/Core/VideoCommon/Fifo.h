@@ -115,6 +115,11 @@ public:
   // In dual core mode, this synchronizes with the GPU thread.
   void SyncGPUForRegisterAccess();
 
+  // CPU thread, at a rollback match's frame boundary: what the CPU has sent goes to the GPU now and
+  // not at the next sync slot, which moves when its interrupts come in emulated time
+  // (Core/Omc/Match.cpp). Does nothing for a free-running GPU thread.
+  void RunGpuAtFrameBoundary();
+
   void PushFifoAuxBuffer(const void* ptr, size_t size);
   void* PopFifoAuxBuffer(size_t size);
 
@@ -162,6 +167,7 @@ private:
   bool m_dualcore_ng = false;
   bool m_dualcore_read_wait = false;
   bool m_dualcore_stall_give_up = false;
+  bool m_gpu_idle_sleep = false;
 
   CoreTiming::EventType* m_event_sync_gpu = nullptr;
 

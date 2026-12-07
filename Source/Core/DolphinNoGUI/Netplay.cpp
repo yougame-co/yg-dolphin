@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,10 @@ constexpr double FRAME_MS = 1000.0 / 60.0;
 // about 80 ms, the game ran at 40% speed.)
 constexpr auto BUFFER_CHECK = std::chrono::seconds(1);
 constexpr auto BUFFER_LOWER_AFTER = std::chrono::seconds(10);
+// Host: a friend the room marks away (their room connection dropped: Orca killed, crashed or offline) and who sent
+// nothing for this long is dropped at once, instead of everyone's game freezing until ORCA_PEER_TIMEOUT. A room blip
+// while their inputs still arrive (direct link) drops nobody.
+constexpr auto AWAY_DROP_QUIET = std::chrono::seconds(2);
 constexpr int MAX_DATAGRAM = 4096;
 // A player joining mid-game: how long the host waits for them once its game has stopped, before it
 // carries on alone from the same state.
@@ -150,6 +155,18 @@ public:
   // Host: while its game runs, NetPlay turns new players away. A seat with no proxy yet has its
   // datagrams held instead, and they go through once the game has stopped for them to join.
   void HoldNewSeats(bool hold) { m_hold_new = hold; }
+  // Host: the seats NetPlay sees, each with its loopback port and when a datagram last came from it.
+  std::vector<std::tuple<int, u16, Clock::time_point>> Seats() const
+  {
+    std::lock_guard lock(m_seats_lock);
+    std::vector<std::tuple<int, u16, Clock::time_point>> seats;
+    for (const auto& [seat, port] : m_ports)
+    {
+      const auto last = m_last_from.find(seat);
+      seats.emplace_back(seat, port, last == m_last_from.end() ? Clock::time_point{} : last->second);
+    }
+    return seats;
+  }
 
 private:
   void Run()
@@ -158,9 +175,15 @@ private:
     while (!m_stop)
     {
       bool busy = false;
+      const auto taken_at = Clock::now();
       for (auto& [from, datagram] : m_room->TakeNetplay())
       {
         busy = true;
+        if (m_host)
+        {
+          std::lock_guard lock(m_seats_lock);
+          m_last_from[from] = taken_at;
+        }
         ENetBuffer out{};
         out.data = datagram.data();
         out.dataLength = datagram.size();
@@ -250,6 +273,10 @@ private:
     NOTICE_LOG_FMT(NETPLAY, "Orca netplay: seat {} reaches NetPlay from 127.0.0.1:{}", seat,
                    bound.port);
     m_proxies.emplace(seat, socket);
+    {
+      std::lock_guard lock(m_seats_lock);
+      m_ports[seat] = bound.port;
+    }
     return socket;
   }
 
@@ -266,6 +293,9 @@ private:
   std::atomic<bool> m_stop{false};
   std::atomic<bool> m_hold_new{false};
   std::deque<std::pair<int, std::string>> m_held;
+  mutable std::mutex m_seats_lock;
+  std::map<int, u16> m_ports;
+  std::map<int, Clock::time_point> m_last_from;
   std::thread m_thread;
 };
 
@@ -477,6 +507,7 @@ public:
     if (const int buffer = m_ui.m_buffer.exchange(-1); buffer >= 0)
       Line(fmt::format("buffer {}", buffer));
     FollowPings(now);
+    DropGoneFriends(now);
     if (m_ui.m_desynced.exchange(false))
       Line(fmt::format("desync {}", m_ui.m_desync_frame.load()));
     // In the log only (no line for the app): the game's frame count every 10 s, so a test can see play advance.
@@ -829,6 +860,28 @@ private:
     return std::clamp(static_cast<int>(std::ceil(ping / FRAME_MS)) + 1, 2, 20);
   }
 
+  // Host, game running: drop each friend the room marks away whose datagrams stopped (AWAY_DROP_QUIET). Their
+  // controllers go idle and the game goes on, as after ORCA_PEER_TIMEOUT; coming back is the mid-game join as before.
+  void DropGoneFriends(Clock::time_point now)
+  {
+    if (!m_server || !m_tunnel || !m_booted || m_rejoin != Rejoin::None)
+      return;
+    for (const auto& [seat, port, last] : m_tunnel->Seats())
+    {
+      if (const auto dropped = m_dropped_at.find(seat); dropped != m_dropped_at.end())
+      {
+        if (last <= dropped->second)
+          continue;
+        m_dropped_at.erase(dropped);  // they came back; a later loss drops them again
+      }
+      if (now - last < AWAY_DROP_QUIET || !m_room->PeerAway(seat))
+        continue;
+      Line(fmt::format("drop_away seat {} quiet_ms {}", seat, Ms(now - last)));
+      m_server->DropOrcaPeerAtPort(port);
+      m_dropped_at[seat] = now;
+    }
+  }
+
   void SetBuffer(int buffer)
   {
     m_set_buffer = buffer;
@@ -915,6 +968,8 @@ private:
   int m_set_buffer = 2;
   Clock::time_point m_buffer_checked_at{};
   std::optional<Clock::time_point> m_buffer_low_since;
+  // DropGoneFriends: seats dropped, and when.
+  std::map<int, Clock::time_point> m_dropped_at;
   Clock::time_point m_joined_at{};
   // Joiner: the last `join_waiting` reason sent, and since when the host has answered "the game is running".
   std::string m_join_waiting;

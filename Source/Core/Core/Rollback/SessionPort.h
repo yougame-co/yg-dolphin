@@ -95,6 +95,13 @@ private:
   int m_stretch_frames = 0;
 };
 
+// Rollbacks in a frame's spare time, with CoreTiming::SetEarlyPoll. Next-gen dual core only.
+bool CanRollBackEarly(Core::System& system);
+// At a boundary reached before its frame is due: waits until then. True if a rollback fits in before
+// that: run it, then ask again at the next boundary. `wrong_frames` reads the packets that are in and
+// returns how many frames have to run again.
+bool EarlyRollbackDue(Core::System& system, const std::function<int()>& wrong_frames);
+
 // Runs one session frame boundary: reports the completed frame and the local pad, then loops on
 // stalls (sleeping `stall_wait`) and time-sync waits (sleeping one frame) until the session moves
 // on or `stopping()` returns true.

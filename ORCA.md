@@ -654,7 +654,7 @@ the live build.
   of the next 30 frames by under 0.6 ms on the throttle. It paces this machine only and changes
   nothing on the wire. `YG_TIMESYNC_FINE=0` turns it off, for a comparison.
 - **Speed settings**, on in every build, each with its own switch for a comparison:
-  - *Dual core.* On; `YG_DUAL_CORE=0` is single
+  - *Dual core.* On, in cross-play matches (Open Match Contract) too; `YG_DUAL_CORE=0` is single
     core. Dual core sessions run the CPU thread with Dolphin's deterministic GPU thread
     (`fake-completion`); in the older dual core each snapshot save and load waits for the video
     thread first. Dual core is in the compatibility key (`thread=`), so dual and single core players never meet. Video requests
@@ -678,11 +678,13 @@ the live build.
     logs only the 64-byte granules that changed instead of copying the page. `YG_COW_GRANULES=0`
     copies whole pages.
   - *Parallel shadow compares.* A snapshot's compares of hot pages against their shadows run on the
-    caller and up to 3 helper threads (the hardware threads minus three, at most 3), and the
+    caller and one helper thread (none on machines with 3 hardware threads or fewer), and the
     caller logs the changed granules alone in page order, so the log is the same as on one thread.
     On the pc4 rig (60 ms with 8 ms jitter) the compares drop from about 1.3 to 0.9 ms a save and
-    the slowest save from 35-40 to 21-22 ms. `YG_COW_DIFF_THREADS=<n>` sets the helpers (0-8);
-    `YG_COW_DIFF_THREADS=0` compares on one thread.
+    the slowest save from 35-40 to 21-22 ms. One helper rather than three (the old default) takes
+    CPU from 118.5% to 107.5% at 60 ms delay 1 on pc2 with slow frames no worse (0.75 vs 1.75 a
+    minute); no helper costs the same CPU but 6 slow frames a minute. `YG_COW_DIFF_THREADS=<n>`
+    sets the helpers (0-8); `YG_COW_DIFF_THREADS=0` compares on one thread.
   Per-frame saves, granule saves and parallel compares are local only: they change when and how
   this machine is saved, not what any frame computes, so players with them on and off meet.
 - **Ports.** Online, SI is forced to four GameCube pads, and a port without a player reports no
@@ -1161,9 +1163,11 @@ rooms, 2v2) picks it from ping (`Rollback/OnlineMatch.h` `HeldDelay`):
 | Round trip between the players (ms) | 30 | 60 | 100 | 120 | 166 | 200 | 300 |
 |---|---|---|---|---|---|---|---|
 | Orca | 1 | 1 | 2 | 2 | 4 | 5 | 6 |
+| Brawlback (its own pick, where measured) | | 1 | | 2 | | | |
+| Brawl Online "Normal" (accepts 1-2 frame rollbacks; 1-9) | 1 | 1 | 2 | 2 | 3 | 4 | 6 |
 
 Why rollbacks cover part of the link: a short re-run fits inside its frame, so a lower delay costs
-little smoothness until the re-runs get too long. On a test PC with 8 ms of jitter, the slowest 1%
+little smoothness until the re-runs get too long. On the pc4 rig with 8 ms of jitter, the slowest 1%
 of frames took 20 ms at a round trip of 60 ms (delay 1), 22 ms at the rule's longest re-runs (92 ms
 at delay 1, 125 ms at delay 2) and 25 ms at 180 ms with delay 3, one less than the rule picks, where
 about 40 frames a minute ran past 25 ms. Logged as `input delay N frames ..., window W: picked P from
