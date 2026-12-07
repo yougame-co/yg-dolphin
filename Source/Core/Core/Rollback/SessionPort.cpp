@@ -331,6 +331,8 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
   std::optional<std::chrono::steady_clock::time_point> held_since;
   std::optional<std::chrono::steady_clock::time_point> stall_start;
   const auto finish = [&](Orca::Net::Step result) {
+    if (stall_budget && result.kind == Orca::Net::StepKind::Run)
+      stall_budget->Progress(std::chrono::steady_clock::now(), result.frame);
     if (stall_budget)
       stall_budget->FinishStep(stall_start, std::chrono::steady_clock::now(), session.InputStalled(),
                                result.kind != Orca::Net::StepKind::Ended);
