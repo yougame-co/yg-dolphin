@@ -591,6 +591,17 @@ bool DualCoreReadWait()
   return on;
 }
 
+bool GpuIdleSleep()
+{
+  static const bool on = [] {
+    const bool sleep = GetEnv("ORCA_GPU_IDLE_SLEEP") != "0";
+    if (!sleep)
+      NOTICE_LOG_FMT(CORE, "Orca: next-gen dual core video thread busy-loops when idle");
+    return sleep;
+  }();
+  return on;
+}
+
 bool DualCoreStallGiveUp()
 {
   static const bool on = [] {

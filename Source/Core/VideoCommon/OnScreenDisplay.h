@@ -18,7 +18,7 @@ enum class MessageType
 {
   NetPlayPing,
   NetPlayBuffer,
-  // Orca: status line for a player joining a match; each one replaces the last.
+  // Orca: status line for a player joining or waiting for one; each one replaces the last.
   OrcaJoin,
 
   // This entry must be kept last so that persistent typed messages are

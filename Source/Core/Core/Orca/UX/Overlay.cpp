@@ -20,6 +20,7 @@
 
 #include "Common/HookableEvent.h"
 #include "Core/Core.h"
+#include "Core/Omc/JoinPanel.h"
 #include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/OrbCombo.h"
@@ -1268,12 +1269,13 @@ void DrawDim()
 
 // The host overlay: the scene, then the dim, even when the scene returned early, then the Brawl
 // Online entry's panel on its character select, and the Brawl Online sign-in screen when one is open
-// (nothing otherwise).
+// (nothing otherwise). Then "Play by Join Code", when that is open.
 void Draw()
 {
   DrawScene();
   DrawDim();
   BrawlOnlineSignIn::Draw();
+  Omc::JoinPanel::Draw();
 }
 }  // namespace
 

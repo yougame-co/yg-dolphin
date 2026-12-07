@@ -75,6 +75,7 @@
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Harness.h"
 #include "Core/State.h"
 #include "Core/Rollback/Cow.h"
 #include "Core/Rollback/OnlineMatch.h"
@@ -153,7 +154,11 @@ void SetIsThrottlerTempDisabled(bool disable)
 void FrameUpdateOnCPUThread()
 {
   if (NetPlay::IsNetPlayRunning())
-    NetPlay::NetPlayClient::SendTimeBase();
+  {
+    const u32 frame = NetPlay::NetPlayClient::SendTimeBase();
+    // Outside SendTimeBase's lock: hashing RAM must not hold up the NetPlay thread.
+    Rollback::Harness::OnNetPlayFrame(System::GetInstance(), frame);
+  }
 }
 
 void OnFrameEnd(Core::System& system)

@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include "Common/AtomicRef.h"
 #include "Common/Logging/Log.h"
 #include "Core/Core.h"
 #include "Core/HW/Memmap.h"
@@ -79,13 +80,15 @@ bool GRANULE_SAVES = [] {
 
 // Parallel shadow compares (YG_COW_DIFF_THREADS=<n>, 0-8): a snapshot's page compares are split
 // between the caller and n helper threads. The caller then logs the changed granules alone, in page
-// order, so the log is the same as with one thread. The default is up to 3 helpers, leaving three
-// hardware threads for the CPU, GPU and audio threads; YG_COW_DIFF_THREADS=0 turns them off.
+// order, so the log is the same as with one thread. The default is one helper when the machine has a
+// hardware thread to spare beyond the CPU, GPU and audio threads: more helpers cost CPU without
+// helping (pc2, 60 ms, delay 1: one helper 107.5% vs three 118.5%, slow frames 0.75 vs 1.75 a
+// minute; none had the same CPU but 6 slow frames a minute). YG_COW_DIFF_THREADS=0 turns it off.
 const int DIFF_THREADS = [] {
   const char* value = std::getenv("YG_COW_DIFF_THREADS");
   if (value && *value)
     return std::clamp(std::atoi(value), 0, 8);
-  return std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 3, 0, 3);
+  return std::clamp(static_cast<int>(std::thread::hardware_concurrency()) - 3, 0, 1);
 }();
 // Below this many open pages the hand-off costs more than it saves. Tests lower it.
 std::size_t s_min_parallel_pages = 128;

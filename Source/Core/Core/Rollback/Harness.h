@@ -58,6 +58,7 @@
 namespace Core
 {
 class CPUThreadGuard;
+class System;
 }
 
 namespace Rollback::Harness
@@ -75,4 +76,7 @@ void Restart();
 void OnFrameBoundary(const Core::CPUThreadGuard& guard);
 // The last first-pass frame the harness reached, or -1. Safe from any thread.
 int ShownFrame();
+// Dolphin NetPlay (no Orca session), CPU thread, once per frame: with YG_NP_HASHLOG=<file>, logs
+// "<frame> <ram hash> <chain>" per frame and "# start" at each game start. Off by default.
+void OnNetPlayFrame(Core::System& system, u32 frame);
 }  // namespace Rollback::Harness
