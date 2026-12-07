@@ -219,8 +219,8 @@ bool TestNoAfp();
 std::optional<PowerPC::CPUCore> TestCpuCore();
 // ORCA_TEST_DUAL_CORE in a session (rig only): 1 = dual core, 2 = dual core with Sync GPU ("sync"), 0 = unset.
 int TestDualCore();
-// What a session runs: TestDualCore() when set, else dual core.
-// YG_DUAL_CORE=0 is single core. 0 outside a session. Same values as TestDualCore().
+// What a session runs: TestDualCore() when set, else single core unless YG_DUAL_CORE=1.
+// 0 outside a session. Same values as TestDualCore().
 int SessionDualCore();
 // Next-gen deterministic dual core: the video thread never changes emulated state and nothing
 // the CPU thread does waits on its progress. On whenever SessionDualCore() is, unless

@@ -654,7 +654,7 @@ the live build.
   of the next 30 frames by under 0.6 ms on the throttle. It paces this machine only and changes
   nothing on the wire. `YG_TIMESYNC_FINE=0` turns it off, for a comparison.
 - **Speed settings**, on in every build, each with its own switch for a comparison:
-  - *Dual core.* On; `YG_DUAL_CORE=0` is single
+  - *Dual core.* Off unless `YG_DUAL_CORE=1`; off is single
     core. Dual core sessions run the CPU thread with Dolphin's deterministic GPU thread
     (`fake-completion`); in the older dual core each snapshot save and load waits for the video
     thread first. Dual core is in the compatibility key (`thread=`), so dual and single core players never meet. Video requests

@@ -560,9 +560,11 @@ int SessionDualCore()
   if (!GetEnv("ORCA_TEST_DUAL_CORE").empty())
     return TestDualCore();
   static const int dual = [] {
-    const bool on = GetEnv("YG_DUAL_CORE") != "0";
-    NOTICE_LOG_FMT(CORE, "Orca: sessions run {}",
-                   on ? "dual core" : "single core (YG_DUAL_CORE=0)");
+    // Sessions run single core by default, as 0.3.108 did: dual core paced 59.5 fps with about
+    // five times 108's slow frames on Windows (Gate B, 12-07). Every platform, since the mode is in
+    // the lobby key (DualCoreKeyValue) and Windows and Mac players must match. YG_DUAL_CORE=1 opts in.
+    const bool on = GetEnv("YG_DUAL_CORE") == "1";
+    NOTICE_LOG_FMT(CORE, "Orca: sessions run {}", on ? "dual core" : "single core");
     return on ? 1 : 0;
   }();
   return dual;
