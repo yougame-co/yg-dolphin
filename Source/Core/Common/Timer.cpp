@@ -4,6 +4,7 @@
 #include "Common/Timer.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
 #include <thread>
@@ -170,10 +171,37 @@ PrecisionTimer::~PrecisionTimer()
 #endif
 }
 
+#if defined(_WIN32)
+// Orca: how long a precise sleep spins before its target. Dolphin spins a whole timer period plus
+// 20 us, which on Windows is the last millisecond of every throttle and present wait, a few hundred
+// times a second. Orca spins 0.25 ms after the high-resolution waitable timer instead; a timer that
+// wakes later only ends a host-side wait a little late. ORCA_PRECISE_SPIN_US sets it (1020 is
+// Dolphin's). Never changes what is emulated.
+static std::chrono::microseconds WindowsSpinTime()
+{
+  static const std::chrono::microseconds spin = [] {
+    constexpr long DEFAULT_US = 250;
+    const char* text = std::getenv("ORCA_PRECISE_SPIN_US");
+    if (text == nullptr || *text == '\0')
+      return std::chrono::microseconds{DEFAULT_US};
+    char* end = nullptr;
+    const long us = std::strtol(text, &end, 10);
+    if (end == text || us < 0 || us > 5000)
+      return std::chrono::microseconds{DEFAULT_US};
+    return std::chrono::microseconds{us};
+  }();
+  return spin;
+}
+#endif
+
 void PrecisionTimer::SleepUntil(Clock::time_point target)
 {
+#if defined(_WIN32)
+  const auto SPIN_TIME = WindowsSpinTime();
+#else
   constexpr auto SPIN_TIME =
       std::chrono::milliseconds{TIMER_RESOLUTION_MS} + std::chrono::microseconds{20};
+#endif
 
 #if defined(_WIN32)
   while (true)

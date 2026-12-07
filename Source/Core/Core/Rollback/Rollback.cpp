@@ -31,6 +31,10 @@
 #include "Core/HW/VideoInterface.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Omc/Hooks.h"
+#include "Core/Omc/LocalPad.h"
+#include "Core/Omc/SecondSeat.h"
+#include "Core/Omc/SelectExit.h"
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/JitWarm.h"
 #include "Core/Orca/Perf.h"
@@ -75,6 +79,17 @@ std::chrono::steady_clock::time_point s_frame_start_wall{};
 double s_frame_held_ms = 0;
 int s_frame_held_frames = 0;
 double s_frame_held_carry = 0;
+// FrameHeld: the emulated tick past which the frame now running counts as held, 0 if none.
+std::atomic<s64> s_hold_after_ticks{0};
+
+bool HoldUnthrottleOn()
+{
+  static const bool on = [] {
+    const char* v = std::getenv("ORCA_HOLD_UNTHROTTLE");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
 
 // The emulated length of the frame that just ended, past one video frame, if it was shown.
 void TimeEndedFrame(Core::System& system)
@@ -220,6 +235,18 @@ u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2, std::vector<
 bool InSnapshotDoState()
 {
   return s_in_snapshot.load(std::memory_order_relaxed);
+}
+
+s64 HoldTicks(double refresh_rate, s64 ticks_per_second)
+{
+  const double rate = refresh_rate > 0 ? refresh_rate : 59.94;
+  return static_cast<s64>(3 * static_cast<double>(ticks_per_second) / rate);
+}
+
+bool FrameHeld(s64 ticks)
+{
+  const s64 after = s_hold_after_ticks.load(std::memory_order_relaxed);
+  return after != 0 && ticks > after;
 }
 
 bool IsResimulating()
@@ -655,8 +682,24 @@ std::optional<GCPadStatus> RawInputOverride(int port)
 {
   if (const RingPort* session_port = RingPort::Active())
     return session_port->Pad(port);
+  // The other player is gone: out of the select screens, whatever else drives them.
+  if (port == 0)
+  {
+    if (const auto pad = Omc::SelectExit::Pad())
+      return pad;
+  }
+  // A contract match's select screen takes a second player, who is on another machine. It comes
+  // before scripted pads, so a scripted copy shows the other copy's pick as a player would (#79).
+  if (port == Omc::SecondSeat::PORT)
+  {
+    if (const auto pad = Omc::SecondSeat::Pad())
+      return pad;
+  }
   if (auto pad = Harness::InputOverride(port))
     return pad;
+  // A contract match has its own pads; its menus are this player's.
+  if (port == 0 && Omc::Hooks::Enabled())
+    return Omc::MenuPad();
   // In a session, local controllers never reach the game, even during boot before the session
   // supplies pads: the game would latch a host pad's status (its origin, say) and desync later.
   if (Orca::SessionActive())
@@ -737,6 +780,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   {
     InputGate::Clear();
     s_frame_start_ticks = 0;
+    s_hold_after_ticks.store(0, std::memory_order_relaxed);
     s_frame_held_carry = 0;
     return;
   }
@@ -843,6 +887,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
 
   Harness::OnFrameBoundary(guard);
+  Omc::Hooks::FrameBoundary(guard);
 
   // Compute the input gate's masks for the next frame from current RAM, after any snapshot load,
   // on every pass. Must precede the relatch below. See ORCA.md, "Input gate".
@@ -878,5 +923,15 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     Orca::Activity::OnBoundary(!IsResimulating());
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();
   s_frame_start_wall = std::chrono::steady_clock::now();
+  // A re-run is unthrottled already; a first run past three video frames is the game holding it.
+  s64 hold_after = 0;
+  if (s_frame_shown && Orca::SessionActive() && HoldUnthrottleOn())
+  {
+    auto& system = guard.GetSystem();
+    hold_after = static_cast<s64>(s_frame_start_ticks) +
+                 HoldTicks(system.GetVideoInterface().GetTargetRefreshRate(),
+                           system.GetSystemTimers().GetTicksPerSecond());
+  }
+  s_hold_after_ticks.store(hold_after, std::memory_order_relaxed);
 }
 }  // namespace Rollback
