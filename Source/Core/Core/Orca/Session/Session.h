@@ -95,10 +95,10 @@ public:
   virtual std::string HostCpu() const { return {}; }
   // After a stall: restart frame pacing from now, so the emulator doesn't race to make up the time.
   virtual void ResetPacing() = 0;
-  // Test only (Config::fine_time_sync): each of the next `frames` frames that runs for the first
-  // time takes `per_frame` longer in wall time, so a lead under one frame is given back without a
-  // visible hitch. Pacing only: nothing the game computes changes. A new call replaces what is
-  // left of the last one, and ResetPacing drops it.
+  // Config::fine_time_sync: each of the next `frames` frames that runs for the first time takes
+  // `per_frame` longer in wall time (shorter when negative), so a balance under one frame is
+  // evened out without a visible hitch. Pacing only: nothing the game computes changes. A new call
+  // replaces what is left of the last one, and ResetPacing drops it.
   virtual void StretchPacing(std::chrono::microseconds per_frame, int frames) {}
   // What one Save costs on this machine, smoothed, in ms (0: not measured). Picks
   // Config::snapshot_every: a full RAM copy is cheap on some machines and costly on others, where
@@ -236,9 +236,9 @@ struct Config
   int frame_rate = 60;
   // Request a one-frame wait (StepKind::Wait) while this player runs ahead of the others.
   bool time_sync = true;
-  // Test only: while the averaged balance is between FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD frames
-  // (Session.cpp), this player stretches its next window's frames slightly (Game::StretchPacing)
-  // instead of doing nothing. Needs time_sync.
+  // While the averaged balance is beyond FINE_TIME_SYNC_MIN frames either way and at most
+  // TIME_SYNC_LEAD (Session.cpp), this player moves its next window's frames by half of it
+  // (Game::StretchPacing): longer when ahead, shorter when behind. Needs time_sync.
   bool fine_time_sync = false;
   // Deepest rollback allowed; beyond it the session stalls until inputs arrive.
   int max_rollback = 7;
