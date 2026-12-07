@@ -573,8 +573,11 @@ bool SessionDualCoreNG()
   if (SessionDualCore() == 0)
     return false;
   static const bool ng = [] {
-    const bool on = GetEnv("ORCA_DUALCORE_NG") != "0";
-    NOTICE_LOG_FMT(CORE, "Orca: dual core {}", on ? "next gen" : "legacy (ORCA_DUALCORE_NG=0)");
+    // The older dual core by default: next gen paced 59.5 fps with about five times 0.3.108's slow
+    // frames on Windows (Gate B, 12-07). Every platform, since the mode is in the lobby key
+    // (DualCoreKeyValue) and Windows and Mac players must match. ORCA_DUALCORE_NG=1 turns it on.
+    const bool on = GetEnv("ORCA_DUALCORE_NG") == "1";
+    NOTICE_LOG_FMT(CORE, "Orca: dual core {}", on ? "next gen" : "legacy");
     return on;
   }();
   return ng;

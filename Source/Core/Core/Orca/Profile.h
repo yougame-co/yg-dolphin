@@ -223,8 +223,8 @@ int TestDualCore();
 // YG_DUAL_CORE=0 is single core. 0 outside a session. Same values as TestDualCore().
 int SessionDualCore();
 // Next-gen deterministic dual core: the video thread never changes emulated state and nothing
-// the CPU thread does waits on its progress. On whenever SessionDualCore() is, unless
-// ORCA_DUALCORE_NG=0, which keeps the older dual-core behaviour for A/B runs.
+// the CPU thread does waits on its progress. Off by default (the older dual core runs);
+// ORCA_DUALCORE_NG=1 turns it on whenever SessionDualCore() is.
 bool SessionDualCoreNG();
 // Next-gen dual core: when the game sees a draw done or PE token, the CPU thread first waits for
 // the video thread to get there, since the game may then reuse the memory the commands before it

@@ -501,7 +501,7 @@ TEST_F(OrcaGraphicsSettings, DualCoreKeyValueSeparatesEngines)
   Boot();
   ASSERT_TRUE(Config::Get(Config::MAIN_CPU_THREAD));
   // The switch is read once per process, so the expected value follows the environment.
-  const bool ng = Orca::GetEnv("ORCA_DUALCORE_NG") != "0";
+  const bool ng = Orca::GetEnv("ORCA_DUALCORE_NG") == "1";
   EXPECT_EQ(Orca::SessionDualCoreNG(), ng);
   EXPECT_EQ(Orca::DualCoreKeyValue(), ng ? "1ng1" : "1r");
   SetEnvForTest("ORCA_TEST_DUAL_CORE", "0");
