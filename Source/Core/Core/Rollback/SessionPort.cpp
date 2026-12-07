@@ -53,15 +53,23 @@ bool FitsBefore(TimePoint due, int depth)
   return left + 1 >= s_early_frame_ms * depth;
 }
 
-// A boundary reached before its frame is due: rolls back now if a guess was wrong, else waits for
-// the frame's time. nullopt: go on with the boundary as usual.
-std::optional<Orca::Net::Step> EarlyStep(Core::System& system, Orca::Net::Session& session,
-                                         int completed_frame)
+}  // namespace
+
+bool CanRollBackEarly(Core::System& system)
+{
+  if (!EarlyRollbacksOn() || !system.GetFifo().DualCoreNG())
+    return false;
+  if (g_presenter)
+    g_presenter->SetDefersPresents(true);
+  return true;
+}
+
+bool EarlyRollbackDue(Core::System& system, const std::function<int()>& wrong_frames)
 {
   auto& timing = system.GetCoreTiming();
   const auto due = timing.EarlyDue();
-  if (!due || !session.CaughtUp(completed_frame))
-    return std::nullopt;
+  if (!due)
+    return false;
   if (s_early_start)
   {
     const double ms =
@@ -71,18 +79,17 @@ std::optional<Orca::Net::Step> EarlyStep(Core::System& system, Orca::Net::Sessio
   }
   while (Clock::now() < *due)
   {
-    if (session.PollEarly() && FitsBefore(*due, session.WrongFrames()))
+    if (const int depth = wrong_frames(); depth > 0 && FitsBefore(*due, depth))
     {
       s_early_start = Clock::now();
-      s_early_depth = session.WrongFrames();
-      return session.EarlyRollback();
+      s_early_depth = depth;
+      return true;
     }
     timing.SleepSlice(*due);
   }
   timing.ClearEarlyDue();
-  return std::nullopt;
+  return false;
 }
-}  // namespace
 
 RingPort::RingPort(Core::System& system, int max_rollback, bool unthrottled)
     : m_system(system), m_ring(static_cast<std::size_t>(max_rollback) + 2),
@@ -286,17 +293,16 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
                             const std::function<bool(std::chrono::steady_clock::time_point)>&
                                 room_recovering)
 {
-  if (EarlyRollbacksOn() && RingPort::Active() == &game)
+  if (auto& system = Core::System::GetInstance();
+      RingPort::Active() == &game && CanRollBackEarly(system))
   {
-    auto& system = Core::System::GetInstance();
-    if (system.GetFifo().DualCoreNG())
+    system.GetCoreTiming().SetEarlyPoll(
+        [&session] { return !session.Resimulating() && session.PollEarly(); }, session.Alive());
+    if (session.CaughtUp(completed_frame) && EarlyRollbackDue(system, [&session] {
+          return session.PollEarly() ? session.WrongFrames() : 0;
+        }))
     {
-      if (g_presenter)
-        g_presenter->SetDefersPresents(true);
-      system.GetCoreTiming().SetEarlyPoll(
-          [&session] { return !session.Resimulating() && session.PollEarly(); }, session.Alive());
-      if (const auto early = EarlyStep(system, session, completed_frame))
-        return *early;
+      return session.EarlyRollback();
     }
   }
   const auto step_start = std::chrono::steady_clock::now();

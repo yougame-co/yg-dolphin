@@ -41,6 +41,7 @@
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/Session/Replay.h"
+#include "Core/Orca/Session/RelayQueue.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Overlay.h"
@@ -1645,16 +1646,17 @@ struct YouGameRoom::Impl
   std::array<u64, MAX_SEATS> np_rx_count{};
   std::array<Clock::time_point, MAX_SEATS> np_rx_at{};
   // Under mutex: datagrams waiting for the relay (recipient seat, base64, size) and their text
-  // bytes, and what came in over the relay (sender seat, bytes).
+  // bytes per seat, and what came in over the relay (sender seat, bytes).
   std::deque<std::tuple<int, std::string, size_t>> np_out;
-  size_t np_out_bytes = 0;
+  std::array<size_t, MAX_SEATS> np_out_bytes{};
   std::vector<std::pair<int, std::string>> np_in;
   Clock::time_point np_flushed{};
   double np_relay_tokens = 0;
   std::optional<Clock::time_point> np_relay_tokens_at;
   u64 np_relay_drops = 0;
-  // The bulk allowance (NP_BULK_*). I/O thread, except np_bulk_seat, which SendNetplay reads for the
-  // seat whose relay queue may hold NP_BULK_QUEUE while a grant is live.
+  // The bulk allowance (NP_BULK_*). I/O thread, except np_bulk_seat and np_bulk_keep, which
+  // SendNetplay reads for the seats whose relay queue may hold NP_BULK_QUEUE: a live grant's, and
+  // the one a grant ended for until its backlog is back under NP_RELAY_QUEUE.
   enum class NpBulk
   {
     None,
@@ -1664,6 +1666,7 @@ struct YouGameRoom::Impl
   NpBulk np_bulk = NpBulk::None;
   std::string np_bulk_to;
   std::atomic<int> np_bulk_seat{-1};
+  std::atomic<int> np_bulk_keep{-1};
   Clock::time_point np_bulk_asked{};
   Clock::time_point np_bulk_stop{};
   size_t np_bulk_left = 0;
@@ -2486,8 +2489,12 @@ struct YouGameRoom::Impl
   void EndNetplayBulk(std::string_view why)
   {
     if (np_bulk == NpBulk::Live)
+    {
       NOTICE_LOG_FMT(NETPLAY, "Orca netplay: bulk to seat {} ended ({}), {} bytes sent",
                      np_bulk_seat.load() + 1, why, np_bulk_sent);
+      // Its queue stays at NP_BULK_QUEUE until it drains (NetplayBulkTick lets it go).
+      np_bulk_keep = np_bulk_seat.load();
+    }
     np_bulk = NpBulk::None;
     np_bulk_seat = -1;
     np_bulk_to.clear();
@@ -2514,8 +2521,14 @@ struct YouGameRoom::Impl
       np_bulk_tokens = np_bulk_rate / 4;
       np_bulk_tokens_at = now;
       np_bulk_busy_at = now;
-      // The grant's end (`until`) is on the room's clock: count 30 s from when it was asked.
-      np_bulk_stop = np_bulk_asked + std::chrono::seconds(30) - NP_BULK_STOP;
+      // The grant's end (`until`) is on the room's clock: count its length (`ms`; rooms that don't
+      // send one grant 30 s) from when it was asked, which is never after the room started it.
+      const auto ms = m.find("ms");
+      const double length_ms = ms != m.end() && ms->second.is<double>() ?
+                                   std::clamp(ms->second.get<double>(), 5'000.0, 120'000.0) :
+                                   30'000.0;
+      np_bulk_stop = np_bulk_asked + std::chrono::milliseconds(static_cast<s64>(length_ms)) -
+                     NP_BULK_STOP;
       NOTICE_LOG_FMT(NETPLAY, "Orca netplay: bulk to seat {} granted, {} bytes at {} a second",
                      np_bulk_seat.load() + 1, np_bulk_left, static_cast<u64>(np_bulk_rate));
     }
@@ -2535,6 +2548,16 @@ struct YouGameRoom::Impl
   {
     if (np_bulk == NpBulk::Asked && now - np_bulk_asked > NP_BULK_ANSWER)
       EndNetplayBulk("no answer");
+    const int keep = np_bulk_keep.load();
+    if (keep >= 0 && keep != np_bulk_seat.load() &&
+        (backlog[keep] <= NP_RELAY_QUEUE ||
+         std::none_of(peers.begin(), peers.end(),
+                      [&](const auto& p) { return p.second.slot == keep; })))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca netplay: relay queue for seat {} back to usual ({} bytes left)",
+                     keep + 1, backlog[keep]);
+      np_bulk_keep = -1;
+    }
     if (np_bulk == NpBulk::Live)
     {
       const int bulk_seat = np_bulk_seat.load();
@@ -2617,35 +2640,35 @@ struct YouGameRoom::Impl
         np_bulk_tokens = std::min(np_bulk_rate / 2, np_bulk_tokens + seconds * np_bulk_rate);
         np_bulk_tokens_at = now;
       }
-      // Each path takes its datagrams in queue order and stops at the first that doesn't fit, so
-      // neither reorders; the bulk seat's datagrams wait for the bulk path while it is live.
-      size_t text = 0, bulk_text = 0;
-      for (auto it = np_out.begin(); it != np_out.end() && (normal_due || bulk_due);)
+      // Each seat's datagrams leave in queue order on one path (RelayQueue.h); the bulk seat's wait
+      // for the bulk path while it is live, and a seat receiving a state goes after the others' pads.
+      Orca::Net::RelayBudget budget;
+      budget.normal_due = normal_due;
+      budget.bulk_due = bulk_due;
+      budget.bulk_seat = bulk_seat;
+      budget.normal_tokens = np_relay_tokens;
+      budget.bulk_tokens = np_bulk_tokens;
+      budget.normal_message = NP_RELAY_MESSAGE;
+      budget.bulk_message = NP_BULK_MESSAGE;
+      budget.bulk_left = np_bulk_left;
+      for (int i = 0; i < MAX_SEATS; ++i)
+        budget.behind[i] = np_out_bytes[i] >= NP_BULK_BACKLOG;
+      const auto picks = Orca::Net::PickRelay(
+          np_out, [](const auto& e) { return std::get<0>(e); },
+          [](const auto& e) { return std::get<1>(e).size(); }, budget);
+      np_relay_tokens = budget.normal_tokens;
+      np_bulk_tokens = budget.bulk_tokens;
+      size_t index = 0;
+      for (auto it = np_out.begin(); it != np_out.end(); ++index)
       {
+        if (picks[index] == Orca::Net::RelayPath::Stay)
+        {
+          ++it;
+          continue;
+        }
         auto& [to_seat, b64, size] = *it;
-        const bool to_bulk = to_seat == bulk_seat;
-        if (to_bulk ? !bulk_due : !normal_due)
-        {
-          ++it;
-          continue;
-        }
-        if (to_bulk && (bulk_text + b64.size() > NP_BULK_MESSAGE || b64.size() > np_bulk_tokens ||
-                        bulk_text + b64.size() + 1024 > np_bulk_left))
-        {
-          bulk_due = false;
-          ++it;
-          continue;
-        }
-        if (!to_bulk && (text + b64.size() > NP_RELAY_MESSAGE || b64.size() > np_relay_tokens))
-        {
-          normal_due = false;
-          ++it;
-          continue;
-        }
-        (to_bulk ? bulk_text : text) += b64.size() + 16;
-        (to_bulk ? np_bulk_tokens : np_relay_tokens) -= static_cast<double>(b64.size());
-        np_out_bytes -= b64.size();
-        (to_bulk ? bulk_entries : entries)
+        np_out_bytes[to_seat] -= b64.size();
+        (picks[index] == Orca::Net::RelayPath::Bulk ? bulk_entries : entries)
             .emplace_back(picojson::array{picojson::value(static_cast<double>(to_seat)),
                                           picojson::value(std::move(b64)),
                                           picojson::value(static_cast<double>(size))});
@@ -8058,8 +8081,11 @@ void YouGameRoom::SendNetplay(int seat, std::string_view datagram)
   std::string text =
       EncodeInlineKeyframe(std::vector<u8>(datagram.begin(), datagram.end()));
   std::lock_guard lock(m_impl->mutex);
-  if (m_impl->np_out_bytes + text.size() >
-      (seat == m_impl->np_bulk_seat.load(std::memory_order_relaxed) ? NP_BULK_QUEUE : NP_RELAY_QUEUE))
+  // Per seat, so a joiner's state never crowds the other players' pads out of the queue.
+  if (m_impl->np_out_bytes[seat] + text.size() >
+      Orca::Net::RelayQueueCap(seat, m_impl->np_bulk_seat.load(std::memory_order_relaxed),
+                               m_impl->np_bulk_keep.load(std::memory_order_relaxed),
+                               NP_RELAY_QUEUE, NP_BULK_QUEUE))
   {
     // ENet resends it; the queue only bounds what the room would have to carry later.
     if (m_impl->np_relay_drops++ % 256 == 0)
@@ -8067,7 +8093,7 @@ void YouGameRoom::SendNetplay(int seat, std::string_view datagram)
                    m_impl->np_relay_drops);
     return;
   }
-  m_impl->np_out_bytes += text.size();
+  m_impl->np_out_bytes[seat] += text.size();
   m_impl->np_out.emplace_back(seat, std::move(text), datagram.size());
 }
 

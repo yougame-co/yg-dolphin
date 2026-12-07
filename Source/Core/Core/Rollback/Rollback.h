@@ -38,6 +38,16 @@ bool InSnapshotDoState();
 bool IsResimulating();
 void SetResimulating(bool resimulating);
 
+// Whether the game is holding the frame now running at emulated tick `ticks`: the frame runs for
+// the first time in a session and has taken more than three video frames of emulated time (a scene
+// load, the results screen's ~317 ms). The throttle then lets the rest of the hold run as fast as
+// the host can, and paces again from the next frame. Emulation is unchanged, only host time.
+// ORCA_HOLD_UNTHROTTLE=0 turns it off.
+bool FrameHeld(s64 ticks);
+// The emulated ticks after which a frame counts as held: three video frames at `refresh_rate` Hz
+// (59.94 if unknown).
+s64 HoldTicks(double refresh_rate, s64 ticks_per_second);
+
 // Holds InSnapshotDoState() true for its lifetime.
 class SnapshotScope
 {

@@ -1,0 +1,233 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/Omc/Match.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "Common/Logging/Log.h"
+#include "Core/Omc/Guest.h"
+#include "omc/record.h"
+
+namespace Omc
+{
+namespace
+{
+// A fighter's memory, as Brawl Online's replays record it every frame (FTSP): each chain step but
+// the last adds and reads a pointer, the last only adds; zeros where one does not resolve.
+struct Block
+{
+  const char* name;
+  bool from_fighter;
+  std::array<s32, 6> chain;  // -1 ends it
+  u16 size;
+};
+constexpr s32 END = -1;
+constexpr Block Module(const char* name, s32 index, u16 size)
+{
+  return {name, true, {0x60, 0xD8, 4 * index, 0, END, END}, size};
+}
+constexpr std::array BLOCKS{
+    Block{"entry", false, {0, END, END, END, END, END}, 0x80},
+    Block{"owner", false, {0x28, 0, 0, END, END, END}, 0x100},
+    Block{"fighter", true, {0, END, END, END, END, END}, 0x180},
+    Module("motion", 2, 0x170),
+    Module("posture", 3, 0x78),
+    Module("ground", 4, 0x58),
+    Module("situation", 5, 0x3C),
+    Module("collisionAttack", 7, 0xA0),
+    Module("collisionHit", 8, 0x80),
+    Module("collisionShield", 9, 0x54),
+    Module("damage", 14, 0xAC),
+    Module("stop", 17, 0x24),
+    Module("controller", 23, 0x14),
+    Module("workManage", 25, 0x30),
+    Module("status", 28, 0xA4),
+    Module("kinetic", 31, 0x20),
+    Block{"lCancel", true, {0x60, 0xD8, 100, 0x20, 0x14, 0xA8}, 8},
+};
+
+void AppendFighter(const Guest& g, u32 port, std::vector<u8>& row)
+{
+  const auto entries = g.Ptr(0x80624780);
+  const u32 count = std::min<u32>(g.U32(0x80624784), 16);
+  std::optional<u32> entry;
+  for (u32 k = 0; entries && k < count && !entry; ++k)
+  {
+    const u32 e = *entries + k * 0x244;
+    if (g.U32(e + 0x58) == port && g.Ptr(e + 0x28))
+      entry = e;
+  }
+  const auto fighter = entry ? g.Ptr(*entry + 0x34 + 8 * (g.U8(*entry + 0x0A) & 3)) : std::nullopt;
+  for (const Block& block : BLOCKS)
+  {
+    const size_t at = row.size();
+    row.resize(at + block.size);
+    std::optional<u32> a = block.from_fighter ? fighter : entry;
+    size_t i = 0;
+    for (; a && i + 1 < block.chain.size() && block.chain[i + 1] != END; ++i)
+      a = g.Ptr(*a + static_cast<u32>(block.chain[i]));
+    if (a)
+      g.Read(*a + static_cast<u32>(block.chain[i]), row.data() + at, block.size);
+  }
+}
+
+class Replay final : public Match
+{
+public:
+  Replay(omc_record* in, std::string out_path) : m_in(in), m_out(omc_record_new()), m_path(out_path)
+  {
+    size_t size = 0;
+    const u8* setup = omc_record_setup(m_in, &size);
+    if (!setup || omc_bpp0_setup_decode(&m_setup, setup, size) != 0)
+    {
+      Fail("no setup record of this profile");
+      return;
+    }
+    int n_ports = 0;
+    u16 bytes = 0;
+    if (omc_record_inputs(m_in, &m_first, &m_frames, m_ports.data(), &n_ports, &bytes) != 0 ||
+        bytes != OMC_BPP0_PAD_BYTES || n_ports > 4 || m_frames == 0)
+    {
+      Fail("no inputs of this profile");
+      return;
+    }
+    m_ports_n = static_cast<u32>(n_ports);
+    for (const char* key : {"contract", "profile", "mode", "fingerprint"})
+    {
+      if (const char* value = omc_record_get(m_in, key))
+        omc_record_set(m_out, key, value);
+    }
+    omc_record_set(m_out, "build", "orca");
+    omc_record_set_setup(m_out, setup, size);
+    omc_record_input_format(m_out, m_first, m_ports.data(), n_ports, OMC_BPP0_PAD_BYTES);
+    if (EnvVar("OMC_PROOF") == "1")
+      AddProofFormat();
+    m_next = m_first;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: {} frames from game frame {}, waiting for a match", m_frames,
+                   m_first);
+  }
+
+private:
+  bool Prepare(Core::System&, const Guest&, u32) override { return !m_finished; }
+
+  bool AtStart(Core::System&, const Guest& g) override
+  {
+    const std::string difference = SetupDifference(g, m_setup);
+    StoreOwnSetup(g);
+    const std::string refused = WriteBarrier(g, m_setup);
+    omc_bpp0_l1 l1;
+    omc_record_set_start_l1(m_out, ReadL1(g, &l1));
+    NOTICE_LOG_FMT(ROLLBACK, "omc: barrier; setup differs in: {}; refused: {}",
+                   difference.empty() ? "nothing" : difference, refused.empty() ? "none" : refused);
+    return true;
+  }
+
+  void NextFrame(Core::System&, const Guest& g) override
+  {
+    if (m_next != m_first)
+      Record(g, m_next - 1);
+    const u8* input = omc_record_input(m_in, m_next);
+    if (!input)
+    {
+      End();
+      Finish("the record ended");
+      return;
+    }
+    omc_record_add_input(m_out, m_next++, input);
+    for (u32 i = 0; i < m_ports_n; ++i)
+    {
+      if (m_ports[i] < 4)
+        std::memcpy(m_pads[m_ports[i]].data(), input + i * OMC_BPP0_PAD_BYTES, OMC_BPP0_PAD_BYTES);
+    }
+  }
+
+  void Left() override { Finish("the game left the match"); }
+
+  void Record(const Guest& g, u32 frame)
+  {
+    if (!m_proof && frame % OMC_BPP0_EVERY != 0)
+      return;
+    omc_bpp0_l1 l1;
+    const u64 hash = ReadL1(g, &l1);
+    if (frame % OMC_BPP0_EVERY == 0)
+      omc_record_add_hash(m_out, frame, hash);
+    if (!m_proof)
+      return;
+    m_row.resize(OMC_BPP0_PROOF_BYTES);
+    omc_bpp0_proof_row(&l1, m_row.data());
+    for (u32 i = 0; i < m_ports_n; ++i)
+      AppendFighter(g, m_ports[i], m_row);
+    omc_record_add_proof(m_out, frame, m_row.data());
+  }
+
+  // As it was before the recorded start values went in, so the kit can tell them apart.
+  void StoreOwnSetup(const Guest& g)
+  {
+    const auto own = std::make_unique<omc_bpp0_setup>(m_setup);
+    std::vector<u8> encoded(OMC_BPP0_MAX_SETUP);
+    size_t size = 0;
+    if (ReadSetup(g, own.get()))
+      size = omc_bpp0_setup_encode(own.get(), encoded.data(), encoded.size());
+    if (size == 0)
+      WARN_LOG_FMT(ROLLBACK, "omc: the game's own setup could not be read");
+    else
+      omc_record_set_setup(m_out, encoded.data(), size);
+  }
+
+  void AddProofFormat()
+  {
+    std::vector<omc_proof_column> columns(std::begin(omc_bpp0_proof_columns),
+                                          std::end(omc_bpp0_proof_columns));
+    std::vector<std::string> names;
+    for (u32 i = 0; i < m_ports_n; ++i)
+    {
+      for (const Block& block : BLOCKS)
+        names.push_back("p" + std::to_string(m_ports[i]) + ".mem." + block.name);
+    }
+    for (size_t i = 0; i < names.size(); ++i)
+      columns.push_back({names[i].c_str(), BLOCKS[i % BLOCKS.size()].size});
+    m_proof = omc_record_proof_format(m_out, m_first, columns.data(),
+                                      static_cast<int>(columns.size())) == 0;
+  }
+
+  void Fail(const char* why)
+  {
+    ERROR_LOG_FMT(ROLLBACK, "omc: {} in the record", why);
+    m_finished = true;
+  }
+
+  void Finish(const char* why)
+  {
+    const bool saved = omc_record_save_file(m_out, m_path.c_str()) == 0;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: {} after {} of {} frames; {}", why, m_next - m_first, m_frames,
+                   saved ? "result saved" : "the result could not be saved");
+    m_finished = true;
+  }
+
+  omc_record* m_in;
+  omc_record* m_out;
+  std::string m_path;
+  u32 m_first = 0, m_frames = 0, m_next = 0, m_ports_n = 0;
+  std::array<u8, OMC_MAX_PORTS> m_ports{};
+  std::vector<u8> m_row;
+  bool m_proof = false;
+};
+}  // namespace
+
+std::unique_ptr<Match> MakeReplay(const std::string& in, const std::string& out)
+{
+  omc_record* record = omc_record_load_file(in.c_str());
+  if (record && !out.empty())
+    return std::make_unique<Replay>(record, out);
+  ERROR_LOG_FMT(ROLLBACK, "omc: {}", record ? "OMC_OUT is not set" : "OMC_REPLAY is no match record");
+  omc_record_free(record);
+  return nullptr;
+}
+}  // namespace Omc
