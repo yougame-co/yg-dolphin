@@ -1359,6 +1359,8 @@ struct YouGameRoom::Impl
   // Shared with the emulator thread (under mutex): what happened to other players, and the keyframe
   // the host offers each joining seat.
   std::vector<PeerEvent> events;
+  // Seats of peers the room marks away (guarded by mutex; Tick refreshes it from peers).
+  std::set<int> away_seats;
   std::map<int, KeyframeInfo> keyframe_offers;
   std::vector<std::pair<int, std::string>> pending_drops;
   std::vector<std::string> pending_retries;
@@ -5092,6 +5094,18 @@ struct YouGameRoom::Impl
   void Tick()
   {
     const auto now = Now();
+    {
+      std::set<int> away;
+      for (const auto& [id, peer] : peers)
+      {
+        // A peer marked away only because our own room socket is reconnecting is not gone: their relay datagrams
+        // ride that socket too, so they go quiet with it. Only the room's word that they left counts.
+        if (peer.presence.away_since && peer.slot >= 0 && !peer.local_room_away)
+          away.insert(peer.slot);
+      }
+      std::lock_guard lock(mutex);
+      away_seats = std::move(away);
+    }
     if (welcomed_at && MirrorNeedsPublish())
       Publish();
     std::vector<std::string> retries, notices;
@@ -6346,6 +6360,11 @@ struct YouGameRoom::Impl
               ReconcilePublicHold(m, id);
               p->second.presence.Away(now);
               p->second.resume_handled = false;
+              if (p->second.slot >= 0)
+              {
+                std::lock_guard lock(mutex);
+                away_seats.insert(p->second.slot);
+              }
               if (p->second.drop_in_host)
               {
                 std::lock_guard lock(mutex);
@@ -7189,6 +7208,12 @@ std::vector<PeerEvent> YouGameRoom::TakePeerEvents()
 bool YouGameRoom::InputHoldFor(const std::string& id) const
 {
   return m_impl->InputHoldAlive(id, std::chrono::steady_clock::now());
+}
+
+bool YouGameRoom::PeerAway(int seat) const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->away_seats.contains(seat);
 }
 
 bool YouGameRoom::ArrivalPending() const

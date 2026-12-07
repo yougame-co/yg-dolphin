@@ -262,7 +262,8 @@ void NetPlayServer::ThreadFunc()
 {
   INFO_LOG_FMT(NETPLAY, "NetPlayServer starting.");
   const bool orca_netplay = Orca::Netplay::Active();
-  std::array<std::chrono::steady_clock::time_point, 8> orca_stats_last{};
+  // One per ENet peer slot (the server is made with up to 10), so every peer gets its stats line.
+  std::vector<std::chrono::steady_clock::time_point> orca_stats_last(m_server ? m_server->peerCount : 0);
 
   while (m_do_loop)
   {
@@ -331,6 +332,32 @@ void NetPlayServer::ThreadFunc()
       }
       DEBUG_LOG_FMT(NETPLAY, "Processing async queue event done.");
       m_async_queue.Pop();
+    }
+    std::vector<u16> drop_ports;
+    {
+      std::lock_guard lk(m_orca_drop_mutex);
+      drop_ports.swap(m_orca_drop_ports);
+    }
+    for (const u16 drop_port : drop_ports)
+    {
+      for (ENetPeer* peer = m_server->peers; peer < &m_server->peers[m_server->peerCount]; ++peer)
+      {
+        if (peer->state != ENET_PEER_STATE_CONNECTED || peer->address.port != drop_port ||
+            !peer->data)
+        {
+          continue;
+        }
+        std::lock_guard lkg(m_crit.game);
+        if (const auto it = m_players.find(*PeerPlayerId(peer)); it != m_players.end())
+        {
+          NOTICE_LOG_FMT(NETPLAY, "Orca netplay: player {} dropped (their room connection is gone)",
+                         it->second.pid);
+          OnDisconnect(it->second);
+        }
+        ClearPeerPlayerId(peer);
+        enet_peer_reset(peer);
+        break;
+      }
     }
     if (net > 0)
     {
@@ -555,6 +582,12 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
 }
 
 // called from ---NETPLAY--- thread
+void NetPlayServer::DropOrcaPeerAtPort(u16 port)
+{
+  std::lock_guard lk(m_orca_drop_mutex);
+  m_orca_drop_ports.push_back(port);
+}
+
 unsigned int NetPlayServer::OnDisconnect(const Client& player)
 {
   const PlayerId pid = player.pid;
@@ -1930,26 +1963,31 @@ bool NetPlayServer::SyncSaveData(const SaveSyncInfo& sync_info)
 
   m_save_data_synced_players = 0;
 
+  // Orca netplay: pack the join state before the count goes out. Clients wait for every chunk the count names, so a
+  // count that promised a join state the host then failed to pack left them waiting forever.
   const std::string join_state = std::exchange(m_join_state_path, {});
+  std::optional<sf::Packet> join_pac;
+  if (!join_state.empty())
+  {
+    join_pac.emplace();
+    *join_pac << MessageID::SyncSaveData;
+    *join_pac << SyncSaveDataID::OrcaJoinState;
+    if (!Orca::Netplay::PackJoinState(join_state, *join_pac))
+      return false;
+  }
+
   {
     sf::Packet pac;
     pac << MessageID::SyncSaveData;
     pac << SyncSaveDataID::Notify;
-    pac << static_cast<u8>(sync_info.save_count + (join_state.empty() ? 0 : 1));
+    pac << static_cast<u8>(sync_info.save_count + (join_pac ? 1 : 0));
 
     // send this on the chunked data channel to ensure it's sequenced properly
     SendAsyncToClients(std::move(pac), 0, CHUNKED_DATA_CHANNEL);
   }
 
-  if (!join_state.empty())
-  {
-    sf::Packet pac;
-    pac << MessageID::SyncSaveData;
-    pac << SyncSaveDataID::OrcaJoinState;
-    if (!Orca::Netplay::PackJoinState(join_state, pac))
-      return false;
-    SendChunkedToClients(std::move(pac), 1, "Join state");
-  }
+  if (join_pac)
+    SendChunkedToClients(std::move(*join_pac), 1, "Join state");
 
   if (sync_info.save_count == 0)
     return true;
