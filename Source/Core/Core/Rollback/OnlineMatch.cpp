@@ -266,6 +266,11 @@ struct Match
   Orca::Events::InputAge stats_input{};
   // Stalls on the other players across steps, for the current session.
   StallBudget stall_budget;
+  // The slow notice: the match's pace, the time held on the others so far, and what was last shown.
+  SlowPace slow_pace;
+  std::chrono::nanoseconds slow_held{};
+  SlowPace::Verdict slow_shown = SlowPace::Verdict::Normal;
+  Clock::time_point slow_shown_at{};
 
   // Each port's player name and own controls, and the frame they apply from. The host decides them
   // and sends them with keyframe offers, so every game writes the same values each frame. A short
@@ -640,6 +645,52 @@ void ShowJoinMessage(std::string message, u32 ms)
 {
   if (std::ranges::all_of(message, Common::IsPrintableCharacter))
     OSD::AddTypedMessage(OSD::MessageType::OrcaJoin, std::move(message), ms);
+}
+
+// The slow notice (SlowPace): an on-screen line, again every minute while it lasts, and
+// "orca slow mine|theirs|over" for the app. The match plays on either way.
+void ShowSlowPace(SlowPace::Verdict verdict)
+{
+  if (verdict == SlowPace::Verdict::Normal)
+    return;
+  OSD::AddMessage(verdict == SlowPace::Verdict::Mine ?
+                      "Your computer is running this match slowly." :
+                      "The other player's computer is running this match slowly.",
+                  8000);
+}
+
+void ClearSlowPace(Match& match)
+{
+  if (match.slow_shown != SlowPace::Verdict::Normal)
+    Orca::Status::Line("orca slow over");
+  match.slow_pace.Clear();
+  match.slow_held = {};
+  match.slow_shown = SlowPace::Verdict::Normal;
+}
+
+void NoteSlowPace(Match& match, int frame)
+{
+  const auto now = Clock::now();
+  const SlowPace::Verdict verdict = match.slow_pace.Update(
+      now, frame, std::chrono::duration_cast<SlowPace::Clock::duration>(match.slow_held));
+  if (verdict == match.slow_shown)
+  {
+    if (verdict != SlowPace::Verdict::Normal && now - match.slow_shown_at >= std::chrono::minutes{1})
+    {
+      match.slow_shown_at = now;
+      ShowSlowPace(verdict);
+    }
+    return;
+  }
+  match.slow_shown = verdict;
+  match.slow_shown_at = now;
+  const char* which = verdict == SlowPace::Verdict::Mine   ? "mine" :
+                      verdict == SlowPace::Verdict::Theirs ? "theirs" :
+                                                             "over";
+  NOTICE_LOG_FMT(ROLLBACK, "Online: slow match: {} (under {} fps for {} s)", which,
+                 SlowPace::SLOW_FPS, SlowPace::SLOW_FOR);
+  Orca::Status::Line(fmt::format("orca slow {}", which));
+  ShowSlowPace(verdict);
 }
 
 void StopEmulation(Core::System& system, const std::string& message)
@@ -2093,6 +2144,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
       match.session = std::make_unique<Orca::Net::Session>(config, *match.port,
                                                           *transport);
       match.stall_budget.Clear();
+      ClearSlowPace(match);
       SeedRoundTrips(match);
       match.session->SetLog(match.log_base, std::move(match.log));
       match.log.clear();
@@ -2728,6 +2780,7 @@ void FinishReplay(Match& match)
   match.session =
       std::make_unique<Orca::Net::Session>(config, *match.port, *Orca::Online::Transport());
   match.stall_budget.Clear();
+  ClearSlowPace(match);
   match.session->SetValuesHeld(match.names_version);
   SeedRoundTrips(match);
   match.running = frame - 1;
@@ -4737,6 +4790,7 @@ static std::optional<int> SessionBoundary(
         });
     perf_scope.reset();
     Orca::Perf::AddWait(waited);
+    match.slow_held += waited;
     match.last_return = Clock::now();
     if (stall_shown)
     {
@@ -4770,6 +4824,9 @@ static std::optional<int> SessionBoundary(
     {
       match.running = step.frame;
       PublishStats(match);
+      if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating() &&
+          !match.port->CatchingUp())
+        NoteSlowPace(match, step.frame);
       // Every 30 s of play with friends, log the session's numbers.
       if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating() &&
           step.frame % 1800 == 0 && !match.port->CatchingUp())
@@ -5327,7 +5384,53 @@ bool StallBudget::Poll(Clock::time_point now, Clock::time_point step_start, bool
         total += end - std::max(start, now - STALL_WINDOW);
     total += now - std::max(step_start, now - STALL_WINDOW);
   }
-  return total >= STALL_BUDGET;
+  if (total < STALL_BUDGET)
+  {
+    m_steady_logged = false;
+    return false;
+  }
+  if (!Steady(now))
+    return true;
+  if (!m_steady_logged)
+  {
+    m_steady_logged = true;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Online: held on the other players for {} s of the last {} s, but the game "
+                   "kept moving at {} fps or more: they are slow, not silent",
+                   STALL_BUDGET.count(), STALL_WINDOW.count(), STEADY_FPS);
+  }
+  return false;
+}
+
+void StallBudget::Progress(Clock::time_point now, int frame)
+{
+  constexpr auto PROGRESS_SAMPLE = std::chrono::milliseconds{250};
+  // A rollback re-runs lower frames; only the furthest frame reached is progress.
+  if (!m_progress.empty())
+    frame = std::max(frame, m_progress.back().second);
+  if (!m_progress.empty() && now - m_progress.back().first < PROGRESS_SAMPLE)
+  {
+    m_progress.back().second = std::max(m_progress.back().second, frame);
+    return;
+  }
+  m_progress.emplace_back(now, frame);
+  // Keep the newest sample at or before the window's start, so the pace covers the whole window.
+  const auto from = now - STALL_WINDOW;
+  while (m_progress.size() > 1 && m_progress[1].first <= from)
+    m_progress.erase(m_progress.begin());
+}
+
+bool StallBudget::Steady(Clock::time_point now) const
+{
+  if (m_progress.size() < 2)
+    return false;
+  // The pace from the oldest kept sample to now: time with no new frames lowers it.
+  const auto& [first_at, first_frame] = m_progress.front();
+  if (now - first_at < STEADY_MIN_SPAN)
+    return false;
+  const int frames = m_progress.back().second - first_frame;
+  const double seconds = std::chrono::duration<double>(now - first_at).count();
+  return frames >= STEADY_FPS * seconds;
 }
 
 void StallBudget::FinishStep(std::optional<Clock::time_point> stall_start, Clock::time_point end,
@@ -5384,6 +5487,50 @@ StallBudget::Stalled(Clock::time_point now, std::optional<Clock::time_point> ong
   if (ongoing_since)
     add(*ongoing_since, now);
   return total;
+}
+
+SlowPace::Verdict SlowPace::Update(Clock::time_point now, int frame, Clock::duration held)
+{
+  if (!m_started)
+  {
+    m_started = true;
+    m_second_start = now;
+    m_frame_at_start = m_frame = frame;
+    m_held_at_start = m_held = held;
+    return m_verdict;
+  }
+  // A rollback re-runs lower frames: only the furthest frame reached is progress.
+  m_frame = std::max(m_frame, frame);
+  m_held = std::max(m_held, held);
+  constexpr auto SECOND = std::chrono::seconds{1};
+  while (now - m_second_start >= SECOND)
+  {
+    // Frames reached during a long gap land in its first second; the rest of the gap counts none.
+    m_seconds.push_back({m_frame - m_frame_at_start, m_held - m_held_at_start});
+    if (static_cast<int>(m_seconds.size()) > SLOW_FOR)
+      m_seconds.erase(m_seconds.begin());
+    m_second_start += SECOND;
+    m_frame_at_start = m_frame;
+    m_held_at_start = m_held;
+  }
+  if (static_cast<int>(m_seconds.size()) < SLOW_FOR)
+    return m_verdict;
+  const bool slow = std::ranges::all_of(m_seconds, [](const Second& s) { return s.frames < SLOW_FPS; });
+  const bool normal =
+      std::ranges::all_of(m_seconds, [](const Second& s) { return s.frames >= NORMAL_FPS; });
+  if (slow)
+  {
+    Clock::duration held_total{};
+    for (const Second& s : m_seconds)
+      held_total += s.held;
+    const double share = std::chrono::duration<double>(held_total).count() / SLOW_FOR;
+    m_verdict = share >= HELD_SHARE ? Verdict::Theirs : Verdict::Mine;
+  }
+  else if (normal)
+  {
+    m_verdict = Verdict::Normal;
+  }
+  return m_verdict;
 }
 
 bool VoidFirst(const VerdictWaitInputs& in)

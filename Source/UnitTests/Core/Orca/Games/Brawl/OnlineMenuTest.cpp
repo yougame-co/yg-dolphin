@@ -2426,6 +2426,116 @@ TEST(OrcaStallBudget, ATrickleUnderTheSilenceLimitRunsTheBudgetOut)
   EXPECT_EQ(old.Stalled(t0 + 170s), 4s);
 }
 
+// A slower computer (about 21 fps against 60) holds the faster one ~35 ms on every frame it
+// sends: past STALL_BUDGET in a minute, but the game keeps moving, so it is slow, not silent. A
+// trickle that moves a frame every few seconds still runs the budget out.
+TEST(OrcaStallBudget, ASlowButSteadySeatIsNotSilent)
+{
+  using Rollback::OnlineMatch::StallBudget;
+  using namespace std::chrono_literals;
+  const StallBudget::Clock::time_point t0{};
+  StallBudget slow;
+  auto t = t0 + 100s;
+  int frame = 229;
+  for (int i = 0; i < 21 * 60; ++i)
+  {
+    slow.Add(t, t + 35ms);
+    t += 47ms;
+    slow.Progress(t, ++frame);
+    // A rollback re-runs lower frames now and then: not a fresh start.
+    if (i % 10 == 0)
+      slow.Progress(t, frame - 7);
+  }
+  EXPECT_GE(slow.Stalled(t), StallBudget::STALL_BUDGET);
+  EXPECT_TRUE(slow.Steady(t));
+  EXPECT_FALSE(slow.Spent(t));
+  EXPECT_FALSE(slow.Poll(t, t, false));
+
+  StallBudget trickle;
+  t = t0 + 100s;
+  frame = 229;
+  trickle.Progress(t, frame);
+  for (int i = 0; i < 3; ++i)
+  {
+    trickle.Add(t, t + 9900ms);
+    t += 9900ms + 17ms;
+    trickle.Progress(t, ++frame);
+  }
+  EXPECT_FALSE(trickle.Steady(t));
+  EXPECT_TRUE(trickle.Spent(t));
+
+  // Six frames a second is too slow to count as steady.
+  StallBudget crawl;
+  t = t0 + 100s;
+  frame = 229;
+  for (int i = 0; i < 6 * 30; ++i)
+  {
+    crawl.Add(t, t + 150ms);
+    t += 166ms;
+    crawl.Progress(t, ++frame);
+  }
+  EXPECT_FALSE(crawl.Steady(t));
+  EXPECT_TRUE(crawl.Spent(t));
+  // A fresh session starts the pace over.
+  crawl.Clear();
+  EXPECT_FALSE(crawl.Steady(t));
+}
+
+// The slow notice: ten whole seconds under 45 fps in a row show it, on the slow side as "mine"
+// and on the side held waiting as "theirs"; a single hitch never does; full speed clears it.
+TEST(OrcaSlowPace, TenSlowSecondsShowItOneHitchNever)
+{
+  using Rollback::OnlineMatch::SlowPace;
+  using namespace std::chrono_literals;
+  const SlowPace::Clock::time_point t0{};
+  const auto run = [](SlowPace& pace, SlowPace::Clock::time_point& t, int& frame,
+                      SlowPace::Clock::duration& held, int fps, SlowPace::Clock::duration held_per_s,
+                      std::chrono::seconds for_s) {
+    const auto step = std::chrono::microseconds{1'000'000 / fps};
+    const auto until = t + for_s;
+    while (t < until)
+    {
+      t += step;
+      held += held_per_s / fps;
+      pace.Update(t, ++frame, held);
+      if (frame % 9 == 0)
+        pace.Update(t, frame - 6, held);  // a rollback's re-run
+    }
+  };
+  // The slow computer: 21 fps, never held.
+  SlowPace mine;
+  auto t = t0 + 100s;
+  int frame = 229;
+  SlowPace::Clock::duration held{};
+  run(mine, t, frame, held, 21, 0ms, 9s);
+  EXPECT_EQ(mine.Current(), SlowPace::Verdict::Normal);
+  run(mine, t, frame, held, 21, 0ms, 3s);
+  EXPECT_EQ(mine.Current(), SlowPace::Verdict::Mine);
+  // Back to full speed: still shown until ten good seconds, then over.
+  run(mine, t, frame, held, 60, 0ms, 5s);
+  EXPECT_EQ(mine.Current(), SlowPace::Verdict::Mine);
+  run(mine, t, frame, held, 60, 0ms, 7s);
+  EXPECT_EQ(mine.Current(), SlowPace::Verdict::Normal);
+
+  // The fast computer held on the slow one 600 ms of every second.
+  SlowPace theirs;
+  t = t0 + 100s;
+  held = {};
+  run(theirs, t, frame, held, 21, 600ms, 12s);
+  EXPECT_EQ(theirs.Current(), SlowPace::Verdict::Theirs);
+
+  // Full speed with one 3 s hitch (the whole window averages 42 fps): never shown.
+  SlowPace hitch;
+  t = t0 + 100s;
+  held = {};
+  run(hitch, t, frame, held, 60, 0ms, 4s);
+  t += 3s;
+  run(hitch, t, frame, held, 60, 0ms, 12s);
+  EXPECT_EQ(hitch.Current(), SlowPace::Verdict::Normal);
+  hitch.Clear();
+  EXPECT_EQ(hitch.Current(), SlowPace::Verdict::Normal);
+}
+
 TEST(OrcaStallBudget, ARecoveredOutageIsExcusedAFewTimesOnly)
 {
   using Rollback::OnlineMatch::StallBudget;
