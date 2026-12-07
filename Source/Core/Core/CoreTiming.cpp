@@ -136,6 +136,8 @@ void CoreTimingManager::Shutdown()
   UnregisterAllEvents();
   CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
   m_frame_hook.reset();
+  m_early_poll = {};
+  m_early_due.reset();
 }
 
 void CoreTimingManager::RefreshConfig()
@@ -502,7 +504,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
         target_cycle, m_system.GetSystemTimers().GetTicksPerSecond());
   }};
 
-  if (IsSpeedUnlimited())
+  // Orca: a frame the game holds (a scene load) runs unthrottled past its first three video frames.
+  if (IsSpeedUnlimited() || Rollback::FrameHeld(target_cycle))
   {
     ResetThrottle(target_cycle);
     m_throttle_disable_vi_int = false;

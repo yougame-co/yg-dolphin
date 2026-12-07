@@ -403,7 +403,9 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, 
             ShaderCacheData::Open({key.GetUidDataRaw(), key.GetUidDataSize()}, binary);
         if (!checked)
           return;
-        binary = *checked;
+        cache.saved.insert_or_assign(key, std::vector<u8>(checked->begin(), checked->end()));
+        ++m_loaded;
+        return;
       }
       auto shader = g_gfx->CreateShaderFromBinary(stage, binary.data(), binary.size());
       if (shader)
@@ -459,12 +461,37 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, 
   }
 }
 
+template <ShaderStage stage, typename T, typename K>
+static std::unique_ptr<AbstractShader> CreateSavedShader(const T& cache, const K& uid)
+{
+  const auto it = cache.saved.find(uid);
+  if (it == cache.saved.end())
+    return nullptr;
+  return g_gfx->CreateShaderFromBinary(stage, it->second.data(), it->second.size());
+}
+
+template <typename T, typename K>
+static void SaveShader(T& cache, const K& uid, const AbstractShader& shader, APIType api_type)
+{
+  if (!g_ActiveConfig.bShaderCache || !g_backend_info.bSupportsShaderBinaries)
+    return;
+  auto binary = shader.GetBinary();
+  const auto it = cache.saved.find(uid);
+  if (it != cache.saved.end() && it->second == binary)
+    return;
+  if (api_type == APIType::Metal && !binary.empty())
+    binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
+  if (!binary.empty())
+    cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
+}
+
 template <typename T>
 void ShaderCache::ClearShaderCache(T& cache)
 {
   cache.disk_cache.Sync();
   cache.disk_cache.Close();
   cache.shader_map.clear();
+  cache.saved.clear();
 }
 
 template <typename KeyType, typename DiskKeyType, typename T>
@@ -628,6 +655,8 @@ void ShaderCache::CompileMissingPipelines()
 
 std::unique_ptr<AbstractShader> ShaderCache::CompileVertexShader(const VertexShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Vertex>(m_vs_cache, uid))
+    return saved;
   const ShaderCode source_code =
       GenerateVertexShaderCode(m_api_type, m_host_config, uid.GetUidData(), {});
   return g_gfx->CreateShaderFromSource(ShaderStage::Vertex, source_code.GetBuffer());
@@ -636,6 +665,8 @@ std::unique_ptr<AbstractShader> ShaderCache::CompileVertexShader(const VertexSha
 std::unique_ptr<AbstractShader>
 ShaderCache::CompileVertexUberShader(const UberShader::VertexShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Vertex>(m_uber_vs_cache, uid))
+    return saved;
   const ShaderCode source_code =
       UberShader::GenVertexShader(m_api_type, m_host_config, uid.GetUidData());
   return g_gfx->CreateShaderFromSource(ShaderStage::Vertex, source_code.GetBuffer(), nullptr,
@@ -644,6 +675,8 @@ ShaderCache::CompileVertexUberShader(const UberShader::VertexShaderUid& uid) con
 
 std::unique_ptr<AbstractShader> ShaderCache::CompilePixelShader(const PixelShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Pixel>(m_ps_cache, uid))
+    return saved;
   const ShaderCode source_code =
       GeneratePixelShaderCode(m_api_type, m_host_config, uid.GetUidData(), {});
   return g_gfx->CreateShaderFromSource(ShaderStage::Pixel, source_code.GetBuffer());
@@ -652,6 +685,8 @@ std::unique_ptr<AbstractShader> ShaderCache::CompilePixelShader(const PixelShade
 std::unique_ptr<AbstractShader>
 ShaderCache::CompilePixelUberShader(const UberShader::PixelShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Pixel>(m_uber_ps_cache, uid))
+    return saved;
   const ShaderCode source_code =
       UberShader::GenPixelShader(m_api_type, m_host_config, uid.GetUidData());
   return g_gfx->CreateShaderFromSource(ShaderStage::Pixel, source_code.GetBuffer(), nullptr,
@@ -666,14 +701,7 @@ const AbstractShader* ShaderCache::InsertVertexShader(const VertexShaderUid& uid
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (m_api_type == APIType::Metal && !binary.empty())
-        binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
-      if (!binary.empty())
-        m_vs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_vs_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_vertex_shaders_created);
 #ifdef _WIN32
     Orca::GpuDiagnostics::ShaderCreated(false, false);
@@ -693,14 +721,7 @@ const AbstractShader* ShaderCache::InsertVertexUberShader(const UberShader::Vert
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (m_api_type == APIType::Metal && !binary.empty())
-        binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
-      if (!binary.empty())
-        m_uber_vs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_uber_vs_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_vertex_shaders_created);
 #ifdef _WIN32
     Orca::GpuDiagnostics::ShaderCreated(false, true);
@@ -720,14 +741,7 @@ const AbstractShader* ShaderCache::InsertPixelShader(const PixelShaderUid& uid,
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (m_api_type == APIType::Metal && !binary.empty())
-        binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
-      if (!binary.empty())
-        m_ps_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_ps_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_pixel_shaders_created);
 #ifdef _WIN32
     Orca::GpuDiagnostics::ShaderCreated(true, false);
@@ -747,14 +761,7 @@ const AbstractShader* ShaderCache::InsertPixelUberShader(const UberShader::Pixel
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (m_api_type == APIType::Metal && !binary.empty())
-        binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
-      if (!binary.empty())
-        m_uber_ps_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_uber_ps_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_pixel_shaders_created);
 #ifdef _WIN32
     Orca::GpuDiagnostics::ShaderCreated(true, true);
@@ -779,14 +786,7 @@ const AbstractShader* ShaderCache::CreateGeometryShader(const GeometryShaderUid&
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (m_api_type == APIType::Metal && !binary.empty())
-        binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
-      if (!binary.empty())
-        m_gs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_gs_cache, uid, *shader, m_api_type);
     entry.shader = std::move(shader);
   }
 

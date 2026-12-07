@@ -36,6 +36,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Orca/PanicDiag.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
 #include "Core/Orca/Session/Keyframe.h"
@@ -1041,6 +1042,32 @@ bool Active()
          !s_jit_census_at.empty();
 }
 
+void OnNetPlayFrame(Core::System& system, u32 frame)
+{
+  // Its own variable, not YG_HASHLOG: anything that makes Active() true changes pacing and
+  // thread priority, and a NetPlay run must stay exactly as players see it.
+  static File::IOFile file = OpenEnvFile("YG_NP_HASHLOG");
+  FILE* const log = file.GetHandle();
+  if (!log)
+    return;
+  // NetPlay counts frames from each game start, the same on every peer (a mid-game join restarts
+  // the game for everyone), so lines pair by frame within a start. The chain folds every frame's
+  // hash in, so a sample of lines still shows the first split from then on.
+  static u64 chain = 0;
+  if (frame == 0)
+  {
+    chain = 0;
+    std::fprintf(log, "# start\n");
+  }
+  const std::vector<u64> regions = HashRegions(system);
+  const u64 hash = XXH3_64bits(regions.data(), regions.size() * sizeof(u64));
+  chain = XXH3_64bits_withSeed(&hash, sizeof(hash), chain);
+  std::fprintf(log, "%u %016llx %016llx\n", frame, static_cast<unsigned long long>(hash),
+               static_cast<unsigned long long>(chain));
+  if (frame % 60 == 0)
+    std::fflush(log);
+}
+
 int ShownFrame()
 {
   return s_shown_frame.load(std::memory_order_relaxed);
@@ -1293,6 +1320,11 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   const bool first_pass_here = frame_here > s_max_frame;  // false on re-runs
   if (first_pass_here)
     s_shown_frame.store(frame_here, std::memory_order_relaxed);
+  // YG_PANICDIAG_AT=<frame>: the invalid-access dump (Orca/PanicDiag.h) at that frame's first
+  // pass, so a rig run can time it in a warm session.
+  static const int s_panic_diag_at = std::atoi(Orca::GetEnv("YG_PANICDIAG_AT").c_str());
+  if (s_panic_diag_at > 0 && first_pass_here && frame_here == s_panic_diag_at)
+    Orca::PanicDiag::DumpOnce(system, 0, false);
   // Call the in-game UI's frame hook as an online match would, before any save and on re-runs too.
   // Ports come from ORCA_UX_TEST_NAMES (comma-separated, else port 1 alone), with controls from
   // ORCA_UX_TEST_CONTROLS (comma-separated hex profiles in UX/NameTags.h layout, "-" for none).

@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Common/IOFile.h"
@@ -234,6 +235,9 @@ private:
       bool pending = false;
     };
     std::map<Uid, Shader> shader_map;
+    // Orca: Metal's saved shaders are source text, slow to compile, so each is compiled when a
+    // pipeline needs it. Compiler threads read this; it only changes while they have no work.
+    std::map<Uid, std::vector<u8>> saved;
     Common::LinearDiskCache<Uid, u8> disk_cache;
   };
   ShaderModuleCache<VertexShaderUid> m_vs_cache;

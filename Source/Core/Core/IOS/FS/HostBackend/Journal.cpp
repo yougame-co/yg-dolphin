@@ -84,9 +84,12 @@ void HostFileSystem::JournalTrim(u64 mark)
 void HostFileSystem::JournalUndo(u64 mark)
 {
   m_usage.reset();
+  // A loading game makes over a hundred small writes a frame. They are undone through one open
+  // file: opening and closing it for each one takes a second or more on Windows.
+  UndoFile open;
   while (!m_journal.empty() && m_journal.back().seq >= mark)
   {
-    UndoJournalEntry(m_journal.back());
+    UndoJournalEntry(m_journal.back(), &open);
     JournalForget(m_journal.back());
     m_journal.pop_back();
   }
@@ -97,8 +100,10 @@ void HostFileSystem::JournalUndo(u64 mark)
   m_journal_next_seq = mark;
 }
 
-void HostFileSystem::UndoJournalEntry(const JournalEntry& entry)
+void HostFileSystem::UndoJournalEntry(const JournalEntry& entry, UndoFile* open)
 {
+  if (entry.kind != JournalEntry::Kind::Written || entry.host_path != open->host_path)
+    *open = {};
   if (entry.lossy)
   {
     ERROR_LOG_FMT(IOS_FS, "NAND journal: a change to {} kept no bytes to undo", entry.host_path);
@@ -133,7 +138,12 @@ void HostFileSystem::UndoJournalEntry(const JournalEntry& entry)
 
   case JournalEntry::Kind::Written:
   {
-    File::IOFile file(entry.host_path, "r+b");
+    File::IOFile& file = open->file;
+    if (!file.IsOpen())
+    {
+      file.Open(entry.host_path, "r+b");
+      open->host_path = entry.host_path;
+    }
     bool ok = file.IsOpen();
     if (ok && !entry.old_bytes.empty())
     {
