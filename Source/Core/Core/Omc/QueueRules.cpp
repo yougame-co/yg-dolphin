@@ -1,0 +1,122 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/Omc/QueueRules.h"
+
+#include <array>
+
+namespace Omc::QueueRules
+{
+End After(u32 checkpoints, bool queued, Cause cause)
+{
+  if (checkpoints > 0)
+    return {true, false, false};
+  return {false, queued && cause != Cause::Quit, cause != Cause::TheyLeft};
+}
+
+std::string RequeueText(std::string_view message)
+{
+  for (const std::string_view tail : std::array<std::string_view, 4>{
+           ". Please try again.", ". Please try again", ". Try again.", ". Try again"})
+  {
+    if (message.size() > tail.size() && message.ends_with(tail))
+    {
+      message.remove_suffix(tail.size());
+      break;
+    }
+  }
+  while (!message.empty() && message.back() == '.')
+    message.remove_suffix(1);
+  if (message.empty())
+    return "Searching again...";
+  return std::string(message) + ". Searching again...";
+}
+
+std::string_view Kind(std::string_view t, std::string_view type)
+{
+  return t.empty() ? type : t;
+}
+
+bool ValidProposal(std::string_view id)
+{
+  if (id.size() != 32)
+    return false;
+  for (const char c : id)
+  {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+      return false;
+  }
+  return true;
+}
+
+std::string Accept(std::string_view proposal)
+{
+  if (!ValidProposal(proposal))
+    return {};
+  return "{\"type\":\"accept\",\"proposal\":\"" + std::string(proposal) + "\"}";
+}
+
+std::string DidntStart(std::string_view proposal)
+{
+  if (!ValidProposal(proposal))
+    return {};
+  return "{\"type\":\"didnt-start\",\"proposal\":\"" + std::string(proposal) + "\"}";
+}
+
+std::string Ping(u64 at_ms)
+{
+  // `t`: read on both wires (an opted-in search reads `type` too, a search the app opened only `t`).
+  return "{\"t\":\"ping\",\"at\":" + std::to_string(at_ms) + "}";
+}
+
+bool LinkFailed(std::string_view event, std::string_view code)
+{
+  return event == "close" && (code == "unreachable" || code == "peer_silent");
+}
+
+bool MaySendDidntStart(std::string_view proposal, u64 since_go_ms, bool connected)
+{
+  return ValidProposal(proposal) && !connected && since_go_ms < GO_GRACE_MS;
+}
+
+bool OurLink(double link, std::optional<u16> current, std::optional<u16> given)
+{
+  return (current && *current == link) || (given && *given == link);
+}
+
+bool DidntStartOnFail(bool my_link_failed, std::string_view proposal, u64 since_go_ms,
+                      bool connected)
+{
+  return my_link_failed && MaySendDidntStart(proposal, since_go_ms, connected);
+}
+std::string_view PathName(StartFail why)
+{
+  switch (why)
+  {
+  case StartFail::LinkFailed:
+    return "the match failed to start (link NO)";
+  case StartFail::NoOpponent:
+    return "the other player didn't arrive";
+  case StartFail::RoomClosed:
+    return "the room closed before the match";
+  case StartFail::Other:
+    break;
+  }
+  return "none";
+}
+
+bool DidntStartFor(StartFail why, std::string_view proposal, u64 since_go_ms, bool connected)
+{
+  return why != StartFail::Other && MaySendDidntStart(proposal, since_go_ms, connected);
+}
+
+bool OptedIn(std::string_view t, std::string_view type)
+{
+  return !type.empty() || t == "proposal";
+}
+
+bool HoldAfter(bool opted_in, std::string_view kind, std::string_view proposal)
+{
+  return opted_in && kind == "go" && ValidProposal(proposal);
+}
+}  // namespace Omc::QueueRules
