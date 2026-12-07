@@ -20,6 +20,7 @@
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/STM/STM.h"
+#include "Core/Omc/JoinPanel.h"
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/Branding.h"
 #include "Core/Orca/Music.h"
@@ -751,6 +752,11 @@ void Platform::ProcessEmbedCommands()
         g_frame_dumper->SaveScreenshot(dir + name + ".png");
       else
         Embed::Out("unsupported test-shot");
+    }
+    else if (cmd == "test-menu" && Orca::GetEnv("ORCA_TEST_COMMANDS") == "1")
+    {
+      // Tests only: Escape in the game's window.
+      Omc::JoinPanel::Reopen();
     }
     else if (cmd == "test-drop-room" && Orca::GetEnv("ORCA_TEST_COMMANDS") == "1")
     {

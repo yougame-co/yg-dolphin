@@ -40,6 +40,7 @@
 #include "Core/Orca/Session/DirectLink.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/Session/RelayQueue.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Session/YouGameRoom.h"
 #include "Core/Orca/Status.h"
@@ -9756,4 +9757,135 @@ TEST(OrcaRoomRankedDoubles, ASeatFirstSeenAtStartKeepsItsTeamForTheNextStart)
   EXPECT_NE(trace[1].state, RoomState::Ended);
   EXPECT_EQ(trace[2].state, RoomState::Ended);
   EXPECT_EQ(trace[2].error_code, "room_mismatch");
+}
+
+namespace
+{
+using RelayEntry = std::pair<int, size_t>;  // seat, text bytes
+std::vector<Orca::Net::RelayPath> Pick(const std::vector<RelayEntry>& queue,
+                                       Orca::Net::RelayBudget& budget)
+{
+  return Orca::Net::PickRelay(
+      queue, [](const RelayEntry& e) { return e.first; },
+      [](const RelayEntry& e) { return e.second; }, budget);
+}
+Orca::Net::RelayBudget NormalBudget(double tokens)
+{
+  Orca::Net::RelayBudget budget;
+  budget.normal_due = true;
+  budget.normal_tokens = tokens;
+  budget.normal_message = 12 * 1024;
+  return budget;
+}
+}  // namespace
+
+// 1017 bulk ticket: a joiner's queued state (seat 2) ahead of another player's pads (seat 3) used
+// to take the whole normal budget, so seat 3's pads waited behind megabytes.
+TEST(OrcaRelayQueue, PadsGoAheadOfASeatReceivingAState)
+{
+  using Orca::Net::RelayPath;
+  std::vector<RelayEntry> queue;
+  for (int i = 0; i < 20; ++i)
+    queue.emplace_back(1, 1900);
+  queue.emplace_back(2, 60);
+  queue.emplace_back(2, 60);
+  auto budget = NormalBudget(4000);
+  budget.behind[1] = true;
+  const auto picks = Pick(queue, budget);
+  EXPECT_EQ(picks[20], RelayPath::Normal);
+  EXPECT_EQ(picks[21], RelayPath::Normal);
+  // What is left (4000 - 120) carries seat 2's first two datagrams, in order, and nothing after.
+  EXPECT_EQ(picks[0], RelayPath::Normal);
+  EXPECT_EQ(picks[1], RelayPath::Normal);
+  EXPECT_EQ(picks[2], RelayPath::Stay);
+  EXPECT_EQ(picks[19], RelayPath::Stay);
+}
+
+// A seat stops at its first datagram that doesn't fit (no reordering within a seat), but that no
+// longer stops the other seats.
+TEST(OrcaRelayQueue, ASeatThatDoesNotFitStopsOnlyItself)
+{
+  using Orca::Net::RelayPath;
+  const std::vector<RelayEntry> queue{{0, 3000}, {0, 10}, {1, 10}};
+  auto budget = NormalBudget(1000);
+  const auto picks = Pick(queue, budget);
+  EXPECT_EQ(picks[0], RelayPath::Stay);
+  EXPECT_EQ(picks[1], RelayPath::Stay);
+  EXPECT_EQ(picks[2], RelayPath::Normal);
+  EXPECT_DOUBLE_EQ(budget.normal_tokens, 990);
+}
+
+// A live grant's seat goes only on the bulk path, within its message, tokens and grant bytes.
+TEST(OrcaRelayQueue, BulkSeatTakesOnlyTheBulkPath)
+{
+  using Orca::Net::RelayPath;
+  const std::vector<RelayEntry> queue{{1, 7000}, {1, 7000}, {1, 7000}, {0, 50}};
+  auto budget = NormalBudget(100000);
+  budget.bulk_due = true;
+  budget.bulk_seat = 1;
+  budget.bulk_tokens = 100000;
+  budget.bulk_message = 15000;
+  budget.bulk_left = 1000000;
+  auto picks = Pick(queue, budget);
+  EXPECT_EQ(picks[0], RelayPath::Bulk);
+  EXPECT_EQ(picks[1], RelayPath::Bulk);
+  EXPECT_EQ(picks[2], RelayPath::Stay);  // 21000 > 15000 a message
+  EXPECT_EQ(picks[3], RelayPath::Normal);
+  // Not due: the bulk seat waits rather than going the normal way.
+  budget = NormalBudget(100000);
+  budget.bulk_seat = 1;
+  picks = Pick(queue, budget);
+  EXPECT_EQ(picks[0], RelayPath::Stay);
+  EXPECT_EQ(picks[3], RelayPath::Normal);
+}
+
+// The grant's seat, and the seat a grant just ended for, keep the bulk queue size.
+TEST(OrcaRelayQueue, QueueCapKeepsTheBulkSizeAfterTheGrant)
+{
+  EXPECT_EQ(Orca::Net::RelayQueueCap(1, 1, -1, 96, 4096), 4096u);
+  EXPECT_EQ(Orca::Net::RelayQueueCap(1, -1, 1, 96, 4096), 4096u);
+  EXPECT_EQ(Orca::Net::RelayQueueCap(2, -1, 1, 96, 4096), 96u);
+  EXPECT_EQ(Orca::Net::RelayQueueCap(0, -1, -1, 96, 4096), 96u);
+}
+
+// A datagram for a seat outside 0..MAX_SEATS-1 is never picked and spends nothing (SendNetplay
+// refuses such seats before they reach the queue; this keeps the queue policy safe on its own).
+TEST(OrcaRelayQueue, OutOfRangeSeatIsNeverPicked)
+{
+  using Orca::Net::RelayPath;
+  const std::vector<RelayEntry> queue{{-1, 10}, {Orca::Net::MAX_SEATS, 10}, {0, 10}};
+  auto budget = NormalBudget(1000);
+  budget.bulk_due = true;
+  budget.bulk_seat = -1;
+  budget.bulk_tokens = 1000;
+  budget.bulk_message = 1000;
+  budget.bulk_left = 100000;
+  const auto picks = Pick(queue, budget);
+  EXPECT_EQ(picks[0], RelayPath::Stay);
+  EXPECT_EQ(picks[1], RelayPath::Stay);
+  EXPECT_EQ(picks[2], RelayPath::Normal);
+  EXPECT_DOUBLE_EQ(budget.normal_tokens, 990);
+  EXPECT_DOUBLE_EQ(budget.bulk_tokens, 1000);
+}
+
+// A behind seat that gets nothing for longer than the limit is reported once per stretch; sending
+// anything, catching up, or holding the bulk grant ends the stretch.
+TEST(OrcaRelayQueue, StarvedSeatIsReportedOncePerStretch)
+{
+  Orca::Net::RelayStarve watch;
+  std::array<bool, Orca::Net::MAX_SEATS> behind{false, true, false, false};
+  std::array<bool, Orca::Net::MAX_SEATS> none{};
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 100.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 109.0, 10).empty());
+  EXPECT_EQ(Orca::Net::WatchStarved(watch, behind, none, -1, 110.5, 10), std::vector<int>{1});
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 130.0, 10).empty());
+  // One datagram out ends the stretch; a new one starts from there.
+  std::array<bool, Orca::Net::MAX_SEATS> sent{false, true, false, false};
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, sent, -1, 131.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 132.0, 10).empty());
+  EXPECT_EQ(Orca::Net::WatchStarved(watch, behind, none, -1, 142.5, 10), std::vector<int>{1});
+  // The bulk grant's seat is not starving on the normal path.
+  Orca::Net::RelayStarve bulk;
+  EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 0.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 20.0, 10).empty());
 }

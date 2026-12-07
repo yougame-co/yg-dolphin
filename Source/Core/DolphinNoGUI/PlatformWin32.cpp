@@ -6,6 +6,7 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
+#include "Core/Omc/JoinPanel.h"
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Status.h"
@@ -589,7 +590,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     }
     else if (wParam == VK_ESCAPE)
     {
-      platform->RequestShutdown();
+      if (!Omc::JoinPanel::Reopen())
+        platform->RequestShutdown();
     }
     break;
 

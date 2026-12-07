@@ -4,10 +4,14 @@
 #include "Core/Orca/PanicDiag.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -21,6 +25,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/GpuDiagnostics.h"
 #include "Core/Orca/JitWarm.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -436,13 +441,35 @@ void DumpMore(Core::System& system, std::vector<std::string>& lines)
   if (Core::IsCPUThread())
   {
     Core::CPUThreadGuard guard(system);
-    std::size_t total = 0, changed = 0, unknown = 0;
+    // In a session the game is still running (a P+ menu reads through a null pointer and plays
+    // on), so the scan takes from that frame: hashing a warm cache's ~60000 blocks costs ~20 ms.
+    // There the hashing stops after 4 ms; the blocks over pc, lr and srr0 are always hashed.
+    const auto start = std::chrono::steady_clock::now();
+    const bool budgeted = Orca::SessionActive();
+    constexpr auto BUDGET = std::chrono::milliseconds(4);
+    std::array<std::optional<u32>, 3> physical;
+    for (std::size_t i = 0; i < regs.size(); ++i)
+      physical[i] = ram.Physical(regs[i].second & ~3u);
+    std::size_t total = 0, changed = 0, unknown = 0, skipped = 0;
+    bool over = false;
     std::string listed;
     system.GetJitInterface().RunOnBlocks(guard, [&](const JitBlock& block) {
       ++total;
+      std::array<bool, 3> over_reg{};
+      bool any_reg = false;
+      for (std::size_t i = 0; i < regs.size(); ++i)
+      {
+        over_reg[i] = physical[i] && at[i].size() < 2 &&
+                      block.OverlapsPhysicalRange(*physical[i], 4);
+        any_reg |= over_reg[i];
+      }
+      if (budgeted && !over && (total & 255) == 0)
+        over = std::chrono::steady_clock::now() - start > BUDGET;
       const char* state = "?";
       if (block.orca_code_hash == 0)
         ++unknown;
+      else if (over && !any_reg)
+        ++skipped;
       else if (CodeHash(ram, block.physical_addresses) == block.orca_code_hash)
         state = "ok";
       else
@@ -453,13 +480,13 @@ void DumpMore(Core::System& system, std::vector<std::string>& lines)
       }
       for (std::size_t i = 0; i < regs.size(); ++i)
       {
-        const std::optional<u32> physical = ram.Physical(regs[i].second & ~3u);
-        if (physical && at[i].size() < 2 && block.OverlapsPhysicalRange(*physical, 4))
+        if (over_reg[i])
           at[i].push_back(CodeBlock{block.effectiveAddress, block.originalSize, state});
       }
     });
-    jit_line = fmt::format("orca diag jit blocks {} unhashed {} changed {}:{}", total, unknown,
-                           changed, changed ? listed : std::string(" none"));
+    jit_line = fmt::format("orca diag jit blocks {} unhashed {} not hashed (time) {} changed {}:{}",
+                           total, unknown, skipped, changed,
+                           changed ? listed : std::string(" none"));
   }
   else
   {
@@ -507,6 +534,7 @@ void DumpOnce(Core::System& system, u32 effective_address, bool write)
   if (s_done.exchange(true))
     return;
 
+  const auto start = std::chrono::steady_clock::now();
   const PowerPC::PowerPCState& ppc = system.GetPPCState();
   Memory::MemoryManager& memory = system.GetMemory();
   std::vector<std::string> lines;
@@ -544,9 +572,25 @@ void DumpOnce(Core::System& system, u32 effective_address, bool write)
   // fmt is built without exceptions (FMT_EXCEPTIONS=0) and nothing below throws, as the CPU
   // thread under JIT code requires (CrashNote.h).
   DumpMore(system, lines);
+  lines.push_back(fmt::format(
+      "orca diag took {:.1f} ms",
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
 
-  for (const std::string& line : lines)
-    std::fprintf(stderr, "%s\n", line.c_str());
-  std::fflush(stderr);
+  // In a session the game plays on: print from another thread so the frame does not wait on stderr.
+  auto print = [](std::vector<std::string> out) {
+    const auto print_start = std::chrono::steady_clock::now();
+    for (const std::string& line : out)
+      std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+    std::fprintf(stderr, "orca diag print took %.1f ms\n",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                           print_start)
+                     .count());
+    std::fflush(stderr);
+  };
+  if (Orca::SessionActive())
+    std::thread(print, std::move(lines)).detach();
+  else
+    print(std::move(lines));
 }
 }  // namespace Orca::PanicDiag

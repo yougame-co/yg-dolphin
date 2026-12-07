@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "Common/AtomicRef.h"
 #include "Common/CommonTypes.h"
 
 // Broadcast file v1, little endian, fixed size SIZE. Main creates and initializes it before
