@@ -6,6 +6,7 @@
 #include <SFML/Network/Packet.hpp>
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "Common/Event.h"
 #include "Common/QoSSession.h"
@@ -53,6 +55,9 @@ public:
   bool StartGame();
   bool RequestStartGame();
   void AbortGameStart();
+  // Orca netplay: drop the player connected from 127.0.0.1:`port` now, as if ENet had timed them out (their
+  // controllers go idle and the game goes on). Any thread; the server thread does it on its next pass.
+  void DropOrcaPeerAtPort(u16 port);
 
   PadMappingArray GetPadMapping() const;
   void SetPadMapping(const PadMappingArray& mappings);
@@ -208,6 +213,9 @@ private:
   } m_crit;
 
   Common::SPSCQueue<AsyncQueueEntry> m_async_queue;
+  // DropOrcaPeerAtPort's requests, every one kept so friends who drop together all drop at once.
+  std::mutex m_orca_drop_mutex;
+  std::vector<u16> m_orca_drop_ports;
   Common::SPSCQueue<ChunkedDataQueueEntry> m_chunked_data_queue;
 
   SyncIdentifier m_selected_game_identifier;

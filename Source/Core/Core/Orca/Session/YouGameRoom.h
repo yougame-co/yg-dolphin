@@ -243,6 +243,9 @@ public:
   // Whether the untaken events include a friend arriving (Arrived on a seat after the host's, from
   // a player that isn't the game's host).
   bool ArrivalPending() const;
+  // Whether the room marks the player at `seat` away: their room connection dropped and they aren't back yet
+  // (as of the room's last tick). Read only; the classic netplay host drops such a friend once their inputs stop too.
+  bool PeerAway(int seat) const;
   // Whether a recovery input hold is alive for this room id (tests).
   bool InputHoldFor(const std::string& id) const;
   // The latest host-away hold deadline, including a back that raced the session's timeout.
