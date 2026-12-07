@@ -1929,9 +1929,9 @@ TEST(OrcaSessionTimeSync, StepSessionReadsThePadAgainAfterAWait)
   EXPECT_GT(checked, 5);
 }
 
-// Config::fine_time_sync (test only): a steady lead under one frame is given back by stretching the
-// next window's frames, a lead over one frame still waits, and nothing the session decides changes:
-// the stretch is local pacing only.
+// Config::fine_time_sync: a steady balance under one frame is evened out over the next window, half
+// by each side (the one ahead stretches, the one behind shortens), a lead over one frame still
+// waits, and nothing the session decides changes: the stretch is local pacing only.
 TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
 {
   // Session.cpp's TIME_SYNC_FRAMES, FINE_TIME_SYNC_MIN and TIME_SYNC_LEAD.
@@ -1948,17 +1948,18 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
     std::vector<double> balances;
     std::vector<std::optional<std::chrono::microseconds>> stretches;
   };
-  // Equal clocks, but B reports a lead `understate` tenths of a frame smaller than its own, so A
-  // finds itself ahead by understate / 20 frames: the balance is half the difference.
-  const auto play = [&config, frame_us](bool fine, int understate) {
+  // Equal clocks, but B reports a lead `understate` tenths of a frame smaller than its own and A one
+  // as much larger, so A finds itself ahead by understate / 20 frames and B behind by as much: each
+  // balance is half the difference. (Tampering one side only would leave the other at noise.)
+  const auto play = [&config, frame_us](bool fine, int understate, int latency = 3) {
     config.fine_time_sync = fine;
     Played played;
-    played.match = std::make_unique<Match>(config, 3, 1);
+    played.match = std::make_unique<Match>(config, latency, 1);
     Match& match = *played.match;
     match.rtt_samples = true;
     match.net.tamper = [understate](int from, Packet* packet) {
-      if (from == 1 && packet->advantage)
-        *packet->advantage -= understate;
+      if (packet->advantage)
+        *packet->advantage += from == 1 ? -understate : understate;
     };
     const auto& calls = match.a->game.m_stretches;
     size_t asked = 0;
@@ -1990,19 +1991,19 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
     }
     ExpectClean(match);
     EXPECT_GT(match.CompareConfirmed(), 2000);
-    // A window asks for a stretch exactly when its balance is in the band, and spreads that much
-    // of a frame period evenly over the next window.
+    // A window asks for a stretch exactly when its balance is in the band (either way), and
+    // spreads half that much of a frame period evenly over the next window.
     for (size_t i = 0; i < played.balances.size(); ++i)
     {
       const double balance = played.balances[i];
-      const bool in_band = fine && balance > FINE_MIN && balance <= LEAD;
+      const bool in_band = fine && std::abs(balance) > FINE_MIN && balance <= LEAD;
       EXPECT_EQ(played.stretches[i].has_value(), in_band)
           << "window " << i << ", balance " << balance;
       if (in_band && played.stretches[i])
       {
         EXPECT_NEAR(static_cast<double>(played.stretches[i]->count()),
-                    balance * frame_us / WINDOW, 1.0);
-        EXPECT_LT(played.stretches[i]->count(), 600);
+                    balance / 2 * frame_us / WINDOW, 1.0);
+        EXPECT_LT(std::abs(played.stretches[i]->count()), 300);
       }
     }
     return played;
@@ -2023,7 +2024,8 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
     EXPECT_EQ(x.balances, y.balances);
   };
 
-  // Half a frame ahead: nearly every window asks for about half a frame back, and nobody waits.
+  // Half a frame ahead: nearly every window asks A for about a quarter frame back (B shortens by
+  // the other quarter), and nobody waits.
   const Played fine = play(true, 10);
   EXPECT_EQ(fine.match->a->session.GetStats().waits, 0);
   EXPECT_EQ(fine.match->b->session.GetStats().waits, 0);
@@ -2039,13 +2041,34 @@ TEST(OrcaSessionTimeSync, FineTimeSyncStretchesASubFrameLead)
   }
   ASSERT_GT(stretched, 0);
   EXPECT_GT(stretched * 10, static_cast<int>(fine.stretches.size()) * 9);
-  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.5, 0.15);
+  EXPECT_NEAR(given_back_us / stretched / frame_us, 0.25, 0.08);
+  // B, behind by as much, shortens its frames: the pair meets without losing time overall.
+  double b_shift_us = 0;
+  for (const auto& [per_frame, frames] : fine.match->b->game.m_stretches)
+    b_shift_us += static_cast<double>(per_frame.count()) * frames;
+  EXPECT_LT(b_shift_us, 0.0);
 
   // Off (the default): no stretch is asked for, and the match plays exactly the same.
   const Played off = play(false, 10);
   EXPECT_TRUE(off.match->a->game.m_stretches.empty());
   EXPECT_TRUE(off.match->b->game.m_stretches.empty());
   expect_same(fine, off);
+
+  // A small lead over a 2-frame link with jitter (a fifth of a frame, about what noise gives):
+  // A stretches, B shortens by the same amount, and both run the same frames, rollbacks included,
+  // as with the flag off. (This harness doesn't model wall-clock pacing, so the extra input lead
+  // the shortened side gets shows up only in a real two-copy row.)
+  const Played small = play(true, 4, 2);
+  const Played small_off = play(false, 4, 2);
+  double a_small_us = 0, b_small_us = 0;
+  for (const auto& [per_frame, frames] : small.match->a->game.m_stretches)
+    a_small_us += static_cast<double>(per_frame.count()) * frames;
+  for (const auto& [per_frame, frames] : small.match->b->game.m_stretches)
+    b_small_us += static_cast<double>(per_frame.count()) * frames;
+  EXPECT_GT(a_small_us, 0.0);
+  EXPECT_LT(b_small_us, 0.0);
+  EXPECT_NEAR(a_small_us + b_small_us, 0.0, std::max(a_small_us, -b_small_us) * 0.25);
+  expect_same(small, small_off);
 
   // A frame and a half ahead: that window waits as before instead of stretching (checked per
   // window above), with or without the flag.

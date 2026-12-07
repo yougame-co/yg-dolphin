@@ -167,15 +167,26 @@ void RingPort::SetPads(int frame, const Orca::Net::Pads& pads)
   for (std::size_t port = 0; port < pads.size(); ++port)
     m_pads[port] = Orca::Net::DecodePad(pads[port]);
   m_saved_since_run = -1;
-  // StretchPacing: a frame's first run starts per_frame later on the throttle's schedule. Not in
-  // a re-run, which is unthrottled and ends by restoring the reference saved before its load.
+  // StretchPacing: a frame's first run starts per_frame later (earlier when negative) on the
+  // throttle's schedule. Not in a re-run, which is unthrottled and ends by restoring the reference
+  // saved before its load.
   if (m_stretch_frames > 0 && !m_resimulating && !m_catching_up && !m_reference_before_load)
   {
     --m_stretch_frames;
     auto& timing = m_system.GetCoreTiming();
-    auto reference = timing.GetThrottleReference();
-    reference.second += std::chrono::duration_cast<DT>(m_stretch_per_frame);
-    timing.SetThrottleReference(reference);
+    // Shortening only while on schedule: a frame already late (after a hitch, a pause or a load)
+    // would turn the earlier reference into a burst of fast frames on top of the throttle's own
+    // catch-up. That frame's share is dropped, not carried. Stretching always applies. A frame
+    // starts just after the throttle's target on schedule, so "late" means more than LATE_SLACK.
+    constexpr std::chrono::milliseconds LATE_SLACK{4};
+    const bool late =
+        Clock::now() - timing.GetTargetHostTime(static_cast<s64>(timing.GetTicks())) > LATE_SLACK;
+    if (m_stretch_per_frame.count() >= 0 || !late)
+    {
+      auto reference = timing.GetThrottleReference();
+      reference.second += std::chrono::duration_cast<DT>(m_stretch_per_frame);
+      timing.SetThrottleReference(reference);
+    }
   }
 }
 
@@ -251,7 +262,8 @@ void RingPort::ResetPacing()
 
 void RingPort::StretchPacing(std::chrono::microseconds per_frame, int frames)
 {
-  m_stretch_per_frame = std::max(per_frame, std::chrono::microseconds{});
+  // Negative shortens: the side behind catches up rather than the side ahead only slowing down.
+  m_stretch_per_frame = per_frame;
   m_stretch_frames = std::max(frames, 0);
 }
 
