@@ -509,6 +509,41 @@ add_library(core
   NetPlayServer.h
   BroadcastSink.cpp
   BroadcastSink.h
+  Omc/BrawlMatch.cpp
+  Omc/BrawlMatch.h
+  Omc/CardFat.cpp
+  Omc/CardFat.h
+  Omc/CardFingerprint.cpp
+  Omc/CardFingerprint.h
+  Omc/Guest.cpp
+  Omc/Guest.h
+  Omc/Hooks.cpp
+  Omc/Hooks.h
+  Omc/JoinPanel.cpp
+  Omc/JoinPanel.h
+  Omc/Live.cpp
+  Omc/LoadWait.cpp
+  Omc/LoadWait.h
+  Omc/LocalPad.cpp
+  Omc/LocalPad.h
+  Omc/Match.cpp
+  Omc/Match.h
+  Omc/MenuCombo.h
+  Omc/Picks.cpp
+  Omc/Picks.h
+  Omc/QueueRules.cpp
+  Omc/QueueRules.h
+  Omc/Replay.cpp
+  Omc/SecondSeat.cpp
+  Omc/SecondSeat.h
+  Omc/SelectExit.cpp
+  Omc/SelectExit.h
+  Omc/Signing.cpp
+  Omc/Signing.h
+  Omc/YouGameLink.cpp
+  Omc/YouGameLink.h
+  Omc/YouGameMatch.cpp
+  Omc/YouGameMatch.h
   Orca/Activity.cpp
   Orca/Activity.h
   Orca/BootAudit.cpp
@@ -908,6 +943,8 @@ PRIVATE
   ed25519
   imgui
   LibJuice::LibJuice
+  omc
+  yougame
   zstd::zstd
   FatFs
   fmt::fmt

@@ -1,0 +1,120 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Starts a Brawl (Project+ 3.2.1b) match from an Open Match Contract setup record (profile
+// brawl-pplus@0) and writes its pads, so that every build simulates the same match from the same
+// record. The match start, the barrier and the anchored pads are ported from Brawl Online's core
+// (Gprb, the gameplay session).
+
+#pragma once
+
+#include <array>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+#include "omc/brawl_pplus0.h"
+
+namespace Omc
+{
+class Guest;
+
+using Pads = std::array<std::array<u8, OMC_BPP0_PAD_BYTES>, 4>;
+// The scheduler's lists, each the names of its tasks in order.
+using TaskOrder = std::vector<std::vector<std::string>>;
+
+// The order the record's start values give ("task_order."); empty when they give none.
+TaskOrder TaskOrderOf(const omc_bpp0_setup& setup);
+
+u32 StageKind(const omc_bpp0_setup& setup);
+// A start value: the match hands the GPU its commands at every frame's end (profile section 3a), as
+// every live match does. Older records don't.
+inline constexpr const char* FEEDS_GPU = "frame_end_present";
+bool FeedsGpuEveryFrame(const omc_bpp0_setup& setup);
+// Bit n: port n plays.
+u32 PlayedPorts(const omc_bpp0_setup& setup);
+
+// What the Versus setup reads (the select screen's players, rules, Code Menu...): call where the
+// game enters it (VS_SETUP), with StageKind as its r4.
+inline constexpr u32 VS_SETUP = 0x806DCE94;
+void WriteMatchSetup(const Guest& g, const omc_bpp0_setup& setup);
+// The select screen's players, which that replaces and the next select screen starts from.
+inline constexpr u32 PLAYER_SIZE = 0x5C;
+using SelectedPlayers = std::array<u8, 4 * PLAYER_SIZE>;
+SelectedPlayers ReadSelectedPlayers(const Guest& g);
+void WriteSelectedPlayers(const Guest& g, const SelectedPlayers& players);
+
+// Before the match scene loads anything: what the Versus setup made, as recorded, and the seeds.
+void WriteMatchStart(const Guest& g, const omc_bpp0_setup& setup);
+// At the stage's construction, after WriteMatchStart.
+void SeedMatch(const Guest& g, const omc_bpp0_setup& setup);
+// Project+'s random substage, before its hook at the stage file's load or after it.
+void PinSubstage(const Guest& g, const omc_bpp0_setup& setup, bool file_load);
+
+// Who plays `port` on the select screen: character, costume and state.
+omc_bpp0_port SelectedPlayer(const Guest& g, u32 port);
+// A character's costumes go by file number (FitX<NN>.pac). This one, or the character's first when
+// this game has no such file: the game waits for a missing file forever.
+u8 LoadableCostume(const Guest& g, u8 character, u8 costume);
+// Another one of the character's costumes.
+u8 OtherCostume(const Guest& g, u8 character, u8 costume);
+// A costume's place in the character's list, which the character screen, the portraits and the stock
+// icons go by (0 when the list has no such file), and the file at a place.
+u8 CostumePlace(const Guest& g, u8 character, u8 costume);
+u8 CostumeFile(const Guest& g, u8 character, u8 place);
+
+// The character select names a character by its square (Project+'s character select slot), the match
+// by the character's own id. Either way, from the game's own table.
+std::optional<u8> SlotCharacter(const Guest& g, u32 slot);
+std::optional<u32> CharacterSlot(const Guest& g, u8 character);
+
+// Port `port`'s panel on the character select (muSelCharPlayerArea). Not readable elsewhere.
+struct SelectPanel
+{
+  bool readable = false;
+  u32 kind = 0;          // 0 nobody, 1 a human, 2 a CPU
+  u32 character = 0x28;  // the square under the hand while it holds the token, else the token's
+  u32 costume = 0;       // its place in the character's list
+  bool in_hand = false;  // the token is in the hand
+  bool flying = false;   // the token is flying to the hand
+  bool hand = false;     // the hand could be read
+  u32 hand_target = 0;   // what the hand is over: 7 the grid, holding the token
+  float hand_x = 0, hand_y = 0;
+};
+SelectPanel ReadSelectPanel(const Guest& g, u32 port);
+// The stage select's stage, which the Versus setup plays when its r4 is 0.
+u32 SelectedStage(const Guest& g);
+
+// The running scene, when it is the one named.
+std::optional<u32> CurrentScene(const Guest& g, std::string_view name);
+bool InMatchScene(const Guest& g);
+bool MatchScenePending(const Guest& g);
+// The match simulation's first loop top: the barrier.
+bool AtBarrier(const Guest& g);
+u32 GameFrame(const Guest& g);
+// A player quit from the pause screen: from here on, builds end the match each in their own way.
+bool QuitRequested(const Guest& g);
+bool InFight(const Guest& g);
+// At game set: the players are level, and Brawl plays a sudden death in the same match scene.
+bool SuddenDeathFollows(const Guest& g);
+// The scene's own game set, which sudden death takes back. The rule's stays set through it.
+bool SceneShowsGameSet(const Guest& g);
+// Project+, pausing off: START counts once held for START_HOLD frames, and at once on the pause screen.
+inline constexpr u32 START_HOLD = 50;
+bool StartNeedsHold(const Guest& g);
+// As the pause screen's quit does.
+void RequestQuit(const Guest& g);
+// Where the match the game set up is not the recorded one. Empty when it is.
+std::string SetupDifference(const Guest& g, const omc_bpp0_setup& setup);
+// This game's own match at the barrier, its start values and task order included. The seeds,
+// countdown pads and delay stay as they are. False when something could not be read.
+bool ReadSetup(const Guest& g, omc_bpp0_setup* setup);
+// The start normalizer. Returns what could not be applied, empty when everything was.
+std::string WriteBarrier(const Guest& g, const omc_bpp0_setup& setup);
+
+// At every loop top of the match and after each pass of the pad thread.
+void WritePads(const Guest& g, const Pads& pads);
+void StopPadQueue(const Guest& g);
+}  // namespace Omc

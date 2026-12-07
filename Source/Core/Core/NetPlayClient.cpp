@@ -2670,7 +2670,7 @@ void NetPlayClient::SendGameStatus()
   Send(packet);
 }
 
-void NetPlayClient::SendTimeBase()
+u32 NetPlayClient::SendTimeBase()
 {
   std::lock_guard lk(crit_netplay_client);
 
@@ -2686,7 +2686,7 @@ void NetPlayClient::SendTimeBase()
     netplay_client->SendAsync(std::move(packet));
   }
 
-  netplay_client->m_timebase_frame++;
+  return netplay_client->m_timebase_frame++;
 }
 
 bool NetPlayClient::DoAllPlayersHaveGame()

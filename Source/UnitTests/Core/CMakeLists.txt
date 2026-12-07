@@ -18,6 +18,13 @@ add_dolphin_test(ESFormatsTest IOS/ES/FormatsTest.cpp)
 
 add_dolphin_test(FileSystemTest IOS/FS/FileSystemTest.cpp)
 
+add_dolphin_test(OmcMatchTest Omc/MatchTest.cpp)
+target_link_libraries(OmcMatchTest PRIVATE omc)
+add_dolphin_test(OmcSigningTest Omc/SigningTest.cpp)
+target_link_libraries(OmcSigningTest PRIVATE omc)
+add_dolphin_test(OmcSelectExitTest Omc/SelectExitTest.cpp)
+add_dolphin_test(OmcQueueRulesTest Omc/QueueRulesTest.cpp)
+
 add_dolphin_test(OrcaSessionTest Orca/SessionTest.cpp)
 add_dolphin_test(OrcaStatusTest Orca/StatusTest.cpp Orca/BootMemoryTest.cpp)
 if(NOT MSVC)

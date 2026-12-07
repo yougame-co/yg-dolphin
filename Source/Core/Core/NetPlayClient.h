@@ -171,7 +171,8 @@ public:
   bool IsLocalPlayer(PlayerId pid) const;
   const PlayerId& GetLocalPlayerId() const;
 
-  static void SendTimeBase();
+  // Returns the frame it counted (from 0 at each game start).
+  static u32 SendTimeBase();
   bool DoAllPlayersHaveGame();
 
   const PadMappingArray& GetPadMapping() const;

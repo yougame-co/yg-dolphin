@@ -146,7 +146,12 @@ private:
   };
   u64 JournalMark();
   void JournalUndo(u64 mark);
-  void UndoJournalEntry(const JournalEntry& entry);
+  struct UndoFile
+  {
+    std::string host_path;
+    File::IOFile file;
+  };
+  void UndoJournalEntry(const JournalEntry& entry, UndoFile* open);
   void JournalFst();
   void JournalCreated(const std::string& host_path);
   void JournalRemoved(const std::string& host_path);

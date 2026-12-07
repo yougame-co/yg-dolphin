@@ -832,7 +832,9 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
   ret_data.swap(buffer);
 }
 
-static void LoadAsFromCore(Core::System& system, std::string filename)
+// `announce`: say "Loaded State from <file>" on screen. A state the game boots from (a netplay
+// join's orca-join.sav) is not the player's own load, so its file name stays off the screen.
+static void LoadAsFromCore(Core::System& system, std::string filename, bool announce = true)
 {
   // Every path that loads a savestate file ends here (undo and "load last" too). A rollback
   // session's own snapshots load through LoadFromBufferForRollback instead.
@@ -872,9 +874,12 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   {
     if (loaded_successfully)
     {
-      const std::filesystem::path temp_filename(StringToPath(filename));
-      Core::DisplayMessage(
-          fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
+      if (announce)
+      {
+        const std::filesystem::path temp_filename(StringToPath(filename));
+        Core::DisplayMessage(
+            fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
+      }
       if (File::Exists(filename + ".dtm"))
       {
         movie.LoadInput(filename + ".dtm");
@@ -914,7 +919,7 @@ void LoadAsAtBoot(Core::System& system, std::string filename)
     return;
 
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
-    LoadAsFromCore(system, std::move(filename));
+    LoadAsFromCore(system, std::move(filename), false);
   });
 }
 
