@@ -475,10 +475,22 @@ public:
              bool ongoing_held = false) const
   {
     // A room hold excuses this outage only; completed stalls still consume the budget.
-    return Stalled(now, ongoing_held ? std::nullopt : ongoing_since) >= STALL_BUDGET;
+    return Stalled(now, ongoing_held ? std::nullopt : ongoing_since) >= STALL_BUDGET && !Steady(now);
   }
+  // A slower computer holds a faster one for a few milliseconds every few frames, which adds up
+  // past STALL_BUDGET without the slow side ever going quiet. While the game still moved at least
+  // STEADY_FPS over the window (measured over at least STEADY_MIN_SPAN), the other side is slow,
+  // not silent, and the budget doesn't drop it. A trickle under the silence limit moves a frame
+  // every few seconds, far below it.
+  static constexpr int STEADY_FPS = 12;
+  static constexpr std::chrono::seconds STEADY_MIN_SPAN{5};
+  // The game ran `frame` at `now` (a Run step). Clear() restarts the pace with each session.
+  void Progress(Clock::time_point now, int frame);
+  bool Steady(Clock::time_point now) const;
   void Clear()
   {
+    m_progress.clear();
+    m_steady_logged = false;
     m_stalls.clear();
     m_recoveries.clear();
     m_pending_stalls.clear();
@@ -505,6 +517,51 @@ private:
   std::vector<Clock::time_point> m_recoveries;
   std::vector<std::pair<Clock::time_point, Clock::time_point>> m_pending_stalls;
   bool m_recovery_seen = false;
+  // (time, frame) about every PROGRESS_SAMPLE, the oldest no older than STALL_WINDOW.
+  std::vector<std::pair<Clock::time_point, int>> m_progress;
+  bool m_steady_logged = false;
+};
+
+// The match's pace, for the slow notice. A slower computer doesn't drop out (StallBudget::Steady), so
+// the match just runs slowly for both players: past SLOW_FOR seconds in a row of fewer than SLOW_FPS
+// frames each, say so. Every one of those seconds has to be slow, so one hitch never shows it. The
+// side held on the others for at least HELD_SHARE of that time is the fast one: the other player's
+// computer is the slow one; otherwise this computer is.
+class SlowPace
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr int SLOW_FPS = 45;
+  static constexpr int SLOW_FOR = 10;
+  static constexpr double HELD_SHARE = 0.25;
+  // Back to normal once SLOW_FOR seconds in a row each reach this.
+  static constexpr int NORMAL_FPS = 50;
+  enum class Verdict
+  {
+    Normal,
+    Mine,
+    Theirs,
+  };
+  // A Run step reached `frame` at `now`, with `held` the time held on the others so far (it only
+  // grows). Returns the verdict, which changes only after SLOW_FOR whole seconds agree.
+  Verdict Update(Clock::time_point now, int frame, Clock::duration held);
+  Verdict Current() const { return m_verdict; }
+  void Clear() { *this = SlowPace{}; }
+
+private:
+  struct Second
+  {
+    int frames = 0;
+    Clock::duration held{};
+  };
+  bool m_started = false;
+  Clock::time_point m_second_start{};
+  int m_frame_at_start = 0;
+  int m_frame = 0;
+  Clock::duration m_held_at_start{};
+  Clock::duration m_held{};
+  std::vector<Second> m_seconds;  // the last SLOW_FOR whole seconds, oldest first
+  Verdict m_verdict = Verdict::Normal;
 };
 
 // A joiner's own port values: its name in the room (empty: unknown), and its controls and queue
