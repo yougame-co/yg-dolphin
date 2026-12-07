@@ -196,3 +196,78 @@ TEST_F(OrcaNandQuota, TheJournalKeepsBoundedBytes)
   Load(later);
   EXPECT_FALSE(m_fs->TakeJournalError());
 }
+
+// A loading game: many small overlapping writes a frame through handles that stay open, across two
+// files, some of it growing them, with a file created, moved and deleted in between.
+TEST_F(OrcaNandQuota, ManySmallWritesAreUndoneExactly)
+{
+  Make(0);
+  ASSERT_EQ(m_fs->CreateDirectory(0, 0, "/tmp", 0, modes), ResultCode::Success);
+  ASSERT_EQ(m_fs->CreateDirectory(0, 0, "/tmp/dir", 0, modes), ResultCode::Success);
+  for (const char* path : {"/tmp/a", "/tmp/b", "/tmp/old"})
+  {
+    ASSERT_EQ(m_fs->CreateFile(0, 0, path, 0, modes), ResultCode::Success);
+    ASSERT_EQ(Write(path, 0, 2 * CLUSTER_BYTES, 0x11), 2 * CLUSTER_BYTES);
+  }
+  Result<FileHandle> a = m_fs->OpenFile(0, 0, "/tmp/a", Mode::ReadWrite);
+  Result<FileHandle> b = m_fs->OpenFile(0, 0, "/tmp/b", Mode::ReadWrite);
+  ASSERT_TRUE(a.has_value() && b.has_value());
+
+  const auto contents = [&](const FileHandle& file) {
+    EXPECT_TRUE(file.Seek(0, SeekMode::Set).has_value());
+    std::vector<u8> bytes(file.GetStatus()->size);
+    EXPECT_EQ(file.Read(bytes.data(), bytes.size()).value_or(0), bytes.size());
+    return bytes;
+  };
+  // One frame's changes. Each write is followed by a read across it, so a stale byte shows up.
+  const auto frame = [&](u32 seed) {
+    std::vector<u8> seen;
+    u32 random = seed;
+    for (u32 i = 0; i < 150; ++i)
+    {
+      random = random * 1664525 + 1013904223;
+      const FileHandle& file = (random >> 8) % 3 == 0 ? *b : *a;
+      const u32 offset = (random >> 12) % (file.GetStatus()->size);
+      std::vector<u8> data(1 + (random >> 20) % 700, static_cast<u8>(random >> 24));
+      EXPECT_TRUE(file.Seek(offset, SeekMode::Set).has_value());
+      EXPECT_EQ(file.Write(data.data(), data.size()).value_or(0), data.size());
+      EXPECT_TRUE(file.Seek(offset / 2, SeekMode::Set).has_value());
+      const std::size_t read = file.Read(data.data(), data.size()).value_or(0);
+      seen.insert(seen.end(), data.begin(), data.begin() + read);
+      if (i == 50)
+      {
+        EXPECT_EQ(m_fs->CreateFile(0, 0, "/tmp/new", 0, modes), ResultCode::Success);
+        EXPECT_EQ(Write("/tmp/new", 0, 300, 0x77), 300u);
+        EXPECT_EQ(m_fs->Rename(0, 0, "/tmp/old", "/tmp/dir/old"), ResultCode::Success);
+        EXPECT_EQ(Write("/tmp/dir/old", 10, 300, 0x66), 300u);
+      }
+      if (i == 100)
+      {
+        EXPECT_EQ(m_fs->Delete(0, 0, "/tmp/new"), ResultCode::Success);
+        EXPECT_EQ(m_fs->Rename(0, 0, "/tmp/dir/old", "/tmp/old"), ResultCode::Success);
+      }
+    }
+    return seen;
+  };
+
+  frame(1);
+  const std::vector<u8> a_before = contents(*a), b_before = contents(*b);
+  const std::vector<u8> snapshot = Snapshot();
+  const std::vector<u8> first_run = frame(2);
+  const std::vector<u8> a_after = contents(*a), b_after = contents(*b);
+  EXPECT_NE(a_before, a_after);
+
+  for (int pass = 0; pass < 3; ++pass)
+  {
+    Load(snapshot);
+    EXPECT_FALSE(m_fs->TakeJournalError());
+    EXPECT_EQ(contents(*a), a_before);
+    EXPECT_EQ(contents(*b), b_before);
+    EXPECT_EQ(Size("/tmp/new"), 0xFFFFFFFF);
+    EXPECT_EQ(Size("/tmp/old"), 2 * CLUSTER_BYTES);
+    // The re-run reads and leaves what the first run did.
+    EXPECT_EQ(frame(2), first_run);
+    EXPECT_EQ(contents(*a), a_after);
+    EXPECT_EQ(contents(*b), b_after);
+  }
+}

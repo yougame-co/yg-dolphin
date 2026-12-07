@@ -1,0 +1,48 @@
+# Cross-play test build for Apple silicon Macs: "YG Dolphin.app", unsigned, for staging only. No secrets, no game files.
+name: omc-mac-build
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/omc-proof]
+    paths: ['.github/workflows/omc-mac-build.yml']
+concurrency:
+  group: omc-mac-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - name: Submodules (all but Qt and FFmpeg-bin)
+        run: |
+          for m in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
+            case "$m" in Externals/Qt|Externals/FFmpeg-bin) continue ;; esac
+            git submodule update --init --recursive --depth 1 -- "$m" || git submodule update --init --recursive -- "$m"
+          done
+      - name: Build and package, unsigned
+        env:
+          ORCA_UNSIGNED_ONLY: 1
+          ORCA_STAGING_BUILD: 1
+          ORCA_BUNDLE_PUBLIC_KEY: 8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab
+        run: |
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          # The package script keeps what is already set here: YouGame's test site.
+          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DYOUGAME_STAGING=ON -DENABLE_QT=OFF -DUSE_SYSTEM_LIBS=OFF \
+            -DENABLE_VULKAN=OFF -DENCODE_FRAMEDUMPS=OFF -DUSE_UPNP=OFF -DENABLE_LLVM=OFF -DENABLE_ANALYTICS=OFF \
+            -DUSE_SYSTEM_ICONV=ON -DUSE_DISCORD_PRESENCE=OFF -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 >/dev/null
+          Tools/orca-package-macos.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
+          grep -q '^YOUGAME_STAGING:BOOL=ON$' "$RUNNER_TEMP/build/CMakeCache.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omc-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/out/*.zip
+          retention-days: 7
+          if-no-files-found: error

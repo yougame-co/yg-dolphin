@@ -1,0 +1,79 @@
+# Windows x64 Release of the cross-play build (omc-orca): claude/orca-nextgen plus this file and the Mac one.
+# No Brawl Online mode. Started by hand only; no secrets.
+name: bo-track2-build
+on:
+  workflow_dispatch:
+concurrency:
+  group: bo-track2-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      # The last build's tree: only what changed since is compiled again.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build
+          key: bo-tree-${{ github.run_id }}
+          restore-keys: bo-tree-
+      - name: Old times on the files that haven't changed
+        shell: bash
+        run: |
+          git ls-files -s --recurse-submodules | sort > "$RUNNER_TEMP/files.txt"
+          [ -f build/files.txt ] || exit 0
+          git ls-files -z --recurse-submodules | xargs -0 touch -h -c -d 2020-01-01
+          comm -13 build/files.txt "$RUNNER_TEMP/files.txt" | cut -f2 | tr '\n' '\0' | xargs -0 -r touch -c
+          comm -13 build/files.txt "$RUNNER_TEMP/files.txt" | wc -l
+      - name: Configure and build
+        id: build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          cmake --preset ninja-release-x64 -B build -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DENABLE_TESTS=ON -DENABLE_QT=OFF -DENABLE_NOGUI=ON -DUSE_SYSTEM_LIBS=OFF -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF -DENABLE_VULKAN=OFF -DENABLE_CLI_TOOL=OFF -DUSE_SANITIZERS=OFF -DORCA_BUILD_DISC_TOOLS=OFF -DORCA_BUNDLE_TRUST_TEST_KEY=ON -DYOUGAME_STAGING=ON || exit /b 1
+          cmake --build build --target tests dolphin-nogui --parallel 4 -- -k 0
+      - name: Files this tree was built from
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.build.outcome }}" = success ]; then
+            cp "$RUNNER_TEMP/files.txt" build/files.txt
+          elif [ -f build/files.txt ]; then
+            # Some of what changed may not be compiled: it counts as changed next time too.
+            comm -12 build/files.txt "$RUNNER_TEMP/files.txt" > "$RUNNER_TEMP/both.txt"
+            cp "$RUNNER_TEMP/both.txt" build/files.txt
+          fi
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: always()
+        with:
+          path: build
+          key: bo-tree-${{ github.run_id }}
+      - name: Unit tests
+        shell: cmd
+        run: build\Binaries\Tests\tests.exe --gtest_filter=*:-OrcaDirectLink.*
+      - name: MSVC runtime beside the exe
+        if: always()
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          for /d %%d in ("%VCToolsRedistDir%x64\Microsoft.VC*.CRT") do copy /y "%%d\*.dll" build\Binaries\ || exit /b 1
+          dir build\Binaries\*.dll
+      - name: Runtime artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bo-nogui-${{ github.sha }}
+          retention-days: 5
+          if-no-files-found: warn
+          path: |
+            build/Binaries/DolphinNoGUI.exe
+            build/Binaries/*.dll
+            build/Binaries/Sys/**
