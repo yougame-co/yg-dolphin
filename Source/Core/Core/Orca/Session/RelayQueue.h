@@ -101,4 +101,37 @@ inline size_t RelayQueueCap(int seat, int bulk_seat, int keep_seat, size_t usual
 {
   return seat >= 0 && (seat == bulk_seat || seat == keep_seat) ? bulk : usual;
 }
+// A seat that is behind (RelayBudget::behind) and gets nothing on the normal path for longer than
+// `limit` seconds is starving: other seats' traffic is taking the whole budget. Call it after each
+// flush the normal path was due; it returns each starving seat once per stretch, for one log line.
+struct RelayStarve
+{
+  RelayStarve() { since.fill(-1); }
+  std::array<double, MAX_SEATS> since{};  // -1: not starving
+  std::array<bool, MAX_SEATS> said{};
+};
+
+inline std::vector<int> WatchStarved(RelayStarve& watch, const std::array<bool, MAX_SEATS>& behind,
+                                     const std::array<bool, MAX_SEATS>& sent, int bulk_seat,
+                                     double now, double limit)
+{
+  std::vector<int> starving;
+  for (int seat = 0; seat < MAX_SEATS; ++seat)
+  {
+    if (!behind[seat] || sent[seat] || seat == bulk_seat)
+    {
+      watch.since[seat] = -1;
+      watch.said[seat] = false;
+      continue;
+    }
+    if (watch.since[seat] < 0)
+      watch.since[seat] = now;
+    else if (!watch.said[seat] && now - watch.since[seat] > limit)
+    {
+      watch.said[seat] = true;
+      starving.push_back(seat);
+    }
+  }
+  return starving;
+}
 }  // namespace Orca::Net

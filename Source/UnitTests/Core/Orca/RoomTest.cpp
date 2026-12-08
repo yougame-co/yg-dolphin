@@ -9847,3 +9847,45 @@ TEST(OrcaRelayQueue, QueueCapKeepsTheBulkSizeAfterTheGrant)
   EXPECT_EQ(Orca::Net::RelayQueueCap(2, -1, 1, 96, 4096), 96u);
   EXPECT_EQ(Orca::Net::RelayQueueCap(0, -1, -1, 96, 4096), 96u);
 }
+
+// A datagram for a seat outside 0..MAX_SEATS-1 is never picked and spends nothing (SendNetplay
+// refuses such seats before they reach the queue; this keeps the queue policy safe on its own).
+TEST(OrcaRelayQueue, OutOfRangeSeatIsNeverPicked)
+{
+  using Orca::Net::RelayPath;
+  const std::vector<RelayEntry> queue{{-1, 10}, {Orca::Net::MAX_SEATS, 10}, {0, 10}};
+  auto budget = NormalBudget(1000);
+  budget.bulk_due = true;
+  budget.bulk_seat = -1;
+  budget.bulk_tokens = 1000;
+  budget.bulk_message = 1000;
+  budget.bulk_left = 100000;
+  const auto picks = Pick(queue, budget);
+  EXPECT_EQ(picks[0], RelayPath::Stay);
+  EXPECT_EQ(picks[1], RelayPath::Stay);
+  EXPECT_EQ(picks[2], RelayPath::Normal);
+  EXPECT_DOUBLE_EQ(budget.normal_tokens, 990);
+  EXPECT_DOUBLE_EQ(budget.bulk_tokens, 1000);
+}
+
+// A behind seat that gets nothing for longer than the limit is reported once per stretch; sending
+// anything, catching up, or holding the bulk grant ends the stretch.
+TEST(OrcaRelayQueue, StarvedSeatIsReportedOncePerStretch)
+{
+  Orca::Net::RelayStarve watch;
+  std::array<bool, Orca::Net::MAX_SEATS> behind{false, true, false, false};
+  std::array<bool, Orca::Net::MAX_SEATS> none{};
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 100.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 109.0, 10).empty());
+  EXPECT_EQ(Orca::Net::WatchStarved(watch, behind, none, -1, 110.5, 10), std::vector<int>{1});
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 130.0, 10).empty());
+  // One datagram out ends the stretch; a new one starts from there.
+  std::array<bool, Orca::Net::MAX_SEATS> sent{false, true, false, false};
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, sent, -1, 131.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(watch, behind, none, -1, 132.0, 10).empty());
+  EXPECT_EQ(Orca::Net::WatchStarved(watch, behind, none, -1, 142.5, 10), std::vector<int>{1});
+  // The bulk grant's seat is not starving on the normal path.
+  Orca::Net::RelayStarve bulk;
+  EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 0.0, 10).empty());
+  EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 20.0, 10).empty());
+}

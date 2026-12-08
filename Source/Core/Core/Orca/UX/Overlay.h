@@ -199,6 +199,10 @@ constexpr int OSD_TOP_MAX = 4096;
 // The top that `pixels` holds on a backbuffer `display_height` tall: physical pixels are the
 // backbuffer's, so unscaled; 0 for a value past the view's height.
 int OsdTopPixels(int pixels, float display_height);
+// Where Orca's corner block (fps, ping, frame meter and graph) starts: `margin` under the visible
+// picture's top, or under the app's own top strip (`app_top`, from OsdTopPixels) when that is
+// lower, so the strip never covers it. app_top 0 leaves it where it was.
+float CornerTop(float vis_top, float margin, int app_top, float unit);
 // The game's frame boundary, for the frame meter.
 void FrameBoundary(bool shown, double game_held_ms, int game_held_frames);
 // A short toast under the circle. Any thread.
