@@ -101,6 +101,8 @@ constexpr double NP_RELAY_RATE = 232 * 1024;
 // Smash replay rooms take 64 KiB) or for more than 120 messages a second, so bulk messages stay under
 // 15,000 bytes of text, about 100 a second (~1.5 MB a second).
 constexpr size_t NP_BULK_BACKLOG = 48 * 1024;
+// A seat that is behind and gets no relay bytes for this long is logged once (RelayQueue.h).
+constexpr double NP_STARVE_SECONDS = 10;
 constexpr size_t NP_BULK_ASK = 60'000'000;
 constexpr size_t NP_BULK_MESSAGE = 15'000;
 constexpr auto NP_BULK_GAP = std::chrono::milliseconds(10);
@@ -1649,6 +1651,7 @@ struct YouGameRoom::Impl
   // bytes per seat, and what came in over the relay (sender seat, bytes).
   std::deque<std::tuple<int, std::string, size_t>> np_out;
   std::array<size_t, MAX_SEATS> np_out_bytes{};
+  Orca::Net::RelayStarve np_starve;
   std::vector<std::pair<int, std::string>> np_in;
   Clock::time_point np_flushed{};
   double np_relay_tokens = 0;
@@ -2658,6 +2661,24 @@ struct YouGameRoom::Impl
           [](const auto& e) { return std::get<1>(e).size(); }, budget);
       np_relay_tokens = budget.normal_tokens;
       np_bulk_tokens = budget.bulk_tokens;
+      if (normal_due)
+      {
+        std::array<bool, MAX_SEATS> sent{};
+        size_t at = 0;
+        for (const auto& e : np_out)
+        {
+          if (picks[at++] == Orca::Net::RelayPath::Normal)
+            sent[std::get<0>(e)] = true;
+        }
+        const double clock = std::chrono::duration<double>(now.time_since_epoch()).count();
+        for (const int starved : Orca::Net::WatchStarved(np_starve, budget.behind, sent, bulk_seat,
+                                                         clock, NP_STARVE_SECONDS))
+        {
+          WARN_LOG_FMT(NETPLAY,
+                       "Orca netplay: relay to seat {} sent nothing for {} s ({} bytes queued)",
+                       starved, NP_STARVE_SECONDS, np_out_bytes[starved]);
+        }
+      }
       size_t index = 0;
       for (auto it = np_out.begin(); it != np_out.end(); ++index)
       {

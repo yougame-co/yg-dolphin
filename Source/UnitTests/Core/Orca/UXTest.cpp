@@ -881,6 +881,12 @@ TEST_F(OrcaUXOverlayDraw, MessagesStartBelowTheAppsOwnButton)
   EXPECT_EQ(OsdTopPixels(720, 720), 720);
   EXPECT_EQ(OsdTopPixels(721, 720), 0);
   EXPECT_EQ(OsdTopPixels(70, 0), 0);
+  // The corner block starts at or below the app's strip, and where it was without one.
+  EXPECT_FLOAT_EQ(CornerTop(0, 18, 0, 7.2f), 18);
+  EXPECT_GE(CornerTop(0, 18, 70, 7.2f), 70);
+  EXPECT_FLOAT_EQ(CornerTop(0, 18, 70, 7.2f), 70 + 0.8f * 7.2f);
+  EXPECT_FLOAT_EQ(CornerTop(100, 18, 70, 7.2f), 118);
+  EXPECT_FLOAT_EQ(CornerTop(0, 18, OsdTopPixels(721, 720), 7.2f), 18);
   OSD::AddMessage("Couldn't join: a test line", 60000);
   // The message's bottom edge: a frame for the overlay to place the messages, then one drawing
   // them, each in OnScreenUI's order.
