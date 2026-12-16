@@ -39,6 +39,7 @@
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
+#include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFStateManager.h"
 
 using namespace BPFunctions;
@@ -358,7 +359,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         //       Might also clean up some issues with games doing XFB copies they don't intend to
         //       display.
 
-        if (g_ActiveConfig.bImmediateXFB)
+        if (g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender())
         {
           // below div two to convert from bytes to pixels - it expects width, not stride
           g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
@@ -375,7 +376,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     }
 
     // Clear the rectangular region after copying it.
-    if (PE_copy.clear)
+    if (PE_copy.clear && !VideoCommon_IsSkippingRender())
     {
       const bool color_enable = bpmem.blendmode.color_update != 0;
       const bool alpha_enable = bpmem.blendmode.alpha_update != 0;
@@ -806,6 +807,8 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
 
   int oldval = ((u32*)&bpmem)[reg];
   int newval = (oldval & ~bpmem.bpMask) | (value & bpmem.bpMask);
+  if (reg == BPMEM_GENMODE)
+    newval = static_cast<int>(ClampGenModeWrite(static_cast<u32>(newval)));
   int changes = (oldval ^ newval) & 0xFFFFFF;
 
   BPCmd bp = {reg, changes, newval};
@@ -828,13 +831,22 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
   {
   case BPMEM_SETDRAWDONE:
     if ((newval & 0xff) == 0x02)
+    {
       system.GetPixelEngine().SetFinish(cycles_into_future);
+      system.GetFifo().NotePreprocessedSyncPoint();
+    }
+    break;
+  case BPMEM_TRIGGER_EFB_COPY:
+    if (UPE_Copy{.Hex = newval}.copy_to_xfb)
+      system.GetFifo().NotePreprocessedXFBCopy();
     break;
   case BPMEM_PE_TOKEN_ID:
     system.GetPixelEngine().SetToken(newval & 0xffff, false, cycles_into_future);
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
     system.GetPixelEngine().SetToken(newval & 0xffff, true, cycles_into_future);
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   }
 }

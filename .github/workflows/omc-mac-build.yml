@@ -1,0 +1,121 @@
+# Cross-play build for Macs (arch arm64: Apple silicon; x64: Intel): "YG Dolphin.app", unsigned. No secrets, no game files.
+# flavour staging: YouGame's test site, STAGING flat-bundle key. flavour prod: the live site, PRODUCTION key
+# (unsigned here; desktop-release-lead or pack-platform-lead signs it on mac2, never CI).
+# source_ref: the commit to build (default: the dispatched ref), so a workflow change never moves the source.
+name: omc-mac-build
+run-name: "omc-mac ${{ inputs.flavour || 'staging' }} ${{ inputs.arch || 'arm64' }} source=${{ inputs.source_ref || github.sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Commit to build (full sha); empty = the dispatched ref"
+        required: false
+        default: ""
+      flavour:
+        description: "staging (test site, STAGING key) or prod (live site, PRODUCTION key)"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, prod]
+      arch:
+        description: "arm64 (Apple silicon) or x64 (Intel Macs)"
+        required: false
+        default: arm64
+        type: choice
+        options: [arm64, x64]
+  push:
+    branches: [claude/omc-proof]
+    paths: ['.github/workflows/omc-mac-build.yml']
+concurrency:
+  group: omc-mac-${{ github.ref }}-${{ inputs.flavour || 'staging' }}-${{ inputs.arch || 'arm64' }}-${{ inputs.source_ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  mac:
+    # x64 builds natively on an Intel runner (no cross-compiling the x86 JIT from arm64).
+    runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-26' }}
+    timeout-minutes: 120
+    env:
+      ARCH: ${{ inputs.arch || 'arm64' }}
+      # arm64 keeps its artifact names (pack scripts and the app's replay list read them).
+      SUFFIX: ${{ inputs.arch == 'x64' && '-x64' || '' }}
+    steps:
+      - name: Check the inputs
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          FLAVOUR: ${{ inputs.flavour || 'staging' }}
+        run: |
+          [ -z "$SOURCE_REF" ] || [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "source_ref must be a full 40-hex sha"; exit 1; }
+          [[ "$FLAVOUR" == staging || "$FLAVOUR" == prod ]] || { echo "flavour must be staging or prod"; exit 1; }
+          [[ "$ARCH" == arm64 || "$ARCH" == x64 ]] || { echo "arch must be arm64 or x64"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - name: Submodules (all but Qt and FFmpeg-bin)
+        run: |
+          for m in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
+            case "$m" in Externals/Qt|Externals/FFmpeg-bin) continue ;; esac
+            git submodule update --init --recursive --depth 1 -- "$m" || git submodule update --init --recursive -- "$m"
+          done
+          echo "SRC=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Build and package, unsigned (${{ inputs.flavour || 'staging' }}, ${{ inputs.arch || 'arm64' }})
+        env:
+          FLAVOUR: ${{ inputs.flavour || 'staging' }}
+          ORCA_MAC_ARCH: ${{ inputs.arch || 'arm64' }}
+          ORCA_UNSIGNED_ONLY: 1
+          # staging: "1"; prod: empty, and unset below (the script then refuses the STAGING key).
+          ORCA_STAGING_BUILD: ${{ (inputs.flavour || 'staging') == 'staging' && '1' || '' }}
+          # Public flat-bundle keys (the same pair as yg-dolphin's linux-x64-build.yml).
+          ORCA_BUNDLE_PUBLIC_KEY: ${{ inputs.flavour == 'prod' && '3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f' || '8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab' }}
+        run: |
+          [ -n "$ORCA_STAGING_BUILD" ] || unset ORCA_STAGING_BUILD
+          if [ "$FLAVOUR" = staging ]; then YG=ON; else YG=OFF; fi
+          if [ "$ARCH" = x64 ]; then CMAKE_ARCH=x86_64; else CMAKE_ARCH=arm64; fi
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          # The package script keeps what is already set here: YouGame's test site (staging) or live site (prod).
+          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DYOUGAME_STAGING=$YG -DENABLE_QT=OFF -DUSE_SYSTEM_LIBS=OFF \
+            -DENABLE_VULKAN=OFF -DENCODE_FRAMEDUMPS=OFF -DUSE_UPNP=OFF -DENABLE_LLVM=OFF -DENABLE_ANALYTICS=OFF \
+            -DUSE_SYSTEM_ICONV=ON -DUSE_DISCORD_PRESENCE=OFF -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=$CMAKE_ARCH -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 >/dev/null
+          Tools/orca-package-macos.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
+          grep -q "^YOUGAME_STAGING:BOOL=$YG\$" "$RUNNER_TEMP/build/CMakeCache.txt"
+          grep -q '^ORCA_BUNDLE_TRUST_TEST_KEY:BOOL=OFF$' "$RUNNER_TEMP/build/CMakeCache.txt"
+          grep -q "^CMAKE_OSX_ARCHITECTURES:STRING=$CMAKE_ARCH\$" "$RUNNER_TEMP/build/CMakeCache.txt"
+          lipo -archs "$RUNNER_TEMP/build/stage/YG Dolphin.app/Contents/MacOS/Orca" | tee /dev/stderr | grep -qx "$CMAKE_ARCH"
+          cd "$RUNNER_TEMP/out" && shasum -a 256 *.zip | tee SHA256SUMS
+      # The app's replay build list (runtime/orca/<version>/orca-macos-<arch>.zip, desktop-release-lead's
+      # layout): YG Dolphin.app alone at the root, no sd.raw (the SD comes from the app's pack), its
+      # SOURCE.txt naming this version, commit and source tarball. Unsigned: desktop-release-lead signs.
+      - name: Replay runtime zip
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/runtime"; X="$RUNNER_TEMP/runtime-x"
+          rm -rf "$R" "$X"; mkdir -p "$R" "$X"
+          ditto -x -k "$RUNNER_TEMP"/out/yg-dolphin-*-macos-$ARCH-unsigned.zip "$X"
+          [ "$(ls -A "$X")" = "YG Dolphin.app" ] || { echo "the zip's root is not YG Dolphin.app alone"; exit 1; }
+          if find "$X" -iname 'sd.raw' | grep -q .; then echo "sd.raw in the bundle"; exit 1; fi
+          S="$X/YG Dolphin.app/Contents/Resources/SOURCE.txt"
+          grep -q "^Commit:  $SRC" "$S"
+          sed -i '' "s|^Source:  not published (a development build)\$|Source:  orca-src-${SRC:0:10}.tar.gz (also linked from yougame.co)|" "$S"
+          head -n 1 "$S"
+          ditto -c -k --norsrc --noextattr --keepParent "$X/YG Dolphin.app" "$R/orca-macos-$ARCH.zip"
+          cd "$R" && shasum -a 256 "orca-macos-$ARCH.zip" | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: orca-runtime-macos-${{ inputs.flavour || 'staging' }}${{ env.SUFFIX }}-${{ env.SRC }}
+          path: |
+            ${{ runner.temp }}/runtime/*
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omc-mac-${{ inputs.flavour || 'staging' }}${{ env.SUFFIX }}-${{ env.SRC }}
+          path: |
+            ${{ runner.temp }}/out/*.zip
+            ${{ runner.temp }}/out/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error

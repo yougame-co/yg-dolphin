@@ -16,6 +16,8 @@
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/BroadcastSink.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 static u32 DPL2QualityToFrameBlockSize(AudioCommon::DPL2Quality quality)
@@ -179,6 +181,9 @@ std::size_t Mixer::Mix(s16* samples, std::size_t num_samples)
   for (auto& mixer : m_gba_mixers)
     mixer.Mix(samples, num_samples);
 
+  if (Broadcast::Active())
+    Broadcast::Audio(samples, num_samples, m_output_sample_rate);
+
   return num_samples;
 }
 
@@ -215,6 +220,9 @@ std::size_t Mixer::MixSurround(float* samples, std::size_t num_samples)
 
 void Mixer::PushSamples(const s16* samples, std::size_t num_samples)
 {
+  // Orca rollback: frames re-run after a load already played their sound the first time.
+  if (Rollback::IsResimulating())
+    return;
   if (IsOutputSampleRateValid())
   {
     // Big-endian RL-orderered stereo samples.
@@ -238,6 +246,8 @@ void Mixer::PushSamples(const s16* samples, std::size_t num_samples)
 
 void Mixer::PushStreamingSamples(const s16* samples, std::size_t num_samples)
 {
+  if (Rollback::IsResimulating())
+    return;
   if (IsOutputSampleRateValid())
   {
     // Big-endian RL-orderered stereo samples.
@@ -262,8 +272,11 @@ void Mixer::PushStreamingSamples(const s16* samples, std::size_t num_samples)
 void Mixer::PushWiimoteSpeakerSamples(std::size_t wiimote_index, const s16* samples,
                                       std::size_t num_samples, u32 sample_rate_divisor)
 {
-  if (!IsOutputSampleRateValid() || wiimote_index >= m_wiimote_speaker_mixers.size())
+  if (!IsOutputSampleRateValid() || wiimote_index >= m_wiimote_speaker_mixers.size() ||
+      Rollback::IsResimulating())
+  {
     return;
+  }
 
   // WiimoteEmu produces host-endian mono samples.
 
@@ -577,8 +590,12 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
       const std::size_t gap = std::max<std::size_t>(2, granule_queue_size >> 1) - 1;
       next_tail = (head - gap) & GRANULE_QUEUE_MASK;
 
+      // Orca: while frames re-run after a load (a rollback or a drop-in catch-up), their sound is
+      // dropped on purpose, so the queue stays empty until the re-run ends. Looping the last
+      // granules at full volume for that long is heard as the music stuttering; fade them out at
+      // once instead, and let the next real granule fade back in.
       bool looping = m_queue_looping.load(std::memory_order_relaxed);
-      m_queue_fading.store(looping, std::memory_order_relaxed);
+      m_queue_fading.store(looping || Rollback::IsResimulating(), std::memory_order_relaxed);
       m_queue_looping.store(true, std::memory_order_relaxed);
     }
     else

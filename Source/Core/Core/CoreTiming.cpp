@@ -22,7 +22,9 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/SystemTimers.h"
+#include "Core/Orca/Perf.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
@@ -34,6 +36,8 @@
 
 namespace CoreTiming
 {
+std::vector<std::string>* g_rollback_event_trace = nullptr;
+
 static constexpr int MAX_SLICE_LENGTH = 20000;
 
 static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
@@ -132,6 +136,8 @@ void CoreTimingManager::Shutdown()
   UnregisterAllEvents();
   CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
   m_frame_hook.reset();
+  m_early_poll = {};
+  m_early_due.reset();
 }
 
 void CoreTimingManager::RefreshConfig()
@@ -366,6 +372,12 @@ void CoreTimingManager::Advance()
     Event evt = m_event_queue.front();
     std::ranges::pop_heap(m_event_queue, std::ranges::greater{});
     m_event_queue.pop_back();
+    if (g_rollback_event_trace)
+    {
+      g_rollback_event_trace->push_back(fmt::format("{} t={} late={} ud={}", *evt.type->name,
+                                                    evt.time, m_globals.global_timer - evt.time,
+                                                    evt.userdata));
+    }
     evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
   }
 
@@ -396,7 +408,25 @@ TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)
 
 bool CoreTimingManager::IsSpeedUnlimited() const
 {
-  return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled();
+  // Orca: frames re-run after a rollback load catch up to the present as fast as possible.
+  return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled() ||
+         Rollback::IsResimulating();
+}
+
+std::pair<s64, TimePoint> CoreTimingManager::GetThrottleReference() const
+{
+  return {m_throttle_reference_cycle, m_throttle_reference_time};
+}
+
+void CoreTimingManager::SetThrottleReference(const std::pair<s64, TimePoint>& reference)
+{
+  m_throttle_reference_cycle = reference.first;
+  m_throttle_reference_time = reference.second;
+}
+
+void CoreTimingManager::ResetThrottleToNow()
+{
+  ResetThrottle(static_cast<s64>(GetTicks()));
 }
 
 TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
@@ -405,6 +435,22 @@ TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
     return Clock::now();
 
   return CalculateTargetHostTimeInternal(target_cycle);
+}
+
+void CoreTimingManager::SleepSlice(TimePoint time)
+{
+  // The precision timer spins at the end of every sleep, so only the last one uses it.
+  constexpr std::chrono::milliseconds PRECISE{2};
+  const TimePoint now = Clock::now();
+  if (time - now <= PRECISE)
+  {
+    SleepUntil(time);
+    return;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const DT slept = Clock::now() - now;
+  m_system.GetPerfMetrics().CountThrottleSleep(slept);
+  Orca::Perf::AddSleep(slept);
 }
 
 void CoreTimingManager::SleepUntil(TimePoint time_point)
@@ -423,6 +469,8 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
     // Count amount of time sleeping for analytics
     const TimePoint time_after_sleep = Clock::now();
     m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
+    // Orca: and for this machine's own speed, which leaves waits out (Orca/Perf.h).
+    Orca::Perf::AddSleep(time_after_sleep - time);
   }
   else
   {
@@ -456,7 +504,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
         target_cycle, m_system.GetSystemTimers().GetTicksPerSecond());
   }};
 
-  if (IsSpeedUnlimited())
+  // Orca: a frame the game holds (a scene load) runs unthrottled past its first three video frames.
+  if (IsSpeedUnlimited() || Rollback::FrameHeld(target_cycle))
   {
     ResetThrottle(target_cycle);
     m_throttle_disable_vi_int = false;
@@ -490,6 +539,30 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   }
 
   UpdateVISkip(time, target_time);
+
+  if (m_early_poll && m_early_owner.expired())
+  {
+    m_early_poll = {};
+    m_early_due.reset();
+  }
+  if (m_early_due)
+  {
+    m_early_due = std::max(*m_early_due, target_time);
+    return;
+  }
+  if (m_early_poll)
+  {
+    while (Clock::now() < target_time)
+    {
+      if (m_early_poll())
+      {
+        m_early_due = target_time;
+        return;
+      }
+      SleepSlice(target_time);
+    }
+    return;
+  }
 
   SleepUntil(target_time);
 }

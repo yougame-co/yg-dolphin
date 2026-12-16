@@ -32,6 +32,8 @@
 #include "Core/FifoPlayer/FifoPlayer.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/Memmap.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Rollback/Cow.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AbstractFramebuffer.h"
@@ -40,6 +42,7 @@
 #include "VideoCommon/Assets/CustomTextureData.h"
 #include "VideoCommon/Assets/TextureAssetUtils.h"
 #include "VideoCommon/BPMemory.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/FBInfo.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
@@ -57,6 +60,7 @@
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/VideoConfig.h"
+#include "VideoCommon/VideoState.h"
 
 static const u64 TEXHASH_INVALID = 0;
 // Sonic the Fighters (inside Sonic Gems Collection) loops a 64 frames animation
@@ -2214,6 +2218,16 @@ void TextureCacheBase::CopyRenderTargetToTexture(
   bool copy_to_ram =
       !(is_xfb_copy ? g_ActiveConfig.bSkipXFBCopyToRam : g_ActiveConfig.bSkipEFBCopyToRam) ||
       !copy_to_vram;
+  // Orca: in a session, copies write only the constant placeholder to RAM, on every backend, so
+  // both players' memory stays identical whatever their GPUs render.
+  static const bool s_orca_session = Orca::SessionActive();
+  if (s_orca_session)
+    copy_to_ram = false;
+  // Next-gen dual core: this runs on the video thread, which never writes guest RAM, so not even
+  // the placeholder. RAM keeps what the game left there, the same on every machine.
+  const bool write_ram = !Core::System::GetInstance().GetFifo().DualCoreNG();
+  if (!write_ram)
+    copy_to_ram = false;
 
   // tex_w and tex_h are the native size of the texture in the GC memory.
   // The size scaled_* represents the emulated texture. Those differ
@@ -2260,10 +2274,31 @@ void TextureCacheBase::CopyRenderTargetToTexture(
 
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  u8* dst = memory.GetPointerForRange(dstAddr, covered_range);
+  // Every byte the rows below write, not just num_blocks_y * dstStride (a stride under a row's
+  // bytes writes past that).
+  const u64 checked_range = EFBCopyCheckedRange(bytes_per_row, num_blocks_y, dstStride);
+  u8* dst = memory.GetPointerForRange(dstAddr, checked_range);
   if (dst == nullptr)
   {
     ERROR_LOG_FMT(VIDEO, "Trying to copy from EFB to invalid address {:#010x}", dstAddr);
+    return;
+  }
+  // Host writes into guest RAM open the snapshot-protected pages first (Rollback::Cow), so no
+  // write below faults part way through.
+  if (write_ram)
+    Rollback::Cow::PrepareHostWrite(dst, checked_range);
+
+  // Orca: no GPU copy on a skipped frame. A texture-only copy still writes its placeholder, so
+  // RAM matches a rendered frame; a copy to RAM leaves the old pixels.
+  if (VideoCommon_IsSkippingRender())
+  {
+    if (!copy_to_ram && write_ram)
+    {
+      if (is_xfb_copy)
+        UninitializeXFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
+      else
+        UninitializeEFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
+    }
     return;
   }
 
@@ -2435,7 +2470,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
       }
     }
   }
-  else
+  else if (write_ram)
   {
     if (is_xfb_copy)
     {
@@ -2566,7 +2601,16 @@ void TextureCacheBase::FlushEFBCopy(TCacheEntry* entry)
   // Copy from texture -> guest memory.
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  u8* const dst = memory.GetPointerForRange(entry->addr, covered_range);
+  const u64 checked_range = EFBCopyCheckedRange(
+      entry->pending_efb_copy_width * 4, entry->pending_efb_copy_height, entry->memory_stride);
+  u8* const dst = memory.GetPointerForRange(entry->addr, checked_range);
+  if (dst == nullptr)
+  {
+    ERROR_LOG_FMT(VIDEO, "Trying to flush an EFB copy to invalid address {:#010x}", entry->addr);
+    ReleaseEFBCopyStagingTexture(std::move(entry->pending_efb_copy));
+    return;
+  }
+  Rollback::Cow::PrepareHostWrite(dst, checked_range);
   WriteEFBCopyToRAM(dst, entry->pending_efb_copy_width, entry->pending_efb_copy_height,
                     entry->memory_stride, std::move(entry->pending_efb_copy));
 

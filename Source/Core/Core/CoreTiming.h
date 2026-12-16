@@ -16,10 +16,14 @@
 // inside callback:
 //   ScheduleEvent(periodInCycles - cyclesLate, callback, "whatever")
 
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -38,6 +42,9 @@ class System;
 
 namespace CoreTiming
 {
+// Rollback harness diagnostics: when set, every executed event is appended.
+extern std::vector<std::string>* g_rollback_event_trace;
+
 // These really shouldn't be global, but jit64 accesses them directly
 struct Globals
 {
@@ -103,6 +110,25 @@ public:
   u64 GetTicks() const;
   u64 GetIdleTicks() const;
   TimePoint GetTargetHostTime(s64 target_cycle);
+
+  // Orca rollback pacing (CPU thread). The throttle maps an emulated cycle to a host time. A
+  // rollback restores that reference once the re-run catches up, so the rollback's cost is made up
+  // instead of delaying every later frame. ResetThrottleToNow drops any lead or lag.
+  std::pair<s64, TimePoint> GetThrottleReference() const;
+  void SetThrottleReference(const std::pair<s64, TimePoint>& reference);
+  void ResetThrottleToNow();
+  // Orca: rollback in a frame's spare time. Until `owner` is gone, `poll` is called about every
+  // millisecond the throttle sleeps on the CPU thread. Once it returns true the throttle stops
+  // sleeping, and EarlyDue() is the time the sleeps would have lasted to, until ClearEarlyDue().
+  void SetEarlyPoll(std::function<bool()> poll, std::weak_ptr<void> owner)
+  {
+    m_early_poll = std::move(poll);
+    m_early_owner = std::move(owner);
+  }
+  // Sleeps until `time`, or for about a millisecond if that is sooner.
+  void SleepSlice(TimePoint time);
+  std::optional<TimePoint> EarlyDue() const { return m_early_due; }
+  void ClearEarlyDue() { m_early_due.reset(); }
 
   void RefreshConfig();
 
@@ -210,6 +236,10 @@ private:
   float m_config_oc_inv_factor = 1.0f;
   bool m_config_sync_on_skip_idle = false;
   bool m_config_rush_frame_presentation = false;
+
+  std::function<bool()> m_early_poll;
+  std::weak_ptr<void> m_early_owner;
+  std::optional<TimePoint> m_early_due;
 
   s64 m_throttle_reference_cycle = 0;
   TimePoint m_throttle_reference_time = Clock::now();
