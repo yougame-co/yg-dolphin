@@ -4,6 +4,7 @@
 #include "Core/Orca/UX/GamePatches.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <set>
 #include <utility>
@@ -227,6 +228,35 @@ std::optional<std::vector<GamePatch>> ParseGamePatches(std::string_view text, st
   return patches;
 }
 
+size_t RetireGamePatchLines(std::vector<GamePatch>& patches)
+{
+  struct Retired
+  {
+    u32 address;
+    u32 original;
+    u32 from;
+    u32 to;
+  };
+  // The ONLINE page's Options button shown as Brawl Online (isEnableButton -> li r3, 1): hidden.
+  constexpr std::array<Retired, 2> RETIRED{{
+      {0x8117AE88, 0x4AFD5055, 0x38600001, 0x38600000},  // Project+ (PPLUS32, PPLUS321)
+      {0x81179A08, 0x4AFD64D5, 0x38600001, 0x38600000},  // Brawl (RSBE01)
+  }};
+  size_t changed = 0;
+  for (GamePatch& p : patches)
+  {
+    for (const Retired& r : RETIRED)
+    {
+      if (p.address == r.address && p.original == r.original && p.value == r.from)
+      {
+        p.value = r.to;
+        ++changed;
+      }
+    }
+  }
+  return changed;
+}
+
 bool GroupApplies(std::span<const GamePatch> group, std::span<const u32> now)
 {
   if (group.empty() || group.size() != now.size())
@@ -387,6 +417,7 @@ const std::vector<GamePatch>& ActivePatches()
         s_patches.clear();
         break;
       }
+      RetireGamePatchLines(*parsed);
       NOTICE_LOG_FMT(ROLLBACK, "Orca: {} game patches from {}", parsed->size(), path);
       s_patches.insert(s_patches.end(), parsed->begin(), parsed->end());
     }
@@ -405,6 +436,7 @@ const std::vector<GamePatch>& ActivePatches()
       if (auto parsed = ParseGamePatches(text, &error))
       {
         s_patches = std::move(*parsed);
+        RetireGamePatchLines(s_patches);
         NOTICE_LOG_FMT(ROLLBACK, "Orca: {} game patches from {}", s_patches.size(), path);
       }
       else

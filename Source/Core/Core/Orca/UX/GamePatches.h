@@ -78,6 +78,13 @@ struct GamePatch
 // Nullopt, with a reason, for the first malformed line or a repeated address.
 std::optional<std::vector<GamePatch>> ParseGamePatches(std::string_view text, std::string* error);
 
+// Code-side changes to the shipped patch files' lines, applied after parsing so the files (and the
+// compatibility keys their bytes feed: Session/Online.cpp, a mod bundle's tree hash) stay the same.
+// Since 12-15 (Luis: one online path) the ONLINE page's Options button, shown as Brawl Online by
+// `<addr> <bl isEnableButton> 38600001`, stays hidden (li r3, 0), in Brawl and Project+. Only lines
+// that match address, original and value exactly change. Returns how many changed.
+size_t RetireGamePatchLines(std::vector<GamePatch>& patches);
+
 // Whether a group (or `*` line) would be written given the words now in memory. For a toggled
 // group, assumes its conditions hold.
 bool GroupApplies(std::span<const GamePatch> group, std::span<const u32> now);

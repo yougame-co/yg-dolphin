@@ -1839,10 +1839,13 @@ server is ever asked for anything; nothing about connecting looks like Nintendo'
 
 - **The top page.** Brawl's Wi-Fi button reads PLAY ONLINE (Project+'s already does), with "Play
   different modes online." under it.
-- **A opens the game's own ONLINE page** (With Friends / With Anyone / Brawl Online) with no
-  connection window: no save check, no NAND access, no network task. B goes straight back.
-  Spectator never shows.
-- **Brawl Online** is the page's Options button (WiiConnect24), relabelled. It opens the With Anyone
+- **A opens the game's own ONLINE page** (With Friends / With Anyone) with no connection window: no
+  save check, no NAND access, no network task. B goes straight back. Spectator never shows, and
+  neither does the Options button (since 12-15, Luis: one online path; the .patches files still say
+  li r3, 1 so their bytes and the keys they feed stay the same, and UX/GamePatches.cpp
+  RetireGamePatchLines makes it li r3, 0 on load). What follows on Brawl Online describes the button as it was; its code still runs but
+  nothing reaches it.
+- **Brawl Online** (retired 12-15) was the page's Options button (WiiConnect24), relabelled. It opened the With Anyone
   page with Casual and With Friends rows and prints `orca menu online brawlonline`. Both rows play on
   YouGame's servers: its Casual is With Anyone's Casual (code 32, the same pick as 30: `orca menu
   online casual`, the app's queue and the queue's own character select) and its With Friends is the
