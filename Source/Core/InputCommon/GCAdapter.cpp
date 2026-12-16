@@ -39,6 +39,7 @@ using namespace std::chrono_literals;
 #include "Core/HW/SystemTimers.h"
 #include "Core/System.h"
 #include "InputCommon/GCPadStatus.h"
+#include "InputCommon/LocalInput.h"
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
 #include "Common/ScopeGuard.h"
@@ -167,6 +168,7 @@ static u64 s_last_init = 0;
 static std::optional<Config::ConfigChangedCallbackID> s_config_callback_id = std::nullopt;
 
 static std::atomic_bool s_is_adapter_wanted = false;
+static std::atomic_bool s_always_wanted = false;
 static std::array<std::atomic_bool, SerialInterface::MAX_SI_CHANNELS> s_config_rumble_enabled{};
 
 static std::atomic<double> s_adapter_poll_rate{};
@@ -517,7 +519,7 @@ static void StopScanThread()
 
 static void RefreshConfig()
 {
-  bool is_adapter_wanted = false;
+  bool is_adapter_wanted = s_always_wanted.load(std::memory_order_relaxed);
 
   for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)
   {
@@ -535,8 +537,16 @@ static void RefreshConfig()
     StopScanThread();
 }
 
+void AlwaysWant()
+{
+  s_always_wanted.store(true, std::memory_order_relaxed);
+}
+
 void Init()
 {
+  if (InputCommon::LocalInputDisabled())
+    return;
+
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
   if (s_handle != nullptr)
     return;
@@ -571,6 +581,15 @@ void Init()
   if (!s_config_callback_id)
     s_config_callback_id = Config::AddConfigChangedCallback(RefreshConfig);
   RefreshConfig();
+}
+
+bool IsInitialized()
+{
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  return s_libusb_context != nullptr;
+#elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
+  return s_adapter_class != nullptr;
+#endif
 }
 
 static void Setup()
@@ -870,6 +889,51 @@ static ControllerType IdentifyControllerType(u8 data)
   return ControllerType::None;
 }
 
+// One port's 9 bytes of the 0x21 report (status, two button bytes, sticks, triggers) as a pad, for
+// a port with a controller in it. Orca's YouGame controller source decodes the desktop app's raw
+// adapter bytes through this too, so both paths give the game the same pad for the same bytes.
+GCPadStatus DecodeChannel(const u8* channel_data)
+{
+  GCPadStatus pad = {};
+  const u8 b1 = channel_data[1];
+  const u8 b2 = channel_data[2];
+
+  if (Common::ExtractBit<0>(b1))
+    pad.button |= PAD_BUTTON_A;
+  if (Common::ExtractBit<1>(b1))
+    pad.button |= PAD_BUTTON_B;
+  if (Common::ExtractBit<2>(b1))
+    pad.button |= PAD_BUTTON_X;
+  if (Common::ExtractBit<3>(b1))
+    pad.button |= PAD_BUTTON_Y;
+
+  if (Common::ExtractBit<4>(b1))
+    pad.button |= PAD_BUTTON_LEFT;
+  if (Common::ExtractBit<5>(b1))
+    pad.button |= PAD_BUTTON_RIGHT;
+  if (Common::ExtractBit<6>(b1))
+    pad.button |= PAD_BUTTON_DOWN;
+  if (Common::ExtractBit<7>(b1))
+    pad.button |= PAD_BUTTON_UP;
+
+  if (Common::ExtractBit<0>(b2))
+    pad.button |= PAD_BUTTON_START;
+  if (Common::ExtractBit<1>(b2))
+    pad.button |= PAD_TRIGGER_Z;
+  if (Common::ExtractBit<2>(b2))
+    pad.button |= PAD_TRIGGER_R;
+  if (Common::ExtractBit<3>(b2))
+    pad.button |= PAD_TRIGGER_L;
+
+  pad.stickX = channel_data[3];
+  pad.stickY = channel_data[4];
+  pad.substickX = channel_data[5];
+  pad.substickY = channel_data[6];
+  pad.triggerLeft = channel_data[7];
+  pad.triggerRight = channel_data[8];
+  return pad;
+}
+
 void ProcessInputPayload(const u8* data, std::size_t size)
 {
   if (size != CONTROLLER_INPUT_PAYLOAD_EXPECTED_SIZE
@@ -897,44 +961,7 @@ void ProcessInputPayload(const u8* data, std::size_t size)
       GCPadStatus pad = {};
 
       if (type != ControllerType::None)
-      {
-        const u8 b1 = channel_data[1];
-        const u8 b2 = channel_data[2];
-
-        if (Common::ExtractBit<0>(b1))
-          pad.button |= PAD_BUTTON_A;
-        if (Common::ExtractBit<1>(b1))
-          pad.button |= PAD_BUTTON_B;
-        if (Common::ExtractBit<2>(b1))
-          pad.button |= PAD_BUTTON_X;
-        if (Common::ExtractBit<3>(b1))
-          pad.button |= PAD_BUTTON_Y;
-
-        if (Common::ExtractBit<4>(b1))
-          pad.button |= PAD_BUTTON_LEFT;
-        if (Common::ExtractBit<5>(b1))
-          pad.button |= PAD_BUTTON_RIGHT;
-        if (Common::ExtractBit<6>(b1))
-          pad.button |= PAD_BUTTON_DOWN;
-        if (Common::ExtractBit<7>(b1))
-          pad.button |= PAD_BUTTON_UP;
-
-        if (Common::ExtractBit<0>(b2))
-          pad.button |= PAD_BUTTON_START;
-        if (Common::ExtractBit<1>(b2))
-          pad.button |= PAD_TRIGGER_Z;
-        if (Common::ExtractBit<2>(b2))
-          pad.button |= PAD_TRIGGER_R;
-        if (Common::ExtractBit<3>(b2))
-          pad.button |= PAD_TRIGGER_L;
-
-        pad.stickX = channel_data[3];
-        pad.stickY = channel_data[4];
-        pad.substickX = channel_data[5];
-        pad.substickY = channel_data[6];
-        pad.triggerLeft = channel_data[7];
-        pad.triggerRight = channel_data[8];
-      }
+        pad = DecodeChannel(channel_data);
       else if (!Core::WantsDeterminism())
       {
         // This is a hack to prevent a desync due to SI devices
@@ -963,6 +990,15 @@ bool DeviceConnected(int chan)
 {
   std::lock_guard lk(s_read_mutex);
   return s_port_states[chan].controller_type != ControllerType::None;
+}
+
+std::optional<GCPadStatus> Origin(int chan)
+{
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  if (pad_state.controller_type == ControllerType::None)
+    return std::nullopt;
+  return pad_state.origin;
 }
 
 void ResetDeviceType(int chan)
