@@ -6,6 +6,7 @@
 // file format's other kinds and the shipped files are also covered in UXTest.cpp
 // (OrcaUXGamePatches) and OnlineMenuTest.cpp.
 
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -509,5 +510,33 @@ TEST(OrcaGamePatches, TheShippedFilesLandAsBefore)
       planned.insert(w.address);
     EXPECT_EQ(planned, expected);
     EXPECT_GT(planned.size(), 10u);
+  }
+}
+
+TEST(OrcaGamePatches, TheBrawlOnlineButtonIsRetiredInCode)
+{
+  // 12-15 (Luis: one online path): the files still show the ONLINE page's Options button as Brawl
+  // Online (li r3, 1), so their bytes and the keys they feed stay the same; loading changes exactly
+  // that one line per file to li r3, 0, and nothing else.
+  const std::map<std::string, u32> at{
+      {"RSBE01.patches", 0x81179A08}, {"PPLUS32.patches", 0x8117AE88}, {"PPLUS321.patches", 0x8117AE88}};
+  for (const auto& [name, address] : at)
+  {
+    SCOPED_TRACE(name);
+    auto patches = Shipped(name.c_str());
+    ASSERT_FALSE(patches.empty());
+    const auto before = patches;
+    const auto line = std::find_if(patches.begin(), patches.end(),
+                                   [&](const GamePatch& p) { return p.address == address; });
+    ASSERT_NE(line, patches.end());
+    EXPECT_EQ(line->value, 0x38600001u);
+    EXPECT_EQ(RetireGamePatchLines(patches), 1u);
+    EXPECT_EQ(line->value, 0x38600000u);
+    for (size_t i = 0; i < patches.size(); ++i)
+    {
+      if (patches[i].address != address)
+        EXPECT_EQ(patches[i].value, before[i].value) << std::hex << patches[i].address;
+    }
+    EXPECT_EQ(RetireGamePatchLines(patches), 0u);  // only the exact original line, once
   }
 }
