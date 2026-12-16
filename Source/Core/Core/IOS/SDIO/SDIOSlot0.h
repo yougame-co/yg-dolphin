@@ -16,6 +16,11 @@
 
 class PointerWrap;
 
+namespace Orca
+{
+class CardOverlay;
+}
+
 namespace IOS::HLE
 {
 // The front SD slot
@@ -168,6 +173,8 @@ private:
   std::array<u32, 0x200 / sizeof(u32)> m_registers{};
 
   File::IOFile m_card;
+  // Orca: sectors read in place of a read-only card's own (Core/Orca/CardOverlay.h), or null.
+  const Orca::CardOverlay* m_overlay = nullptr;
 
   CPUThreadConfigCallback::ConfigChangedCallbackID m_config_callback_id;
   bool m_sd_card_inserted = false;

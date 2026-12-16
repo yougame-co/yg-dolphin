@@ -1,0 +1,236 @@
+# Windows x64 Release of the cross-play build (omc-orca): claude/orca-nextgen plus this file and the Mac one.
+# No Brawl Online mode. Started by hand only; no secrets.
+# flavour staging (default, unchanged): YouGame's test site, trusts the bundle-flat TEST key (tests and gates).
+# flavour prod: the live site, the PRODUCTION flat-bundle key, no TEST key: the only flavour fit for a prod listing.
+# source_ref: the commit to build (default: the dispatched ref), so a workflow change never moves the source.
+# brawl_online (default off): BO mode's build (bo-track2-lead's overflow build for when every test PC is busy):
+# ORCA_BRAWL_ONLINE=ON (ORCA_BO_YOUGAME with it), the same switches as the PCs' bocore.ps1, staging only. Its own
+# build tree, its own artifact name (bo-mode-nogui-<sha>), and no replay runtime zip: it is never a listing's build.
+# bo_servers (BO mode builds; default yougame): ORCA_BO_SERVERS. hers (accounts, rooms, spectating and friends on the
+# core's own backend; matchmaking stays YouGame's) also builds with ORCA_BO_LIVE (Orca's Brawl Online sign-in on her
+# accounts API) and keeps its runtime artifact (bo-hers-nogui-<sha>), staging only, for a hand test by the one player
+# who makes the per-machine opt-in file (BoMode.h HER_SERVERS_OPT_IN_FILE). Without that file it stays offline. No
+# agent or test seat runs it; its unit tests are not run.
+name: bo-track2-build
+run-name: "bo-track2-build ${{ inputs.flavour || 'staging' }}${{ inputs.brawl_online && ' bo-mode' || '' }}${{ startsWith(inputs.bo_servers, 'hers') && format(' {0}', inputs.bo_servers) || '' }} source=${{ inputs.source_ref || github.sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Commit to build (full sha); empty = the dispatched ref"
+        required: false
+        default: ""
+      flavour:
+        description: "staging (test site, TEST key) or prod (live site, PRODUCTION key)"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, prod]
+      brawl_online:
+        description: "BO mode build (ORCA_BRAWL_ONLINE=ON, staging only, no replay runtime zip)"
+        required: false
+        default: false
+        type: boolean
+      bo_servers:
+        description: "BO mode's servers (ORCA_BO_SERVERS): yougame, hers or hers-full (staging, hand test with the opt-in file only; hers-full adds the core's own matchmaking and gameplay session)"
+        required: false
+        default: yougame
+        type: choice
+        options: [yougame, hers, hers-full]
+      bo_live:
+        description: "hers/hers-full only: build with ORCA_BO_LIVE (her real accounts API). Off: the sign-in talks to [Online] AccountsUrl's stand-in on agent seats (artifact name gets standin-)"
+        required: false
+        default: true
+        type: boolean
+concurrency:
+  group: bo-track2-${{ github.ref }}-${{ inputs.flavour }}-${{ inputs.brawl_online }}-${{ inputs.bo_servers }}-${{ inputs.source_ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      # Each flavour keeps its own build tree, so a prod build never reuses staging objects.
+      # A BO mode build keeps its own tree too.
+      # A hers compile check keeps its own, starting from a BO mode tree when it has none.
+      TREE: ${{ inputs.bo_servers == 'hers-full' && !inputs.bo_live && 'bo-hersfullsitree-' || inputs.bo_servers == 'hers-full' && 'bo-hersfulltree-' || inputs.bo_servers == 'hers' && 'bo-herstree-' || inputs.brawl_online && 'bo-modetree-' || inputs.flavour == 'prod' && 'bo-prodtree-' || 'bo-tree-' }}
+      TREE_FALLBACK: ${{ inputs.bo_servers == 'hers-full' && 'bo-herstree-' || inputs.bo_servers == 'hers' && 'bo-modetree-' || '' }}
+      BO_ARGS: ${{ inputs.brawl_online && format('-DORCA_BRAWL_ONLINE=ON -DORCA_BO_SERVERS={0} -DORCA_BO_LIVE={1}', inputs.bo_servers || 'yougame', (startsWith(inputs.bo_servers, 'hers') && inputs.bo_live) && 'ON' || 'OFF') || '' }}
+      HERS: ${{ startsWith(inputs.bo_servers, 'hers') }}
+      FLAVOUR_ARGS: ${{ inputs.flavour == 'prod' && '-DORCA_BUNDLE_TRUST_TEST_KEY=OFF -DYOUGAME_STAGING=OFF -DORCA_BUNDLE_PUBLIC_KEY=3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f' || '-DORCA_BUNDLE_TRUST_TEST_KEY=ON -DYOUGAME_STAGING=ON' }}
+    steps:
+      - name: Check the inputs
+        shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          BO_MODE: ${{ inputs.brawl_online }}
+          FLAVOUR: ${{ inputs.flavour }}
+          BO_SERVERS: ${{ inputs.bo_servers || 'yougame' }}
+        run: |
+          [ -z "$SOURCE_REF" ] || [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "source_ref must be a full 40-hex sha"; exit 1; }
+          [ "$BO_MODE" != true ] || [ "$FLAVOUR" != prod ] || { echo "a BO mode build is staging only"; exit 1; }
+          [ "$BO_SERVERS" = yougame ] || [ "$BO_MODE" = true ] || { echo "bo_servers needs brawl_online"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          submodules: recursive
+          fetch-depth: 1
+      - name: Source commit
+        shell: bash
+        run: |
+          echo "SRC=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          # The source's version, passed with -D: the restored build tree caches the last one.
+          V="$(sed -n 's/^set(ORCA_VERSION "\([0-9.]*\)".*/\1/p' Source/Core/CMakeLists.txt)"
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no ORCA_VERSION in Source/Core/CMakeLists.txt"; exit 1; }
+          echo "Orca version $V"
+          echo "VERSION_ARG=-DORCA_VERSION=$V" >> "$GITHUB_ENV"
+      # The last build's tree: only what changed since is compiled again.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build
+          key: ${{ env.TREE }}${{ github.run_id }}
+          restore-keys: |
+            ${{ env.TREE }}
+            ${{ env.TREE_FALLBACK || env.TREE }}
+      - name: Old times on the files that haven't changed
+        shell: bash
+        run: |
+          git ls-files -s --recurse-submodules | sort > "$RUNNER_TEMP/files.txt"
+          [ -f build/files.txt ] || exit 0
+          git ls-files -z --recurse-submodules | xargs -0 touch -h -c -d 2020-01-01
+          comm -13 build/files.txt "$RUNNER_TEMP/files.txt" | cut -f2 | tr '\n' '\0' | xargs -0 -r touch -c
+          comm -13 build/files.txt "$RUNNER_TEMP/files.txt" | wc -l
+      - name: Configure and build
+        id: build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          cmake --preset ninja-release-x64 -B build -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DENABLE_TESTS=ON -DENABLE_QT=OFF -DENABLE_NOGUI=ON -DUSE_SYSTEM_LIBS=OFF -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF -DENABLE_VULKAN=OFF -DENABLE_CLI_TOOL=OFF -DUSE_SANITIZERS=OFF -DORCA_BUILD_DISC_TOOLS=OFF %VERSION_ARG% %FLAVOUR_ARGS% %BO_ARGS% || exit /b 1
+          cmake --build build --target tests dolphin-nogui --parallel 4 -- -k 0
+      - name: A prod build is the live site with no TEST key
+        id: prodcheck
+        if: inputs.flavour == 'prod'
+        shell: bash
+        run: |
+          grep -q '^YOUGAME_STAGING:BOOL=OFF$' build/CMakeCache.txt || { echo "prod build has YOUGAME_STAGING on"; exit 1; }
+          grep -q '^ORCA_BUNDLE_TRUST_TEST_KEY:BOOL=OFF$' build/CMakeCache.txt || { echo "prod build trusts the TEST key"; exit 1; }
+          grep -q '^ORCA_BUNDLE_PUBLIC_KEY:STRING=3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f$' build/CMakeCache.txt || { echo "prod build lacks the PRODUCTION bundle key"; exit 1; }
+      - name: Files this tree was built from
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.build.outcome }}" = success ]; then
+            cp "$RUNNER_TEMP/files.txt" build/files.txt
+          elif [ -f build/files.txt ]; then
+            # Some of what changed may not be compiled: it counts as changed next time too.
+            comm -12 build/files.txt "$RUNNER_TEMP/files.txt" > "$RUNNER_TEMP/both.txt"
+            cp "$RUNNER_TEMP/both.txt" build/files.txt
+          fi
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: always()
+        with:
+          path: build
+          key: ${{ env.TREE }}${{ github.run_id }}
+      - name: Unit tests
+        # Never for hers: it is only compiled.
+        if: env.HERS != 'true'
+        shell: cmd
+        run: build\Binaries\Tests\tests.exe --gtest_filter=*:-OrcaDirectLink.*
+      - name: MSVC runtime beside the exe
+        if: always()
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 || exit /b 1
+          for /d %%d in ("%VCToolsRedistDir%x64\Microsoft.VC*.CRT") do copy /y "%%d\*.dll" build\Binaries\ || exit /b 1
+          dir build\Binaries\*.dll
+      - name: Runtime artifact
+        if: always() && (inputs.flavour != 'prod' || steps.prodcheck.outcome == 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.bo_servers == 'hers-full' && !inputs.bo_live && 'bo-hersfull-standin-' || inputs.bo_servers == 'hers-full' && 'bo-hersfull-' || inputs.bo_servers == 'hers' && 'bo-hers-' || inputs.brawl_online && 'bo-mode-' || 'bo-' }}nogui-${{ inputs.flavour == 'prod' && 'prod-' || '' }}${{ env.SRC }}
+          retention-days: 5
+          if-no-files-found: warn
+          path: |
+            build/Binaries/DolphinNoGUI.exe
+            build/Binaries/*.dll
+            build/Binaries/Sys/**
+            build/Binaries/BrawlOnline/**
+      # The app's replay build list (runtime/orca/<version>/orca-windows-x64.zip, desktop-release-lead's layout):
+      # YG Dolphin/ with yg-dolphin.exe, its dlls, Sys/, SOURCE.txt, COPYING, LICENSES/ and the pinned
+      # d3dcompiler_47.dll. No shaders/D3D-fxc.cache (desktop-release-lead makes it, and signs); we never sign.
+      - name: Replay runtime zip
+        id: runtimezip
+        if: always() && !inputs.brawl_online && (inputs.flavour != 'prod' || steps.prodcheck.outcome == 'success')
+        # The replay runtime zip is extra: a miss here never paints the native build red.
+        continue-on-error: true
+        shell: bash
+        env:
+          # d3dcompiler_47.dll 10.0.20348 (Windows SDK Redist/D3D/x64, and what Electron ships): the app's pin.
+          D3D_SHA: a05f99734f7c4822fefc12b367af21fd0976ed6608752fb1e1e80b6ece7ecbbb
+          ELECTRON: "44.4.5"
+          FLAVOUR: ${{ inputs.flavour || 'staging' }}
+        run: |
+          set -euo pipefail
+          V="${VERSION_ARG#-DORCA_VERSION=}"
+          D3D=""
+          # Hash from stdin: sha256sum prefixes its line with "\" when the file name has a backslash
+          # (RUNNER_TEMP is D:\a\_temp), so a matching DLL read by name never equals the pin.
+          sha() { sha256sum < "$1" | cut -c1-64; }
+          for f in "/c/Program Files (x86)/Windows Kits/10/Redist/D3D/x64/d3dcompiler_47.dll" \
+                   "/c/Program Files (x86)/Windows Kits/10/Redist/"*/x64/d3dcompiler_47.dll; do
+            [ -f "$f" ] && [ "$(sha "$f")" = "$D3D_SHA" ] && { D3D="$f"; break; }
+          done
+          if [ -z "$D3D" ]; then
+            curl -fsSL -o "$RUNNER_TEMP/electron.zip" \
+              "https://github.com/electron/electron/releases/download/v$ELECTRON/electron-v$ELECTRON-win32-x64.zip"
+            # Some windows-latest images have no unzip (exit 127 skipped this artifact on 12-09): 7z, then Python.
+            mkdir -p "$RUNNER_TEMP/electron"
+            if command -v unzip >/dev/null; then unzip -q -o "$RUNNER_TEMP/electron.zip" d3dcompiler_47.dll -d "$RUNNER_TEMP/electron"
+            elif command -v 7z >/dev/null; then 7z e -y -bd -o"$RUNNER_TEMP/electron" "$RUNNER_TEMP/electron.zip" d3dcompiler_47.dll >/dev/null
+            else python -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extract('d3dcompiler_47.dll', sys.argv[2])" "$RUNNER_TEMP/electron.zip" "$RUNNER_TEMP/electron"; fi
+            D3D="$RUNNER_TEMP/electron/d3dcompiler_47.dll"
+          fi
+          [ "$(sha "$D3D")" = "$D3D_SHA" ] || { echo "no d3dcompiler_47.dll with SHA-256 $D3D_SHA"; exit 1; }
+          echo "d3dcompiler_47.dll from $D3D"
+          OUT="$RUNNER_TEMP/runtime"; PKG="$OUT/YG Dolphin"
+          rm -rf "$OUT"; mkdir -p "$PKG"
+          cp build/Binaries/DolphinNoGUI.exe "$PKG/yg-dolphin.exe"
+          cp build/Binaries/*.dll "$PKG/"
+          cp "$D3D" "$PKG/d3dcompiler_47.dll"
+          cp -R build/Binaries/Sys "$PKG/Sys"
+          [ -f "$PKG/Sys/Orca/features.json" ] || { echo "Sys/Orca/features.json missing"; exit 1; }
+          cp COPYING "$PKG/"
+          cp -R LICENSES "$PKG/LICENSES"
+          cat >"$PKG/SOURCE.txt" <<EOF
+          YG Dolphin $V (formerly Orca) is free software under the GNU GPL v2 or later. Source for this exact version: orca-src-${SRC:0:10}.tar.gz (also linked from yougame.co).
+
+          Built for Windows (x64, $FLAVOUR) from commit $SRC. YG Dolphin is based on the Dolphin emulator
+          (https://github.com/dolphin-emu/dolphin).
+          EOF
+          # Python's zipfile: forward-slash paths, folder entries, no Windows attributes.
+          python - "$OUT" "$OUT/orca-windows-x64.zip" <<'EOF'
+          import os, sys, zipfile
+          root, dest = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for d, dirs, files in os.walk(os.path.join(root, "YG Dolphin")):
+                  dirs.sort()
+                  rel = os.path.relpath(d, root).replace(os.sep, "/")
+                  z.write(d, rel + "/")
+                  for f in sorted(files):
+                      z.write(os.path.join(d, f), rel + "/" + f)
+          EOF
+          cd "$OUT" && sha256sum orca-windows-x64.zip | tee SHA256SUMS
+      - name: Replay runtime artifact
+        if: always() && steps.runtimezip.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: orca-runtime-windows-${{ inputs.flavour == 'prod' && 'prod' || 'staging' }}-${{ env.SRC }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/runtime/orca-windows-x64.zip
+            ${{ runner.temp }}/runtime/SHA256SUMS
