@@ -603,6 +603,48 @@ std::vector<Orca::Events::PortInfo> Ports(std::initializer_list<Orca::Events::Po
 }
 }  // namespace
 
+// The stall wait re-presents the held picture ~60 times a second while presents are cheap, so a
+// host waiting for the other side at the match's start doesn't drop to 15 fps (measured 12-16:
+// 141 frames over 33 ms in the 10 s before the start on pc2), and backs off when they get slow.
+TEST(OrcaUXOverlay, StallPresentPacerKeepsSixtyAWhileCheapAndBacksOff)
+{
+  StallPresentPacer p;
+  ASSERT_EQ(StallPresentPacer::START_MS, 200);
+  // Ordinary netplay input waits (under 200 ms): none, however often the wait ticks.
+  for (int ms = 0; ms < 200; ms += 2)
+    EXPECT_FALSE(p.Due(ms, 1000 + ms)) << ms;
+  // From 200 ms: one now, the next 16 ms later.
+  ASSERT_TRUE(p.Due(200, 1200));
+  p.Took(1, 1201);
+  EXPECT_FALSE(p.Due(210, 1210));
+  EXPECT_TRUE(p.Due(217, 1217));
+  // Ten seconds of a wait at cheap presents: ~60 a second.
+  int presents = 0;
+  for (double t = 1217; t < 11217; t += 2)
+  {
+    if (p.Due(static_cast<int>(t - 1000), t))
+    {
+      ++presents;
+      p.Took(1, t + 1);
+    }
+  }
+  EXPECT_GE(presents, 560);
+  EXPECT_LE(presents, 630);
+  // A slow present (vsync held 8 ms): ~15 a second; slower than 12 ms: 4 a second.
+  p.Took(8, 20000);
+  EXPECT_EQ(p.Every(), StallPresentPacer::SLOW_EVERY_MS);
+  p.Took(20, 20100);
+  EXPECT_EQ(p.Every(), StallPresentPacer::SLOWER_EVERY_MS);
+  // One over 50 ms: none for the rest of this stall...
+  p.Took(60, 21000);
+  EXPECT_FALSE(p.Due(20500, 30000));
+  // ...and a new stall starts fresh at 60 a second once it reaches 200 ms.
+  EXPECT_FALSE(p.Due(5, 30002));
+  EXPECT_FALSE(p.Due(150, 30147));
+  EXPECT_TRUE(p.Due(200, 30197));
+  EXPECT_EQ(p.Every(), StallPresentPacer::EVERY_MS);
+}
+
 TEST(OrcaUXOverlay, ToastsFollowThePortListOnceEach)
 {
   OverlayModel m;

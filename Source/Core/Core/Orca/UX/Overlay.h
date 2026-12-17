@@ -174,6 +174,52 @@ void InitOverlay();
 void ShutdownOverlay();
 // Called from the session's stall wait on the CPU thread, which blocks presenting. Once the stall
 // nears 250 ms it re-presents the last frame with the overlay, about 15 times a second. Host-only.
+// How often the stall wait re-presents the held picture (RepresentDuringStall). Pure, so tests can
+// drive it with a clock. Sessions run single core, so a present runs on the CPU thread inside the
+// wait, which hears nothing (input, a stop) while it presents: keep ~60 a second while a present is
+// cheap, fall back to ~15 then 4 a second when presents get slow, and stop for the rest of a stall
+// once one takes over 50 ms (vsync can hold a Metal drawable that long). It starts once a stall
+// reaches 200 ms (as before #211): netplay waits a few frames for inputs all the time, and re-
+// presenting during those short waits put the real frame behind an extra swap (0.3.1020 Gate B,
+// w95 present p95 8.39 vs 7.37 ms). A long hold, like the match's start, still gets 60 a second.
+struct StallPresentPacer
+{
+  static constexpr int START_MS = OverlayModel::WAITING_AFTER_MS - 50;
+  static constexpr double EVERY_MS = 16;
+  static constexpr double SLOW_EVERY_MS = 66;
+  static constexpr double SLOWER_EVERY_MS = 250;
+  static constexpr double CHEAP_MS = 4;
+  static constexpr double SLOW_MS = 12;
+  static constexpr double GIVE_UP_MS = 50;
+
+  // Called on every wait tick with the stall so far: true when a present is due now.
+  bool Due(int stalled_ms, double now_ms)
+  {
+    if (stalled_ms < m_stall_ms)
+    {
+      m_off = false;  // a new stall
+      m_every = EVERY_MS;
+    }
+    m_stall_ms = stalled_ms;
+    return !m_off && stalled_ms >= START_MS && now_ms - m_last >= m_every;
+  }
+  // After a present: how long it took, and the time it ended. The cadence runs from present start
+  // to present start, so a 1 ms present still gives 60 a second.
+  void Took(double took_ms, double now_ms)
+  {
+    m_every = took_ms > SLOW_MS ? SLOWER_EVERY_MS : took_ms > CHEAP_MS ? SLOW_EVERY_MS : EVERY_MS;
+    if (took_ms > GIVE_UP_MS)
+      m_off = true;
+    m_last = now_ms - took_ms;
+  }
+  double Every() const { return m_every; }
+
+private:
+  double m_last = -1e9;
+  double m_every = EVERY_MS;
+  int m_stall_ms = 0;
+  bool m_off = false;
+};
 void RepresentDuringStall(int stalled_ms);
 // Called from a launch join's wait on the CPU thread, before the joiner's game shows: redraws the
 // window black with the joiner's status line, 4 times a second. No redraws while hidden.
