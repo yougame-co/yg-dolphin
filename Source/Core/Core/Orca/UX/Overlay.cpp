@@ -1462,35 +1462,20 @@ bool HostVisible()
 
 void RepresentDuringStall(int stalled_ms)
 {
-  // Sessions run single core, so this presents on the CPU thread inside the stall wait, which
-  // hears nothing (input, a stop) while it presents. So skip short stalls and hidden windows,
-  // present ~15 times a second (4 if slow), and stop for this stall once a present takes over
-  // 50 ms (vsync can hold a Metal drawable that long).
-  static double s_last = 0;
-  static double s_every = 66;
-  static int s_stall_ms = 0;
-  static bool s_off_this_stall = false;
-  if (stalled_ms < s_stall_ms)
-    s_off_this_stall = false;  // a new stall
-  s_stall_ms = stalled_ms;
-  if (s_off_this_stall || !s_visible.load(std::memory_order_relaxed) ||
-      !VideoCommon::Presenter::IsSurfaceVisible() ||
-      stalled_ms < OverlayModel::WAITING_AFTER_MS - 50)
+  // StallPresentPacer (Overlay.h) says when; hidden windows and surfaces get none.
+  static StallPresentPacer s_pacer;
+  const double now = NowMs();
+  if (!s_pacer.Due(stalled_ms, now) || !s_visible.load(std::memory_order_relaxed) ||
+      !VideoCommon::Presenter::IsSurfaceVisible())
   {
     return;
   }
-  const double now = NowMs();
-  if (now - s_last < s_every)
-    return;
   AsyncRequests::GetInstance()->PushEvent([] {
     if (g_presenter)
       g_presenter->RepresentLast();
   });
-  const double took = NowMs() - now;
-  s_every = took > 12 ? 250 : 66;
-  if (took > 50)
-    s_off_this_stall = true;
-  s_last = NowMs();
+  const double end = NowMs();
+  s_pacer.Took(end - now, end);
 }
 
 void RepresentDuringJoinWait()
