@@ -12,6 +12,8 @@
 
 #include <SFML/Network/Packet.hpp>
 #include <enet/enet.h>
+#include <fmt/format.h>
+#include <xxh3.h>
 #include <zstd.h>
 
 #include "Common/FileUtil.h"
@@ -20,6 +22,7 @@
 #include "Common/SFMLHelper.h"
 #include "Core/NetPlayCommon.h"
 #include "Core/Orca/Profile.h"
+#include "Core/SyncIdentifier.h"
 
 namespace Orca::Netplay
 {
@@ -38,6 +41,20 @@ bool Active()
 {
   static const bool active = GetEnv("ORCA_NETPLAY") == "1" && !SessionActive();
   return active;
+}
+
+std::string CompatibilityKey(std::string_view source_revision, const NetPlay::SyncIdentifier& id)
+{
+  // Never group unrelated source archives under CMake's "(no further info)" fallback.
+  if (source_revision.size() != 40 ||
+      source_revision.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+    return {};
+
+  // np2 versions the cross-play settings and the StartGame packet (AccurateFmadds).
+  std::string text = fmt::format("{}|{}|{}|{}|{}|{}|", source_revision, id.game_id, id.revision,
+                                 id.disc_number, id.is_datel, id.dol_elf_size);
+  text.append(reinterpret_cast<const char*>(id.sync_hash.data()), id.sync_hash.size());
+  return fmt::format("np2:{:016x}", XXH3_64bits(text.data(), text.size()));
 }
 
 bool HoldForRejoin(bool has_proxy, std::string_view datagram)

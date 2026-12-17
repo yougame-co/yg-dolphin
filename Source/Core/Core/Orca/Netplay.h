@@ -8,6 +8,11 @@
 
 #include "Common/CommonTypes.h"
 
+namespace NetPlay
+{
+struct SyncIdentifier;
+}
+
 namespace sf
 {
 class Packet;
@@ -22,6 +27,10 @@ namespace Orca::Netplay
 {
 // ORCA_NETPLAY=1 and no rollback session.
 bool Active();
+
+// Same source as Dolphin's connect check, independent of the OS-specific display version.
+// Empty for a build without a source revision, which must not open a room.
+std::string CompatibilityKey(std::string_view source_revision, const NetPlay::SyncIdentifier& id);
 
 // ENet's MTU in netplay mode: every datagram fits one direct-link payload (DirectLink::MAX_PAYLOAD,
 // less the tag byte) and the relay's batches stay small.

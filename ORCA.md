@@ -2908,8 +2908,12 @@ How it works:
 
 - `ORCA_NETPLAY=1` with `ORCA_SESSION=0` and `-e <disc>`: Orca does not boot the disc. It opens a
   YouGame room (the same bridge or dev ticket a session uses), mode `np-<lowercase game id>`, with a
-  compatibility key `np1:<hex>` (a hash of the NetPlay version and the disc's sync identifier), so
-  only the same game and the same Orca NetPlay can meet.
+  compatibility key `np2:<hex>` built from Dolphin's full source revision and the disc's sync
+  identifier. Mac and Windows builds of the same source can meet. Both players need the update
+  because the start packet now includes the host's AccurateFmadds choice.
+- Plain NetPlay uses the session's accurate NaNs, ARM denormal and paired load/store safeguards,
+  deterministic GPU scheduling and GPU-only copies. Strict graphics sync is on. Dolphin still
+  negotiates hardware FMA across the players and synchronizes the host's clock and devices.
 - The room carries NetPlay's ENet datagrams: the direct link first, the relay when there is none
   (relay messages `np`, at most 12 KB each, paced). NetPlay itself only ever listens on 127.0.0.1;
   a loopback tunnel in Orca joins it to the room. The host's NetPlayServer gets one loopback socket
@@ -2921,6 +2925,7 @@ How it works:
 - The host boots once it starts the game; every player boots from NetPlay's start message.
 
 Environment: `ORCA_ROOM` (code; with `ORCA_JOIN=1` join it, else host it), `ORCA_NAME`,
+`ORCA_NETPLAY_PLAYERS=<n>` (listing capacity for host and join tickets, 2–4, defaults to 4),
 `ORCA_NETPLAY_AUTOSTART=<n>` (the host starts once n players are in), `ORCA_NETPLAY_BUFFER=<0..64|auto>`.
 
 Lines to the app (`orca netplay ...`, one per line, nothing else):

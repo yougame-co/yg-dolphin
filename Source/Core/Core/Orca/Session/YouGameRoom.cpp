@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -161,6 +162,18 @@ u64 NowMs()
 std::string Env(const char* name)
 {
   return Orca::GetEnv(name);
+}
+
+// Plain-disc listings declare the room capacity separately from local seats and autostart.
+int NetplayPlayers()
+{
+  const std::string value = Env("ORCA_NETPLAY_PLAYERS");
+  int players = 0;
+  const auto end = value.data() + value.size();
+  const auto [ptr, ec] = std::from_chars(value.data(), end, players);
+  if (ec != std::errc{} || ptr != end || players < 2 || players > MAX_SEATS)
+    return MAX_SEATS;  // Older launchers do not supply a count.
+  return players;
 }
 
 bool ValidCode(const std::string& code)
@@ -1518,7 +1531,8 @@ struct YouGameRoom::Impl
   bool teams_ignored = false;  // I/O thread: invalid maps are ignored for this room's lifetime.
   bool teams_notice = false;
   bool ranked_doubles_refused = false;  // I/O thread: one refusal for the room.
-  int room_size = MAX_SEATS;
+  const int ticket_players = options.netplay ? NetplayPlayers() : MAX_SEATS;
+  int room_size = ticket_players;
   std::string match_id;
   std::string last_match_id;  // The server may clear the roster match before sending its result.
   // A cleared recovery match may have missed its verdict; roster refreshes cannot extend the wait.
@@ -1943,6 +1957,18 @@ struct YouGameRoom::Impl
     return allowed && page_add_before_welcome ? 2 : 1;
   }
 
+  picojson::object TicketRequest(const std::string& room, const picojson::object& lobby) const
+  {
+    picojson::object request;
+    request["players"] = picojson::value(static_cast<double>(ticket_players));
+    request["mode"] = picojson::value(options.mode);
+    if (const auto seats = TicketLocalSeats())
+      request["ls"] = picojson::value(static_cast<double>(*seats));
+    request["room"] = picojson::value(room);
+    request["lobby"] = picojson::value(lobby);
+    return request;
+  }
+
   // The room's ticket and code, from the desktop app's bridge or (tests) the site.
   bool Ticket(std::string* url, std::string* ticket)
   {
@@ -2084,15 +2110,9 @@ struct YouGameRoom::Impl
         End("Room codes are 6 to 12 lowercase letters and digits");
         return false;
       }
-      picojson::object request;
+      auto request = TicketRequest(room, lobby);
       request["type"] = picojson::value("mpTicket");
-      request["players"] = picojson::value(static_cast<double>(MAX_SEATS));
-      request["mode"] = picojson::value(options.mode);
-      if (const auto seats = TicketLocalSeats())
-        request["ls"] = picojson::value(static_cast<double>(*seats));
       request["ranked"] = picojson::value(false);
-      request["room"] = picojson::value(room);
-      request["lobby"] = picojson::value(lobby);
       if (!post(bridge + "/sdk", request, headers, &reply))
         return false;
     }
@@ -2109,16 +2129,10 @@ struct YouGameRoom::Impl
       if (player.empty())
         player = "orca-" + RandomString("abcdefghijklmnopqrstuvwxyz0123456789", 15);
       dev_player = player;
-      picojson::object request;
+      auto request = TicketRequest(room, lobby);
       request["dev"] = picojson::value(dev);
       request["player_id"] = picojson::value(player);
       request["name"] = picojson::value(options.player_name);
-      request["players"] = picojson::value(static_cast<double>(MAX_SEATS));
-      request["mode"] = picojson::value(options.mode);
-      if (const auto seats = TicketLocalSeats())
-        request["ls"] = picojson::value(static_cast<double>(*seats));
-      request["room"] = picojson::value(room);
-      request["lobby"] = picojson::value(lobby);
       if (!post(site + "/api/multiplayer/ticket", request, {{"Content-Type", "application/json"}},
                 &reply))
       {
@@ -2195,13 +2209,7 @@ struct YouGameRoom::Impl
         return true;
       }
     }
-    picojson::object request;
-    request["players"] = picojson::value(static_cast<double>(MAX_SEATS));
-    request["mode"] = picojson::value(options.mode);
-    if (const auto seats = TicketLocalSeats())
-      request["ls"] = picojson::value(static_cast<double>(*seats));
-    request["room"] = picojson::value(room);
-    request["lobby"] = picojson::value(lobby);
+    auto request = TicketRequest(room, lobby);
     const auto mint_cap = deadline ?
         std::min(std::chrono::milliseconds(25000),
                  std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Now())) :
@@ -6298,7 +6306,7 @@ struct YouGameRoom::Impl
         welcome_recovery = room.count("recovery") && room.at("recovery").is<bool>() &&
                            room.at("recovery").get<bool>();
         stay = room.count("stay") && room.at("stay").evaluate_as_boolean();
-        room_size = Int(room, "size", 2, MAX_SEATS).value_or(MAX_SEATS);
+        room_size = Int(room, "size", 2, MAX_SEATS).value_or(ticket_players);
         const bool wants_doubles = room.count("doubles") && room.at("doubles").is<bool>() &&
                                    room.at("doubles").get<bool>();
         refuse_ranked_doubles = queue == "ranked" && wants_doubles &&
@@ -7175,7 +7183,9 @@ std::vector<RoomTestSnapshot> TraceRoomForTest(const RoomOptions& options,
     snapshot.seat = owner.Seat();
     snapshot.joining = owner.Joining();
     snapshot.co_seats = owner.CoSeats();
-    snapshot.ticket_local_seats = room.TicketLocalSeats();
+    const auto request = room.TicketRequest(room.code, room.ticket_lobby);
+    snapshot.ticket_players = static_cast<int>(request.at("players").get<double>());
+    snapshot.ticket_local_seats = Int(request, "ls", 1, MAX_SEATS);
     snapshot.teams = owner.Teams();
     for (int slot = 0; slot < MAX_SEATS; ++slot)
     {

@@ -69,33 +69,25 @@ bool ParseNumber(const std::string& text, u32* out)
   return TryParse(text, out, 10);
 }
 
-// Every setting an Orca session forces, whatever the game. ForcedConfigLoader applies these and
-// VerifyForcedSettings checks them, so the two lists can't drift apart.
+// Host-specific results must never enter guest memory. Both modes use this list, including
+// the session verifier. Dolphin separately synchronizes clocks, devices and hardware FMA.
 template <typename F>
-void ForEachUniversalSetting(F&& f)
+void ForEachCrossPlaySetting(F&& f, bool dual_core)
 {
-  // CPU and timing. Each host uses its own JIT (JitArm64 on Mac, Jit64 on PC); both compute the
-  // same game (see MAIN_ACCURATE_NANS below and Online.cpp CompatibilityKey).
-  // Dual core is in the compatibility key (thread=), so a dual core session never meets a single
-  // core one.
-  f(Config::MAIN_CPU_THREAD, SessionDualCore() != 0);
-  f(Config::MAIN_SYNC_GPU, SessionDualCore() == 2);
   // Dual core needs the deterministic GPU thread to compute the same on every machine.
-  f(Config::MAIN_GPU_DETERMINISM_MODE,
-    std::string(SessionDualCore() != 0 ? "fake-completion" : "auto"));
-  f(Config::MAIN_CPU_CORE, TestCpuCore().value_or(PowerPC::DefaultCPUCore()));
+  f(Config::MAIN_GPU_DETERMINISM_MODE, std::string(dual_core ? "fake-completion" : "auto"));
   f(Config::MAIN_OVERCLOCK_ENABLE, false);
   f(Config::MAIN_OVERCLOCK, 1.0f);
   f(Config::MAIN_VI_OVERCLOCK_ENABLE, false);
   f(Config::MAIN_MMU, false);
   f(Config::MAIN_FASTMEM, Config::MAIN_FASTMEM.GetDefaultValue());
+  f(Config::MAIN_RAM_OVERRIDE_ENABLE, false);
   // PowerPC NaN rules on every host: an input NaN is picked in PowerPC operand order and quieted,
   // and a NaN produced from non-NaNs (inf * 0, inf - inf, 0 / 0, frsqrte of -1) is the positive
   // default 0x7FF8000000000000. Host rules differ (x86-64 and ARM with FEAT_AFP make it negative,
   // ARM without it positive), and Project+ produces such a NaN when a match starts. The accurate
   // paths cost one never-taken branch per arithmetic op unless a NaN comes out.
   f(Config::MAIN_ACCURATE_NANS, true);
-  f(Config::MAIN_ACCURATE_FMADDS, Config::MAIN_ACCURATE_FMADDS.GetDefaultValue());
   f(Config::MAIN_FPRF, false);
   f(Config::MAIN_FLOAT_EXCEPTIONS, false);
   f(Config::MAIN_DIVIDE_BY_ZERO_EXCEPTIONS, false);
@@ -103,10 +95,78 @@ void ForEachUniversalSetting(F&& f)
   f(Config::MAIN_ACCURATE_CPU_CACHE, false);
   f(Config::MAIN_JIT_FOLLOW_BRANCH, Config::MAIN_JIT_FOLLOW_BRANCH.GetDefaultValue());
   f(Config::MAIN_SYNC_ON_SKIP_IDLE, Config::MAIN_SYNC_ON_SKIP_IDLE.GetDefaultValue());
+  f(Config::MAIN_DSP_HLE, true);
+  f(Config::MAIN_FAST_DISC_SPEED, false);
+  f(Config::MAIN_SKIP_IPL, true);
+  f(Config::SESSION_LOAD_IPL_DUMP, false);
+  // Graphics: EFB copies stay on the GPU, so RAM only ever gets a constant placeholder, never
+  // pixels; no CPU readbacks of GPU results; no graphics mods (they can skip copies).
+  f(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
+  f(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM, true);
+  f(Config::GFX_HACK_DISABLE_COPY_TO_VRAM, false);
+  f(Config::GFX_HACK_DEFER_EFB_COPIES, true);
+  f(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
+  f(Config::GFX_HACK_BBOX_ENABLE, false);
+  f(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES, false);
+  f(Config::GFX_PERF_QUERIES_ENABLE, false);
+  f(Config::GFX_MODS_ENABLE, false);
+  // Debugging and the JIT: each of these routes code through the interpreter or changes how the JIT
+  // analyses it, a different machine from the one the other player runs.
+  f(Config::MAIN_ENABLE_DEBUGGING, false);
+  for (const Config::Info<bool>* jit_off :
+       {&Config::MAIN_DEBUG_JIT_OFF, &Config::MAIN_DEBUG_JIT_LOAD_STORE_OFF,
+        &Config::MAIN_DEBUG_JIT_LOAD_STORE_LXZ_OFF, &Config::MAIN_DEBUG_JIT_LOAD_STORE_LWZ_OFF,
+        &Config::MAIN_DEBUG_JIT_LOAD_STORE_LBZX_OFF,
+        &Config::MAIN_DEBUG_JIT_LOAD_STORE_FLOATING_OFF,
+        &Config::MAIN_DEBUG_JIT_LOAD_STORE_PAIRED_OFF, &Config::MAIN_DEBUG_JIT_FLOATING_POINT_OFF,
+        &Config::MAIN_DEBUG_JIT_INTEGER_OFF, &Config::MAIN_DEBUG_JIT_PAIRED_OFF,
+        &Config::MAIN_DEBUG_JIT_SYSTEM_REGISTERS_OFF, &Config::MAIN_DEBUG_JIT_BRANCH_OFF,
+        &Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF, &Config::MAIN_DEBUG_JIT_ENABLE_PROFILING})
+  {
+    f(*jit_off, false);
+  }
+  // PauseOnPanic turns on the JIT's memory checks (jo.memcheck): an unresolved access then breaks
+  // into a DSI instead of reading 0 and going on, so this player's game would leave the other's.
+  f(Config::MAIN_PAUSE_ON_PANIC, false);
+  f(Config::MAIN_LOW_DCBZ_HACK, false);
+  f(Config::MAIN_PAGE_TABLE_FASTMEM, Config::MAIN_PAGE_TABLE_FASTMEM.GetDefaultValue());
+  f(Config::MAIN_FASTMEM_ARENA, Config::MAIN_FASTMEM_ARENA.GetDefaultValue());
+  f(Config::MAIN_LARGE_ENTRY_POINTS_MAP, Config::MAIN_LARGE_ENTRY_POINTS_MAP.GetDefaultValue());
+  f(Config::MAIN_OVERRIDE_BOOT_IOS, -1);
+  f(Config::MAIN_HSP_DEVICE, HSP::HSPDeviceType::None);
+  f(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED, false);
+  // No host USB peripherals or player-specific accessory configuration.
+  f(Config::MAIN_WII_KEYBOARD, false);
+  f(Config::MAIN_USB_PASSTHROUGH_DEVICES, std::string());
+  f(Config::MAIN_WII_WIILINK_ENABLE, false);
+  f(Config::MAIN_EMULATE_SKYLANDER_PORTAL, false);
+  f(Config::MAIN_EMULATE_INFINITY_BASE, false);
+  f(Config::MAIN_EMULATE_WII_SPEAK, false);
+  for (const auto& mic : Config::MAIN_EMULATE_LOGITECH_MIC)
+    f(mic, false);
+  // Only a verified launcher profile can insert a card, always read-only.
+  f(Config::MAIN_WII_SD_CARD, false);
+  f(Config::MAIN_ALLOW_SD_WRITES, false);
+  f(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
+}
+
+// Every setting an Orca session forces, whatever the game. ForcedConfigLoader applies these and
+// VerifyForcedSettings checks them, so the two lists can't drift apart.
+template <typename F>
+void ForEachUniversalSetting(F&& f)
+{
+  // CPU and timing. Each host uses its own JIT (JitArm64 on Mac, Jit64 on PC); both compute the
+  // same game (see ForEachCrossPlaySetting and Online.cpp CompatibilityKey).
+  // Dual core is in the compatibility key (thread=), so a dual core session never meets a single
+  // core one.
+  f(Config::MAIN_CPU_THREAD, SessionDualCore() != 0);
+  f(Config::MAIN_SYNC_GPU, SessionDualCore() == 2);
+  f(Config::MAIN_CPU_CORE, TestCpuCore().value_or(PowerPC::DefaultCPUCore()));
+  ForEachCrossPlaySetting(f, SessionDualCore() != 0);
+  f(Config::MAIN_ACCURATE_FMADDS, Config::MAIN_ACCURATE_FMADDS.GetDefaultValue());
   // Fused multiply-add changes float results. ARM64 always has it; on x86-64 it depends on the
   // host, so it is part of the lobby compatibility key.
   f(Config::SESSION_USE_FMA, cpu_info.bFMA);
-  f(Config::MAIN_RAM_OVERRIDE_ENABLE, false);
   // Switching to the YouGame app (to invite a friend) must not pause the match.
   f(Config::MAIN_PAUSE_ON_FOCUS_LOST, false);
   // Orca talks to YouGame only: no usage reports to Dolphin's analytics server.
@@ -117,34 +177,13 @@ void ForEachUniversalSetting(F&& f)
   // absolute time waits ~70 s for it to climb past 0, leaving Brawl's pads in PADReset. 2025-01-01
   // UTC.
   f(Config::MAIN_CUSTOM_RTC_VALUE, 1735689600u);
-  f(Config::MAIN_DSP_HLE, true);
-  f(Config::MAIN_FAST_DISC_SPEED, false);
-  f(Config::MAIN_SKIP_IPL, true);
-  f(Config::SESSION_LOAD_IPL_DUMP, false);
   f(Config::MAIN_ENABLE_CHEATS, false);
-  // No SD card unless the profile inserts one; a profile's card is a verified read-only image
-  // (writes would outlive a rollback and differ between players), never rebuilt from a folder.
-  f(Config::MAIN_WII_SD_CARD, false);
-  f(Config::MAIN_ALLOW_SD_WRITES, false);
-  f(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
-  f(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED, false);
-  // No USB keyboard and no real USB device handed to the guest. The session's device budget
-  // (IOS::HLE::SessionAllowsDevice) keeps the USB devices closed anyway; these keep a player's
-  // Dolphin.ini from asking for them.
-  f(Config::MAIN_WII_KEYBOARD, false);
-  f(Config::MAIN_USB_PASSTHROUGH_DEVICES, std::string());
   f(Config::MAIN_OVERRIDE_REGION_SETTINGS, true);
   // The console region a DOL boots as (the Project+ launcher). Dolphin otherwise takes it from the
   // host locale, so two machines could boot different regions and diverge from the first frame.
   // Orca's games are NTSC-U discs; a disc boot uses the disc's region and never reads this.
   f(Config::MAIN_FALLBACK_REGION, DiscIO::Region::NTSC_U);
   f(Config::MAIN_GC_LANGUAGE, 0);  // English; written into the session SRAM
-  f(Config::MAIN_WII_WIILINK_ENABLE, false);
-  f(Config::MAIN_EMULATE_SKYLANDER_PORTAL, false);
-  f(Config::MAIN_EMULATE_INFINITY_BASE, false);
-  f(Config::MAIN_EMULATE_WII_SPEAK, false);
-  for (const auto& mic : Config::MAIN_EMULATE_LOGITECH_MIC)
-    f(mic, false);
   // No memory cards or other EXI devices (netplay forces these too).
   for (const auto slot : {ExpansionInterface::Slot::A, ExpansionInterface::Slot::B,
                           ExpansionInterface::Slot::SP1})
@@ -176,12 +215,6 @@ void ForEachUniversalSetting(F&& f)
   for (int i = 0; i < 5; ++i)
     f(Config::GetInfoForWiimoteSource(i), WiimoteSource::None);
 
-  // Graphics: EFB copies stay on the GPU, so RAM only ever gets a constant placeholder, never
-  // pixels; no CPU readbacks of GPU results; no graphics mods (they can skip copies).
-  f(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
-  f(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM, true);
-  f(Config::GFX_HACK_DISABLE_COPY_TO_VRAM, false);
-  f(Config::GFX_HACK_DEFER_EFB_COPIES, true);
   // Latency: present each frame at its XFB copy instead of waiting for the VI field that would scan
   // it out (about 20 ms sooner), and after a rollback show the corrected frame. Host-side only:
   // ImmediateSwap is skipped on re-runs, the VI throttle it bypasses only sleeps, and SyncGPU does
@@ -200,11 +233,6 @@ void ForEachUniversalSetting(F&& f)
   // The JIT vertex loaders: the session's vertex bounds (VertexLoaderManager::IndexedReadsFit)
   // assume what they read, and the software loader reads a skipped vertex's position too.
   f(Config::GFX_VERTEX_LOADER_TYPE, VertexLoaderType::Native);
-  f(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
-  f(Config::GFX_HACK_BBOX_ENABLE, false);
-  f(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES, false);
-  f(Config::GFX_PERF_QUERIES_ENABLE, false);
-  f(Config::GFX_MODS_ENABLE, false);
   // Texture replacement, for Orca's own pack (the Online menu's labels, Data/Sys/Orca/Textures),
   // loaded alongside the player's own. It only changes what is drawn: the cache hashes RAM, and
   // nothing drawn reaches RAM. Prefetching stays the player's choice, since forcing it would load a
@@ -224,30 +252,6 @@ void ForEachUniversalSetting(F&& f)
   // Security: no GDB stub. It would serve the game's memory and registers to anyone who connects.
   f(Config::MAIN_GDB_PORT, -1);
   f(Config::MAIN_GDB_SOCKET, std::string());
-  // Debugging and the JIT: each of these routes code through the interpreter or changes how the JIT
-  // analyses it, a different machine from the one the other player runs.
-  f(Config::MAIN_ENABLE_DEBUGGING, false);
-  for (const Config::Info<bool>* jit_off :
-       {&Config::MAIN_DEBUG_JIT_OFF, &Config::MAIN_DEBUG_JIT_LOAD_STORE_OFF,
-        &Config::MAIN_DEBUG_JIT_LOAD_STORE_LXZ_OFF, &Config::MAIN_DEBUG_JIT_LOAD_STORE_LWZ_OFF,
-        &Config::MAIN_DEBUG_JIT_LOAD_STORE_LBZX_OFF,
-        &Config::MAIN_DEBUG_JIT_LOAD_STORE_FLOATING_OFF,
-        &Config::MAIN_DEBUG_JIT_LOAD_STORE_PAIRED_OFF, &Config::MAIN_DEBUG_JIT_FLOATING_POINT_OFF,
-        &Config::MAIN_DEBUG_JIT_INTEGER_OFF, &Config::MAIN_DEBUG_JIT_PAIRED_OFF,
-        &Config::MAIN_DEBUG_JIT_SYSTEM_REGISTERS_OFF, &Config::MAIN_DEBUG_JIT_BRANCH_OFF,
-        &Config::MAIN_DEBUG_JIT_REGISTER_CACHE_OFF, &Config::MAIN_DEBUG_JIT_ENABLE_PROFILING})
-  {
-    f(*jit_off, false);
-  }
-  // PauseOnPanic turns on the JIT's memory checks (jo.memcheck): an unresolved access then breaks
-  // into a DSI instead of reading 0 and going on, so this player's game would leave the other's.
-  f(Config::MAIN_PAUSE_ON_PANIC, false);
-  f(Config::MAIN_LOW_DCBZ_HACK, false);
-  f(Config::MAIN_PAGE_TABLE_FASTMEM, Config::MAIN_PAGE_TABLE_FASTMEM.GetDefaultValue());
-  f(Config::MAIN_FASTMEM_ARENA, Config::MAIN_FASTMEM_ARENA.GetDefaultValue());
-  f(Config::MAIN_LARGE_ENTRY_POINTS_MAP, Config::MAIN_LARGE_ENTRY_POINTS_MAP.GetDefaultValue());
-  f(Config::MAIN_OVERRIDE_BOOT_IOS, -1);
-  f(Config::MAIN_HSP_DEVICE, HSP::HSPDeviceType::None);
   // Pacing: full speed, Dolphin's throttle. A slower speed would stall the other player every
   // frame, and the rest interact with Orca's presentation pacing and rollback re-runs.
   f(Config::MAIN_EMULATION_SPEED, 1.0f);
@@ -349,6 +353,12 @@ std::string GetEnv(const char* name)
 bool SessionActive()
 {
   return Mod::LocalPackRequested() || EnvIs("ORCA_SESSION", "1");
+}
+
+void ApplyCrossPlaySettings(Config::Layer* layer, bool dual_core)
+{
+  ForEachCrossPlaySetting([layer](const auto& info, auto value) { layer->Set(info, value); },
+                          dual_core);
 }
 
 bool HarnessInputActive()
