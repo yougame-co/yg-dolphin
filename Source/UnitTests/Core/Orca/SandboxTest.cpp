@@ -32,14 +32,19 @@
 #include "Common/FileUtil.h"
 #include "Common/HttpRequest.h"
 #include "Common/IOFile.h"
+#include "Common/ScopeGuard.h"
 #include "Core/Orca/Bridge.h"
 #include "Core/Orca/Disc.h"
 #include "Core/Orca/PackJail.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Session/DirectLink.h"
+#include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/YouGameRoom.h"
 #include "Core/Orca/UX/ControllerSource.h"
+#include "Core/Rollback/OnlineMatch.h"
+#include "Core/System.h"
 #include "DolphinNoGUI/Embed.h"
+#include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/GCPadStatus.h"
 
 using namespace std::chrono_literals;
@@ -120,19 +125,19 @@ double NowMs()
 }
 
 // A controller snapshot push as the app writes it: port 1 holds `buttons` (wire mask) and its main
-// stick's X.
-std::string PadLine(int sequence, int buttons, int stick_x)
+// stick's X. The optional second port holds A and full left.
+std::string PadLine(int sequence, int buttons, int stick_x, bool second = false)
 {
   std::string ports;
   for (int port = 0; port < 4; ++port)
   {
-    const bool on = port == 0;
+    const bool on = port == 0 || (second && port == 1);
     ports += fmt::format(
         R"({}{{"adapterId":"s-gc","port":{},"seat":{},"connected":{},"type":{},"buttons":{},)"
         R"("axes":[{},128,128,128],"triggers":[0,0],"origin":[128,128,128,128,0,0],)"
         R"("calibrationRevision":0}})",
         port ? "," : "", port, port, on ? "true" : "false", on ? "\"wired\"" : "null",
-        on ? buttons : 0, on ? stick_x : 128);
+        port == 0 ? buttons : on ? 1 : 0, port == 0 ? stick_x : on ? 0 : 128);
   }
   const double t = NowMs();
   return fmt::format(
@@ -302,6 +307,50 @@ TEST_F(OrcaBridge, OnlyTheNewestControllerSnapshotOfAReadIsParsed)
   Bridge::Route({PadLine(9, 1, 128)});
   EXPECT_EQ(sequences, (std::vector<double>{7, 8, 9}));
   Bridge::ClearControllersHandler(token);
+}
+
+TEST_F(OrcaBridge, LocalVersusRecordsAdapterPortTwoWithoutAddingARoomSeat)
+{
+  using namespace Orca::UX;
+  using namespace Orca::Net;
+  const ScopedEnv native("ORCA_NO_LOCAL_INPUT", "1");
+  const ScopedEnv virtual_only("ORCA_VIRTUAL_PAD_ONLY", nullptr);
+  const bool gate = ControlReference::GetInputGate();
+  const Common::ScopeGuard restore([gate] {
+    StopControllerStream();
+    ControlReference::SetInputGate(gate);
+  });
+  StartControllerStreamFromStdio();
+  ControlReference::SetInputGate(true);
+  auto& system = Core::System::GetInstance();
+  const auto frame = [&system](bool versus, bool tail = false) {
+    std::vector<Orca::Events::PortInfo> ports;
+    const auto log = Rollback::OnlineMatch::PumpSoloSeatsForTest(
+        system, {}, 1, tail,
+        [](int seat) {
+          EXPECT_EQ(seat, 0);
+          return EncodePad(LocalPad(true).value_or(NeutralPad()));
+        }, &ports, versus);
+    EXPECT_EQ(ports.size(), 1u);
+    return log.front();
+  };
+  // Port 1 presses B and moves right. Only port 2 presses A and moves left.
+  Bridge::Route({PadLine(1, 2, 220, true)});
+  const auto pads = frame(true);
+  EXPECT_EQ(DecodePad(pads[0]).button, PAD_BUTTON_B);
+  EXPECT_EQ(DecodePad(pads[0]).stickX, 220);
+  EXPECT_TRUE(DecodePad(pads[1]).isConnected);
+  EXPECT_EQ(DecodePad(pads[1]).button, PAD_BUTTON_A);
+  EXPECT_EQ(DecodePad(pads[1]).stickX, 0);
+  EXPECT_EQ(pads[2], UNPLUGGED_PAD);
+  EXPECT_EQ(pads[3], UNPLUGGED_PAD);
+  EXPECT_EQ(frame(false)[1], UNPLUGGED_PAD);
+  EXPECT_EQ(frame(true, true)[1], UNPLUGGED_PAD);
+  ControlReference::SetInputGate(false);
+  EXPECT_EQ(frame(true)[1], Orca::Net::Pad{});
+  ControlReference::SetInputGate(true);
+  Bridge::Route({PadLine(2, 2, 220)});
+  EXPECT_EQ(frame(true)[1], UNPLUGGED_PAD);
 }
 
 TEST_F(OrcaBridge, SnapshotsReachTheControllerCache)

@@ -27,6 +27,7 @@
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/UX/Controllers.h"
+#include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/PadKeys.h"
 #include "Core/Orca/UX/TextEntry.h"
 #include "InputCommon/ControlReference/ControlReference.h"
@@ -759,6 +760,26 @@ std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame)
   GCPadStatus pad = choice->pad;
   pad.button &= static_cast<u16>(~hidden);
   return pad;
+}
+
+std::optional<GCPadStatus> SecondVersusPad(OrbCombo& combo)
+{
+  // A lone controller in any port can already be the lead. Require distinct adapter ports and
+  // check the lead still matches if a new report arrived between the two reads.
+  const auto lead = LastLocalDevice();
+  if (!lead || lead->source != PadSource::Adapter)
+    return std::nullopt;
+  double age_ms = 0;
+  const auto snapshot = LatestSnapshot(&age_ms);
+  if (!snapshot || !snapshot->owned)
+    return std::nullopt;
+  const auto pair = ChooseLocalPads(*snapshot, age_ms, 2);
+  if (!pair[0] || pair[0]->source != PadSource::Adapter || pair[0]->index != lead->index ||
+      !pair[1] || pair[1]->source != PadSource::Adapter)
+    return std::nullopt;
+  if (TextEntry::Capturing() || (!ControlReference::GetInputGate() && !InputCommon::VirtualPadOnly()))
+    return NeutralPad();
+  return FilterCoSeatPad(pair[1]->pad, combo, true, true);
 }
 
 std::optional<LocalDevice> LastLocalDevice()

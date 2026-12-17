@@ -1784,6 +1784,7 @@ bool NetPlayServer::StartGame()
   spac << m_settings.divide_by_zero_exceptions;
   spac << m_settings.fprf;
   spac << m_settings.accurate_nans;
+  spac << m_settings.accurate_fmadds;
   spac << m_settings.disable_icache;
   spac << m_settings.sync_on_skip_idle;
   spac << m_settings.sync_gpu;
