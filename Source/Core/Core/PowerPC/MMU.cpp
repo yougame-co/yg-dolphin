@@ -50,9 +50,15 @@
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/ProcessorInterface.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/PanicDiag.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 #include "VideoCommon/EFBInterface.h"
@@ -532,6 +538,33 @@ u32 MMU::Read_Opcode(u32 address)
 
 TryReadInstResult MMU::TryReadInstruction(u32 address)
 {
+  if (m_warm_reads)
+  {
+    // The entry word was checked before calling the JIT. The analyzer can follow a branch
+    // elsewhere, in which case discard the compile if we can't verify the same words.
+    const auto physical = InstructionBATTranslate(address);
+    if (!physical || (*physical & 3) != 0 || *physical >= 0x20000000 ||
+        !IsPhysicalRAMAddress(*physical))
+    {
+      m_warm_reads->m_valid = false;
+      return {};
+    }
+    const u32 word = m_memory.Read_U32(*physical);
+    const auto& cache = m_ppc_state.iCache;
+    if (HID0(m_ppc_state).ICE && !cache.m_disable_icache)
+    {
+      // Peek without Cache::Read, which changes PLRU even on a hit.
+      const auto& lookup =
+          (*physical & CACHE_EXRAM_BIT) ? cache.lookup_table_ex : cache.lookup_table;
+      const u32 line = (*physical & 0x0fffffff) >> 5;
+      const u8 way = lookup[line];
+      const u32 offset = (*physical >> 2) % CACHE_BLOCK_SIZE;
+      if (way != 0xff && Common::swap32(cache.data[line % CACHE_SETS][way][offset]) != word)
+        m_warm_reads->m_valid = false;
+    }
+    return {true, true, Orca::KeptInstruction(*physical, word), *physical};
+  }
+
   bool from_bat = true;
   if (m_ppc_state.msr.IR)
   {
@@ -557,6 +590,9 @@ TryReadInstResult MMU::TryReadInstruction(u32 address)
   {
     hex = m_ppc_state.iCache.ReadInstruction(m_memory, m_ppc_state, address);
   }
+  // Orca: game code a loader rewrote that the session keeps running as the game's own (Profile.h
+  // kept_code). Every core fetches through here: the JITs' compiles and the interpreters.
+  hex = Orca::KeptInstruction(address, hex);
   return TryReadInstResult{true, from_bat, hex, address};
 }
 
@@ -1199,6 +1235,12 @@ TranslateResult MMU::JitCache_TranslateAddress(u32 address)
   if (!m_ppc_state.msr.IR)
     return TranslateResult{address};
 
+  if (m_warm_reads)
+  {
+    const auto physical = InstructionBATTranslate(address);
+    return physical ? TranslateResult{true, *physical} : TranslateResult{};
+  }
+
   // TODO: We shouldn't use FLAG_OPCODE if the caller is the debugger.
   const auto tlb_addr = TranslateAddress<XCheckTLBFlag::Opcode>(address);
   if (!tlb_addr.Success())
@@ -1208,19 +1250,41 @@ TranslateResult MMU::JitCache_TranslateAddress(u32 address)
   return TranslateResult{from_bat, tlb_addr.address};
 }
 
+std::optional<u32> MMU::InstructionBATTranslate(u32 address) const
+{
+  if (!m_ppc_state.msr.IR)
+    return address;
+  bool wi = false;
+  if (!TranslateBatAddress(m_ibat_table, &address, &wi))
+    return std::nullopt;
+  return address;
+}
+
 void MMU::GenerateDSIException(u32 effective_address, bool write)
 {
   // DSI exceptions are only supported in MMU mode.
   if (!m_system.IsMMUMode())
   {
-    if (write)
+#ifdef ORCA_BRAWL_ONLINE
+    // Five that Brawl Online's own game code makes at every Wi-Fi character select.
+    if (Orca::BoMode::Enabled() &&
+        Orca::BoMode::KnownAccess(m_ppc_state.pc, effective_address, write))
+    {
+      return;
+    }
+#endif
+    // Orca: the first one also dumps the state behind it to stderr (Orca/PanicDiag.h).
+    Orca::PanicDiag::DumpOnce(m_system, effective_address, write);
+    // Orca: a game that does it every frame is reported once per instruction.
+    const bool first = Orca::PanicDiag::FirstAt(m_ppc_state.pc, write);
+    if (first && write)
     {
       PanicAlertFmtT(
           "Invalid write to {0:#010x}, PC = {1:#010x}.\n\nThe game probably would have crashed on "
           "real hardware. Enable MMU in advanced settings to accurately emulate game crashes.",
           effective_address, m_ppc_state.pc);
     }
-    else
+    else if (first)
     {
       PanicAlertFmtT(
           "Invalid read from {0:#010x}, PC = {1:#010x}.\n\nThe game probably would have crashed on "
@@ -2023,6 +2087,8 @@ void MMU::DBATUpdated()
 #endif
 
   // IsOptimizable*Address and dcbz depends on the BAT mapping, so we need a flush here.
+  if (Rollback::Diag::g_jit_code_log)
+    Rollback::Diag::JitCodeNote("DBAT update");
   m_system.GetJitInterface().ClearSafe();
 }
 
@@ -2039,6 +2105,8 @@ void MMU::IBATUpdated()
     UpdateFakeMMUBat(m_ibat_table, 0x40000000);
     UpdateFakeMMUBat(m_ibat_table, 0x70000000);
   }
+  if (Rollback::Diag::g_jit_code_log)
+    Rollback::Diag::JitCodeNote("IBAT update");
   m_system.GetJitInterface().ClearSafe();
 }
 

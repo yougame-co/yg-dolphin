@@ -1,0 +1,3 @@
+Public yougame-native v0.1.4 (https://github.com/yougame-co/yougame-native/releases/tag/v0.1.4, commit 7f05294fea80acdb6dfa02c4b96496d756a98df8; from YouGame v2 5f0027883c).
+Headers: yougame.h, yougame_net.h, yougame_start.h. online/: the public release unmodified (Orca keeps its own online/CMakeLists.txt and Externals/yougame/CMakeLists.txt).
+No local edits to vendored files. Public screen clean: safe for the orca-netplay source.
