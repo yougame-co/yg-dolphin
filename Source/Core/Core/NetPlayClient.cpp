@@ -306,6 +306,15 @@ bool NetPlayClient::Connect()
           _trans("The server and client's NetPlay versions are incompatible."));
       break;
     case ConnectionError::GameRunning:
+      // A join can race the host starting a game. Orca retries on the next driver pass with
+      // a deadline. The server already refused this peer, so don't wait for a disconnect reply.
+      if (Orca::Netplay::Active() && !m_dialog->IsHosting())
+      {
+        m_waiting_for_game_stop = true;
+        enet_peer_disconnect_now(m_server, 0);
+        m_server = nullptr;
+        return false;
+      }
       m_dialog->OnConnectionError(_trans("The game is currently running."));
       break;
     case ConnectionError::NameTooLong:

@@ -1342,6 +1342,7 @@ struct YouGameRoom::Impl
     // Its hello offered direct links (`dl`), and one is being built with it.
     bool direct = false;
     bool linked = false;
+    bool link_paused = false;
     std::optional<KeyframeInfo> keyframe;
     // The reason it gave for leaving (its "bye"), for this side's own report.
     std::string bye;
@@ -1356,6 +1357,8 @@ struct YouGameRoom::Impl
     std::chrono::milliseconds resume_backoff{500};
     Clock::time_point resume_handled_until{};
     std::string run;
+
+    bool RoomAway() const { return presence.away_since && !local_room_away; }
   };
   std::map<std::string, Peer> peers;
   Clock::time_point last_send{}, last_ping{}, last_hello{};
@@ -2347,6 +2350,7 @@ struct YouGameRoom::Impl
     o.me = me;
     if (options.netplay)
     {
+      o.fast_turn = true;
       // ENet's datagrams, not one input packet a frame: resends and save data come in bursts. A
       // mid-game join sends the whole state (about 50 MB for a Wii game) this way; at 1000 a second
       // (about 1 MB/s) half of a fast sender's datagrams were dropped here and a Wii join took a
@@ -2405,6 +2409,13 @@ struct YouGameRoom::Impl
     StartDirect();
     for (auto& [id, peer] : peers)
     {
+      // The room holds a dropped friend's seat for rejoin. Keep a live link through a room
+      // blip, but don't build new links to an absent peer or forward offers already queued.
+      if (options.netplay && peer.linked && peer.link_paused != peer.RoomAway())
+      {
+        peer.link_paused = peer.RoomAway();
+        direct->SetPeerAway(id, peer.link_paused);
+      }
       if (!peer.presence.away_since && peer.announced && peer.heard && peer.heard_us &&
           peer.direct && !peer.linked)
       {
@@ -2417,7 +2428,8 @@ struct YouGameRoom::Impl
     {
       for (auto& [to, d] : direct->TakeSignals())
       {
-        if (const auto p = peers.find(to); p != peers.end() && p->second.linked)
+        if (const auto p = peers.find(to);
+            p != peers.end() && p->second.linked && !p->second.link_paused)
           SendTo(to, d);
       }
     }
@@ -2755,6 +2767,7 @@ struct YouGameRoom::Impl
     if (peer.linked)
       direct->RemovePeer(id);
     peer.linked = false;
+    peer.link_paused = false;
   }
 
   void RoomNotice(const std::string& line)
@@ -5144,7 +5157,7 @@ struct YouGameRoom::Impl
       {
         // A peer marked away only because our own room socket is reconnecting is not gone: their relay datagrams
         // ride that socket too, so they go quiet with it. Only the room's word that they left counts.
-        if (peer.presence.away_since && peer.slot >= 0 && !peer.local_room_away)
+        if (peer.RoomAway() && peer.slot >= 0)
           away.insert(peer.slot);
       }
       std::lock_guard lock(mutex);
@@ -6901,7 +6914,8 @@ struct YouGameRoom::Impl
       // Direct-link signalling, only from a game player (its hello had our compatibility key) that
       // offered links, while links are on here. Its offer may arrive before this side linked it:
       // link it now.
-      if (!direct_started || !direct_on.value_or(false) || !peer.announced || !peer.direct)
+      if (!direct_started || !direct_on.value_or(false) || !peer.announced || !peer.direct ||
+          (options.netplay && peer.RoomAway()))
         return;
       if (!peer.linked)
       {

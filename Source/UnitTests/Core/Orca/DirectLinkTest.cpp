@@ -50,7 +50,7 @@ picojson::value Json(const char* text)
 }
 
 // Orcas in this process, each with its DirectLink, signalling through the test as the room carries
-// it (peer messages, in order). No STUN, no TURN: nothing leaves this machine. Loopback candidates
+// it (peer messages, in order). No STUN, only local TURN fixtures. Loopback candidates
 // too, in case the host's LAN addresses refuse a send to themselves.
 class Mesh
 {
@@ -91,6 +91,8 @@ public:
 
   Node& At(int i) { return m_nodes[static_cast<size_t>(i)]; }
 
+  bool hide_reflexive = false;
+
   // Signalling from each node to the others, and what each received.
   void Pump()
   {
@@ -98,6 +100,12 @@ public:
     {
       for (auto& [to, message] : from.link->TakeSignals())
       {
+        if (hide_reflexive && message.contains("c"))
+        {
+          std::erase_if(message.at("c").get<picojson::array>(), [](const picojson::value& c) {
+            return c.get<std::string>().find(" typ srflx") != std::string::npos;
+          });
+        }
         m_signals.push_back(message);
         for (Node& node : m_nodes)
         {
@@ -127,17 +135,28 @@ public:
   // How node `i` sees node `j`'s link.
   DirectStats Stats(int i, int j) { return At(i).link->Stats(At(j).id).value_or(DirectStats{}); }
   bool Up(int i, int j) { return Stats(i, j).kind != LinkKind::Relay; }
-  bool AllUp()
+  // A first packet can reach PublishStats before the worker reads the selected pair.
+  bool AllUp(std::optional<LinkKind> expected = std::nullopt)
   {
     for (size_t i = 0; i < m_nodes.size(); ++i)
     {
       for (size_t j = 0; j < m_nodes.size(); ++j)
       {
-        if (i != j && !Up(static_cast<int>(i), static_cast<int>(j)))
+        if (i == j)
+          continue;
+        const auto kind = Stats(static_cast<int>(i), static_cast<int>(j)).kind;
+        if (kind == LinkKind::Relay || (expected && kind != *expected))
           return false;
       }
     }
     return true;
+  }
+
+  bool RetriedWithTurn() const
+  {
+    return std::ranges::any_of(m_signals, [](const picojson::object& d) {
+      return d.contains("desc") && d.contains("t") && d.at("g").get<double>() == 2;
+    });
   }
 
   const std::vector<picojson::object>& Signals() const { return m_signals; }
@@ -711,22 +730,92 @@ TEST(OrcaDirectLink, ScheduledBlackoutDropsBothWaysWithoutDeliveringLater)
 
 extern "C" int OrcaTestTurnStart(const char* address);
 extern "C" void OrcaTestTurnStop();
-TEST(OrcaDirectLink, FourFriendsExerciseAllSixTurnPairs)
+namespace
+{
+struct LocalTurn
 {
   const int port = OrcaTestTurnStart("127.0.0.1");
-  ASSERT_GT(port, 0);
-  struct Cleanup
+  ~LocalTurn() { OrcaTestTurnStop(); }
+
+  void Configure(DirectOptions& options) const
   {
-    ~Cleanup() { OrcaTestTurnStop(); }
-  } cleanup;
-  Mesh mesh(4, [&](DirectOptions& options, int) {
-    options.force = "turn";
     options.ice.turn_host = "127.0.0.1";
     options.ice.turn_port = static_cast<u16>(port);
     options.ice.turn_user = "orca-fixture";
     options.ice.turn_pass = "orca-fixture-only";
+  }
+};
+}  // namespace
+
+TEST(OrcaDirectLink, UnansweredOfferTriesTurnThenPausesWhileAway)
+{
+  LocalTurn turn;
+  ASSERT_GT(turn.port, 0);
+  Mesh mesh(1, [&](DirectOptions& options, int) {
+    turn.Configure(options);
+    options.fast_turn = true;
   });
-  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.AllUp(); }, 20s));
+  auto& link = *mesh.At(0).link;
+  link.AddPeer("missing", 1);
+  const auto builds = [&] { return link.Stats("missing").value_or(DirectStats{}).builds; };
+  ASSERT_TRUE(mesh.WaitFor([&] { return builds() == 2 && mesh.RetriedWithTurn(); }, 4s));
+  EXPECT_EQ(link.Stats("missing")->reason, "no answer");
+
+  link.SetPeerAway("missing", true);
+  EXPECT_FALSE(mesh.WaitFor([&] { return builds() > 2; }, 5500ms));
+  link.SetPeerAway("missing", false);
+  EXPECT_TRUE(mesh.WaitFor([&] { return builds() > 2; }, 1s));
+}
+
+TEST(OrcaDirectLink, AnswerWithoutADatagramTriesTurnPromptly)
+{
+  LocalTurn turn;
+  ASSERT_GT(turn.port, 0);
+  Mesh mesh(2, [&](DirectOptions& options, int) {
+    turn.Configure(options);
+    options.fast_turn = true;
+    options.blocked = true;
+  });
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.Stats(1, 0).generation == 1; }));
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.Stats(1, 0).generation == 2; }, 4s));
+  EXPECT_TRUE(mesh.RetriedWithTurn());
+  for (int i = 0; i < 2; ++i)
+    mesh.At(i).link->Test("on");
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.AllUp(); }));
+  mesh.At(0).link->SetPeerAway(mesh.At(1).id, true);
+  mesh.At(0).link->Send("still here");
+  EXPECT_TRUE(mesh.WaitFor([&] { return Count(mesh.At(1).received, "still here") == 1; }));
+}
+
+TEST(OrcaDirectLink, NoDirectCandidatesConnectsThroughTurn)
+{
+  LocalTurn turn;
+  ASSERT_GT(turn.port, 0);
+  Mesh mesh(2, [&](DirectOptions& options, int) {
+    turn.Configure(options);
+    options.fast_turn = true;
+    // Hide host candidates. With no STUN server, only the retry can provide a path.
+    options.force = "srflx";
+  });
+  // The TURN allocation also exposes a mapped address. On loopback it would win over TURN.
+  mesh.hide_reflexive = true;
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.RetriedWithTurn(); }, 4s));
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.AllUp(LinkKind::Turn); }));
+  EXPECT_EQ(mesh.Stats(0, 1).kind, LinkKind::Turn);
+  EXPECT_EQ(mesh.Stats(1, 0).kind, LinkKind::Turn);
+  mesh.At(0).link->Send("through TURN");
+  EXPECT_TRUE(mesh.WaitFor([&] { return Count(mesh.At(1).received, "through TURN") == 1; }));
+}
+
+TEST(OrcaDirectLink, FourFriendsExerciseAllSixTurnPairs)
+{
+  LocalTurn turn;
+  ASSERT_GT(turn.port, 0);
+  Mesh mesh(4, [&](DirectOptions& options, int) {
+    options.force = "turn";
+    turn.Configure(options);
+  });
+  ASSERT_TRUE(mesh.WaitFor([&] { return mesh.AllUp(LinkKind::Turn); }, 20s));
   for (int from = 0; from < 4; ++from)
     for (int to = 0; to < 4; ++to)
       if (from != to)

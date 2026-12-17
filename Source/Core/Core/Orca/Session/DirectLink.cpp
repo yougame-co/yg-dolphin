@@ -80,6 +80,7 @@ constexpr auto KEEPALIVE_EVERY = 200ms;
 // on one LAN (OneLan). Backoff between failure rebuilds: 2, 4, 8 ... 30 s, reset after 30 s up.
 constexpr auto ANSWER_TIMEOUT = 5s;
 constexpr auto CONNECT_TIMEOUT = 10s;
+constexpr auto DIRECT_TRY = 2500ms;
 constexpr auto SILENT_LIMIT = 3s;
 constexpr auto RELAY_FRESH = 1s;
 constexpr auto UPGRADE_AFTER = 10s;
@@ -961,6 +962,8 @@ struct DirectLink::Impl
     int slot = -1;
     // This side has the lower connection id, so it offers.
     bool low = false;
+    bool away = false;
+    bool fast_turn = false;
     u16 generation = 0;
     std::shared_ptr<Link> link;
     DirectCrypto::Key my_half{};
@@ -1005,6 +1008,8 @@ struct DirectLink::Impl
     {
       Add,
       Remove,
+      Away,
+      Back,
       Signal,
       Ice,
       Test,
@@ -1417,6 +1422,13 @@ struct DirectLink::Impl
       relay_heard.erase(command.id);
       break;
     }
+    case Command::Kind::Away:
+    case Command::Kind::Back:
+    {
+      if (const auto it = peers.find(command.id); it != peers.end())
+        it->second.away = command.kind == Command::Kind::Away;
+      break;
+    }
     case Command::Kind::Signal:
     {
       const auto it = peers.find(command.id);
@@ -1804,6 +1816,8 @@ struct DirectLink::Impl
     const std::string turn_env = GetEnv("ORCA_DIRECT_TURN");
     const bool use_turn =
         turn_env != "0" && (turn_env == "1" || options.force == "turn" || peer.with_turn);
+    peer.fast_turn = options.fast_turn && !use_turn && turn_env != "0" && turn &&
+                     !ice.turn_user.empty();
     config.stun_server_host = stun && use_stun ? stun->c_str() : nullptr;
     config.stun_server_port = ice.stun_port;
     juice_turn_server_t turn_server{};
@@ -1882,6 +1896,9 @@ struct DirectLink::Impl
     d["desc"] = picojson::value(mine);
     Signal(peer, std::move(d));
     peer.last_trickle = Clock::now();
+    // Resolving servers or refreshing a ticket can itself take longer than the offer deadline.
+    if (peer.fast_turn)
+      peer.built_at = peer.last_trickle;
   }
 
   // A new link when the rules allow one now (`now` skips the backoff; tests).
@@ -1923,7 +1940,7 @@ struct DirectLink::Impl
     for (auto& [id, peer] : peers)
     {
       // Send candidates in batches.
-      if ((!peer.trickle.empty() || peer.trickle_done) && peer.link &&
+      if (!peer.away && (!peer.trickle.empty() || peer.trickle_done) && peer.link &&
           now - peer.last_trickle >= TRICKLE_EVERY)
       {
         picojson::object d;
@@ -2005,6 +2022,8 @@ struct DirectLink::Impl
       }
 
       // When to build anew.
+      if (peer.away)
+        continue;
       if (!peer.pending_build.empty())
       {
         // A copy: Build clears pending_build before it uses the reason.
@@ -2023,6 +2042,12 @@ struct DirectLink::Impl
       else if (state == JUICE_STATE_FAILED)
       {
         reason = "failed";
+      }
+      else if (peer.fast_turn && !peer.ever_up && now - peer.built_at >= DIRECT_TRY)
+      {
+        // One budget for the offer and connectivity checks. Even a selected ICE pair can
+        // fail to deliver a single authenticated datagram. Give TURN its usual longer window.
+        reason = peer.answered ? "no path" : "no answer";
       }
       else if (peer.low && !peer.answered && now - peer.built_at > ANSWER_TIMEOUT)
       {
@@ -2054,7 +2079,9 @@ struct DirectLink::Impl
       // A link that never came up retries with TURN (a strict NAT on either side). One that worked
       // and then failed or went quiet keeps its previous setup. An upgrade to the LAN goes without
       // TURN.
-      if ((reason == "failed" || reason == "no path") && !peer.ever_up && !peer.with_turn &&
+      if ((reason == "failed" || reason == "no path" ||
+           (reason == "no answer" && peer.fast_turn)) &&
+          !peer.ever_up && !peer.with_turn &&
           GetEnv("ORCA_DIRECT_TURN") != "0" && !options.ice.turn_user.empty())
       {
         peer.with_turn = true;
@@ -2152,6 +2179,12 @@ void DirectLink::RemovePeer(const std::string& id)
     m_impl->stats.erase(id);
   }
   m_impl->Post({Impl::Command::Kind::Remove, id, -1, {}, {}, {}});
+}
+
+void DirectLink::SetPeerAway(const std::string& id, bool away)
+{
+  const auto kind = away ? Impl::Command::Kind::Away : Impl::Command::Kind::Back;
+  m_impl->Post({kind, id, -1, {}, {}, {}});
 }
 
 void DirectLink::OnSignal(const std::string& id, const picojson::object& message)

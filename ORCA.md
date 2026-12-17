@@ -1100,6 +1100,9 @@ through it where a direct one takes about 1 ms.
   machines that share both a host subnet and a public address (`OneLan`). A shared /24 alone isn't
   one LAN: two homes on the same private range would otherwise tear down a working link. Failure
   rebuilds back off 2 s to 30 s. Each build is a new generation with fresh keys.
+  Dolphin netplay gives a direct attempt 2.5 s from signalling to the first authenticated datagram
+  when TURN is available. An ICE failure triggers fallback immediately. While the room marks a
+  friend away, netplay pauses negotiation and keeps any working link alive.
 - **Flood limit:** at most 300 packets a second per link after authentication (an honest Orca sends
   one a frame); the rest are dropped (their copy still comes through the relay).
 - **Switching off:** YouGame can turn links off for everyone with `"direct": false` in the ticket

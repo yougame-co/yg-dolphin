@@ -123,6 +123,7 @@ public:
 
   // Called from the GUI thread.
   bool IsConnected() const { return m_is_connected; }
+  bool IsWaitingForGameStop() const { return m_waiting_for_game_stop; }
   bool StartGame(const std::string& path);
   void InvokeStop();
   bool StopGame();
@@ -327,6 +328,7 @@ private:
   void OnGameDigestAbort();
 
   bool m_is_connected = false;
+  bool m_waiting_for_game_stop = false;
   ConnectionState m_connection_state = ConnectionState::Failure;
 
   PlayerId m_pid = 0;
