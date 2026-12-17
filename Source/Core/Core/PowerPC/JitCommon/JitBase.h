@@ -163,8 +163,7 @@ protected:
   bool m_fastmem_enabled = false;
   bool m_page_table_fastmem_enabled = false;
   bool m_accurate_cpu_cache_enabled = false;
-  // Orca: true in an Orca session (ORCA_SESSION=1), where JIT output must match on every host CPU,
-  // including in cases no setting covers.
+  // Both rollback and plain-disc NetPlay need the same ARM denormal and paired-load rules.
   bool m_orca_session = false;
   // Orca: inside CompileFromHook, and whether its block was dropped for want of code space.
   bool m_compiling_from_hook = false;

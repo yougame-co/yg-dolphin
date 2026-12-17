@@ -22,7 +22,6 @@
 
 #include <enet/enet.h>
 #include <fmt/format.h>
-#include <xxh3.h>
 
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
@@ -84,18 +83,6 @@ void Line(const std::string& text)
 {
   Embed::Out("orca netplay " + text);
   NOTICE_LOG_FMT(NETPLAY, "Orca netplay: {}", text);
-}
-
-// "np1:" and a hash of what has to match for two players to play: the NetPlay protocol's version
-// and the game's sync identifier. Dolphin checks both again on connect; this keeps mismatched
-// players out of each other's rooms.
-std::string CompatibilityKey(const UICommon::GameFile& game)
-{
-  const NetPlay::SyncIdentifier id = game.GetSyncIdentifier();
-  std::string text = fmt::format("{}|{}|{}|{}|{}|{}|", Common::GetNetplayDolphinVer(), id.game_id,
-                                 id.revision, id.disc_number, id.is_datel, id.dol_elf_size);
-  text.append(reinterpret_cast<const char*>(id.sync_hash.data()), id.sync_hash.size());
-  return fmt::format("np1:{:016x}", XXH3_64bits(text.data(), text.size()));
 }
 
 ENetSocket LoopbackSocket(ENetAddress* bound)
@@ -413,7 +400,13 @@ public:
   {
     Orca::Net::RoomOptions options;
     options.netplay = true;
-    options.compatibility = CompatibilityKey(*m_game);
+    options.compatibility = Orca::Netplay::CompatibilityKey(Common::GetScmRevGitStr(),
+                                                           m_game->GetSyncIdentifier());
+    if (options.compatibility.empty())
+    {
+      Embed::Out("error YG Dolphin needs a known source revision for netplay");
+      return false;
+    }
     std::string id = m_game->GetGameID();
     Common::ToLower(&id);
     options.mode = "np-" + id;
@@ -673,7 +666,7 @@ private:
     Config::SetCurrent(Config::NETPLAY_SAVEDATA_SYNC_ALL_WII, false);
     Config::SetCurrent(Config::NETPLAY_SYNC_CODES, true);
     Config::SetCurrent(Config::NETPLAY_RECORD_INPUTS, false);
-    Config::SetCurrent(Config::NETPLAY_STRICT_SETTINGS_SYNC, false);
+    Config::SetCurrent(Config::NETPLAY_STRICT_SETTINGS_SYNC, true);
     Config::SetCurrent(Config::NETPLAY_NETWORK_MODE, std::string("fixeddelay"));
     m_server = std::make_unique<NetPlay::NetPlayServer>(0, false, &m_ui,
                                                         NetPlay::NetTraversalConfig{});
