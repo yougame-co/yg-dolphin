@@ -52,6 +52,7 @@
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/Probe.h"
@@ -154,6 +155,7 @@ struct Match
   bool reopen_join = false;
   int local_seat = 0;
   std::vector<int> co_seats;
+  Orca::UX::OrbCombo versus_combo;
   // The frame the current boundary completes (-1 at the first boundary).
   int running = -1;
 
@@ -970,7 +972,7 @@ void StepUnseen(Match& match)
     ShowFresh(match, "its unseen frames ran out");
 }
 
-void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
+void RunSolo(Match& match, const std::function<Pad(int)>& local_pad, bool local_versus = false)
 {
   // The local pad is read every frame, even when the frame doesn't use it, so the app's stream and
   // the input stats see each frame.
@@ -1006,6 +1008,14 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
   {
     pads.fill(Orca::Net::UNPLUGGED_PAD);
     pads[match.local_seat] = FreshPad(match, pad, frame);
+    // A second local controller belongs in the recorded SI inputs only. Adding it to the
+    // room's ports would turn local Versus into With Friends and remove the game's CPUs.
+    if (local_versus && match.local_seat == 0 && match.co_seats.empty() && !match.fresh &&
+        !match.doubles)
+    {
+      if (const auto second = Orca::UX::SecondVersusPad(match.versus_combo))
+        pads[1] = Orca::Net::EncodePad(*second);
+    }
     for (const int seat : match.co_seats)
     {
       Pad co_pad = sample(seat);
@@ -4643,7 +4653,9 @@ std::optional<int> Boundary(Core::System& system,
       HostEvents(system, match);
     if (!match.session)
     {
-      RunSolo(match, local_pad);
+      const bool local_versus = Orca::UX::Game().Read().LastSeen().local_versus &&
+                                !QueueOrSearch() && RoomRulesMode() == Orca::Engine::Mode::None;
+      RunSolo(match, local_pad, local_versus);
       // A fresh start's tail and unseen hold run unthrottled: their frames aren't this machine's
       // frame rate.
       if (!InTail(match) && !Unseen(match))
@@ -5754,7 +5766,7 @@ std::vector<unsigned> TraceRoomReopenForTest(const std::vector<std::chrono::seco
 
 std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<int>& co_seats,
     int frames, bool fresh_tail, const std::function<Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports)
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus)
 {
   Match match;
   match.co_seats = co_seats;
@@ -5763,7 +5775,7 @@ std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<i
   if (fresh_tail)
     match.fresh.emplace();
   for (int frame = 0; frame < frames; ++frame)
-    RunSolo(match, sample);
+    RunSolo(match, sample, local_versus);
   if (ports)
     *ports = PortsAt(match, frames);
   return match.log;

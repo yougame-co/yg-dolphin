@@ -22,11 +22,16 @@
 // reading again.
 namespace Orca::UX
 {
+class OrbCombo;
+
 // The pad for this frame, or nullopt to fall back to Pad::GetStatus(0). CPU thread only.
 // Neutral while unfocused unless ORCA_VIRTUAL_PAD_ONLY=1. `for_frame` marks the read feeding the
 // input-age stats.
 std::optional<GCPadStatus> LocalPad(bool for_frame = false);
 std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame);
+
+// CPU thread, after the lead read. Only a distinct adapter port assigned to P2 in local Versus.
+std::optional<GCPadStatus> SecondVersusPad(OrbCombo& combo);
 // CPU thread: keep explicit assignment mode for the lifetime of a multi-seat match.
 void SetLocalPadCount(int n);
 
@@ -55,7 +60,7 @@ void StopControllerStream();
 std::optional<GCPadStatus> LatestPad();
 // The newest snapshot, every controller in it, ignoring window focus, and how long ago it came in
 // (`age_ms`, this machine's steady clock); null without one. For the activity lines
-// (Orca/Activity.h), never the game.
+// (Orca/Activity.h) and the gated second Versus pad.
 std::shared_ptr<const Snapshot> LatestSnapshot(double* age_ms);
 
 // Latency stats. The p50..max fields time each new adapter report from USB receipt in the helper

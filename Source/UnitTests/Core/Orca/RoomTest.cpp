@@ -9161,6 +9161,31 @@ TEST(OrcaRoom, InvalidOrPartialTeamsAreIgnoredForTheRoomOnce)
   }
 }
 
+TEST(OrcaRoom, NetplayTicketUsesListingPlayers)
+{
+  const auto check = [](const char* players, int expected, bool netplay = true) {
+    const ScopedEnv declared("ORCA_NETPLAY_PLAYERS", players);
+    for (const bool joining : {false, true})
+    {
+      auto options = TraceOptions(joining);
+      options.netplay = netplay;
+      const auto trace = TraceRoomForTest(options, {{RK::Tick, 0}});
+      ASSERT_EQ(trace.size(), 1u);
+      EXPECT_EQ(trace[0].ticket_players, expected);
+      EXPECT_EQ(trace[0].ticket_local_seats, 1);
+      EXPECT_EQ(trace[0].mirror.at("size").get<double>(), expected);
+    }
+  };
+  check("2", 2);
+  check("3", 3);
+  check("4", 4);
+  check(nullptr, 4);
+  check("1", 4);
+  check("5", 4);
+  check("2x", 4);
+  check("2", 4, false);
+}
+
 TEST(OrcaRoom, QueueDoublesTicketSeatsIncludeAnAddBeforeWelcome)
 {
   const ScopedEnv session("ORCA_SESSION", "1");
