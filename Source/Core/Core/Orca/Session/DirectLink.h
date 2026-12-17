@@ -91,6 +91,8 @@ struct DirectOptions
   // TURN credentials last 30 minutes, and a friend may arrive long after the room opened.
   std::chrono::steady_clock::time_point ice_minted = std::chrono::steady_clock::now();
   std::function<std::optional<IceConfig>()> fresh_ice;
+  // Dolphin netplay can move a large join state off the room relay as soon as TURN works.
+  bool fast_turn = false;
 
   // Test knobs (ORCA_DIRECT_*): use only relay candidates ("turn") or no host candidates ("srflx");
   // also offer loopback candidates (two Orcas on one machine); drop a percentage of sent datagrams;
@@ -145,6 +147,8 @@ public:
   void AddPeer(const std::string& id, int slot);
   // The player left or its connection was replaced: drop its link and unread packets.
   void RemovePeer(const std::string& id);
+  // A room hold pauses negotiation but leaves a working datagram path intact.
+  void SetPeerAway(const std::string& id, bool away);
   // A signalling message (`dl`, `dlc`, `dlr`) from a peer already added.
   void OnSignal(const std::string& id, const picojson::object& message);
   // Messages to send to peers through the room, as (to, message).

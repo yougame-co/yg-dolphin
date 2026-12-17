@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include "Common/CommonTypes.h"
 
@@ -25,6 +26,10 @@ bool Active();
 // ENet's MTU in netplay mode: every datagram fits one direct-link payload (DirectLink::MAX_PAYLOAD,
 // less the tag byte) and the relay's batches stay small.
 constexpr u32 ENET_MTU = 1100;
+
+// While the host is playing, hold new connections until it stops, even on a reused room seat.
+bool HoldForRejoin(bool has_proxy, std::string_view datagram);
+
 // ENet's reliable window for Orca netplay peers (NetPlayServer::ThreadFunc), from ORCA_JOIN_WINDOW in bytes; default
 // 1 MB, 0 leaves ENet's own 64 KB window. Over the internet (home PC to Azure, 33 ms, Wii state 14.6 MB) 1 MB took a
 // join from 12.3 s to 6.6 s and 4 MB bought nothing more. A 2 MB window on the relay (0.3.1005-1007) flooded it; the

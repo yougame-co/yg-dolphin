@@ -20,6 +20,7 @@ extern "C"
 {
 int OrcaTestTurnStart(const char* address);
 void OrcaTestTurnStop();
+int OrcaTestTurnChecks(const char* relay, const char* peer, int relay_first);
 int OrcaTestTurnStaleNonceReply(void* data, int size, void* reply, int capacity);
 }
 
@@ -169,4 +170,21 @@ TEST(OrcaTurnRetry, AllocateAfterChallengeUsesANewTransaction)
 TEST(OrcaTurnRetry, AllocateAfterStaleNonceUsesANewTransaction)
 {
   GatherThroughCache(true);
+}
+
+TEST(OrcaTurnRetry, PublicRelaySkipsPrivatePeersButKeepsDirectChecks)
+{
+  Common::SocketContext context;
+  for (bool relay_first : {false, true})
+  {
+    SCOPED_TRACE(relay_first);
+    for (const char* peer : {"10.1.2.3", "172.16.1.1", "172.31.255.1", "192.168.1.2",
+                             "100.64.0.1", "100.127.1.1", "127.0.0.1", "169.254.1.2", "224.0.0.1"})
+    {
+      EXPECT_EQ(OrcaTestTurnChecks("203.0.113.1", peer, relay_first), 0) << peer;
+    }
+    for (const char* peer : {"172.15.1.1", "172.32.1.1", "100.63.1.1", "100.128.1.1"})
+      EXPECT_EQ(OrcaTestTurnChecks("203.0.113.1", peer, relay_first), 1) << peer;
+    EXPECT_EQ(OrcaTestTurnChecks("127.0.0.1", "127.0.0.1", relay_first), 1);
+  }
 }

@@ -30,6 +30,27 @@ foreach(JUICE_PATCH_FILE conn_poll conn_thread conn_mux agent)
   file(READ "${upstream}" source)
   string(REPLACE "\r\n" "\n" source "${source}")
   if(JUICE_PATCH_FILE STREQUAL "agent")
+    # Cloudflare issues IPv4 relays and rejects CreatePermission for private destinations
+    # (https://developers.cloudflare.com/realtime/turn/faq/). Exclude just that pair, whether
+    # the relay or the remote candidate arrives first. Filtering the SDP would break LAN play.
+    juice_replace_once(source [=[int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // local may be NULL
+                             ice_candidate_t *remote) {]=]
+      [=[static bool non_public_ipv4(const addr_record_t *record) {
+	if (record->addr.ss_family != AF_INET)
+		return false;
+	const struct sockaddr_in *ip = (const struct sockaddr_in *)&record->addr;
+	const uint8_t *b = (const uint8_t *)&ip->sin_addr;
+	return addr_is_local((const struct sockaddr *)ip) || b[0] == 0 || b[0] >= 224 ||
+	       b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
+	       (b[0] == 192 && b[1] == 168) || (b[0] == 100 && (b[1] & 0xc0) == 64);
+}
+
+int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // local may be NULL
+                             ice_candidate_t *remote) {
+	if (local && local->type == ICE_CANDIDATE_TYPE_RELAYED &&
+	    non_public_ipv4(&remote->resolved) && !non_public_ipv4(&local->resolved))
+		return 0;
+]=])
     juice_replace_once(source [=[			// Resend request when possible
 			agent_arm_transmission(agent, entry, 0);
 

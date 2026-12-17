@@ -152,8 +152,7 @@ public:
   bool Ok() const { return m_ok; }
   // Joiner: where its NetPlayClient connects.
   u16 StandInPort() const { return m_standin_address.port; }
-  // Host: while its game runs, NetPlay turns new players away. A seat with no proxy yet has its
-  // datagrams held instead, and they go through once the game has stopped for them to join.
+  // Hold new connections (including returning players) until the host stops for the join.
   void HoldNewSeats(bool hold) { m_hold_new = hold; }
   // Host: the seats NetPlay sees, each with its loopback port and when a datagram last came from it.
   std::vector<std::tuple<int, u16, Clock::time_point>> Seats() const
@@ -189,7 +188,7 @@ private:
         out.dataLength = datagram.size();
         if (m_host)
         {
-          if (m_hold_new && !m_proxies.contains(from))
+          if (m_hold_new && Orca::Netplay::HoldForRejoin(m_proxies.contains(from), datagram))
           {
             if (m_held.size() < MAX_HELD)
               m_held.emplace_back(from, std::move(datagram));
@@ -708,6 +707,7 @@ private:
                                                         NetPlay::NetTraversalConfig{});
     if (!m_client->IsConnected())
     {
+      const bool running = m_client->IsWaitingForGameStop();
       m_client.reset();
       // A joiner tries again (Pass, until CONNECT_GRACE * 3): a host in a game takes a moment to
       // stop it for them.
@@ -721,7 +721,7 @@ private:
       }
       // The page hears at once why the join is waiting or failed (`join_waiting <why>`, then
       // `ended refused_<why>`), instead of nothing until the give-up.
-      const std::string code = why.find("currently running") != std::string::npos ? "running" :
+      const std::string code = running                                            ? "running" :
                                why.find("is full") != std::string::npos           ? "full" :
                                why.find("version") != std::string::npos           ? "version" :
                                why.find("Nickname") != std::string::npos          ? "name" :

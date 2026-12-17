@@ -7,9 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include <SFML/Network/Packet.hpp>
+#include <enet/enet.h>
 #include <zstd.h>
 
 #include "Common/FileUtil.h"
@@ -36,6 +38,22 @@ bool Active()
 {
   static const bool active = GetEnv("ORCA_NETPLAY") == "1" && !SessionActive();
   return active;
+}
+
+bool HoldForRejoin(bool has_proxy, std::string_view datagram)
+{
+  if (!has_proxy)
+    return true;
+
+  // The loopback proxy outlives its player. ENet sends CONNECT with the unassigned peer ID
+  // until the handshake completes. Keep forwarding established peers' input during the save.
+  enet_uint16 header;
+  if (datagram.size() < sizeof(header))
+    return false;
+  std::memcpy(&header, datagram.data(), sizeof(header));
+  const auto id = ENET_NET_TO_HOST_16(header) &
+                  ~(ENET_PROTOCOL_HEADER_FLAG_MASK | ENET_PROTOCOL_HEADER_SESSION_MASK);
+  return id == ENET_PROTOCOL_MAXIMUM_PEER_ID;
 }
 
 int JoinZstdLevel()
