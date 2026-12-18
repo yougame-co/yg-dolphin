@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <string_view>
 
 #include "Common/CommonTypes.h"
+#include "Common/Logging/Log.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
@@ -16,6 +18,16 @@
 #include "Core/HLE/HLE_OS.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#include "Core/Orca/BrawlOnline/ProtoHooks.h"
+#endif
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+#include "Core/Orca/BrawlOnline/HersHooks.h"
+#endif
+#include "Core/Omc/Hooks.h"
+#include "Core/Orca/Audio/Nw4rHooks.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -26,7 +38,7 @@ namespace HLE
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 23> os_patches{{
+constexpr auto os_patches = std::to_array<Hook>({
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -58,8 +70,53 @@ constexpr std::array<Hook, 23> os_patches{{
 
     {"GeckoCodehandler",             HLE_Misc::GeckoCodeHandlerICacheFlush, HookType::Start,   HookFlag::Fixed},
     {"GeckoHandlerReturnTrampoline", HLE_Misc::GeckoReturnTrampoline,       HookType::Replace, HookFlag::Fixed},
-    {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed} // apploader needs OSReport-like function
-}};
+    {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed}, // apploader needs OSReport-like function
+
+    // Orca rollback: once per game frame, at the address the game's profile names (Core/Rollback)
+    {"OrcaFrameBoundary",            HLE_Misc::OrcaFrameBoundary,           HookType::Start,   HookFlag::Fixed},
+#ifdef ORCA_BRAWL_ONLINE
+    {"BoProtoLoopTop",               Orca::BoProto::Hooks::LoopTop,          HookType::Replace, HookFlag::Fixed},
+    {"BoProtoStageCreate",           Orca::BoProto::Hooks::StageCreate,      HookType::Start,   HookFlag::Fixed},
+    {"BoProtoStageFile",             Orca::BoProto::Hooks::StageFile,        HookType::Start,   HookFlag::Fixed},
+    {"BoProtoPadThread",             Orca::BoProto::Hooks::PadThread,        HookType::Start,   HookFlag::Fixed},
+    {"BoProtoPacingElapsed",         Orca::BoProto::Hooks::PacingElapsed,    HookType::Start,   HookFlag::Fixed},
+    {"BoProtoPacingSteps",           Orca::BoProto::Hooks::PacingSteps,      HookType::Start,   HookFlag::Fixed},
+    // BO mode: Brawl's FRAME_END, in place of the one above (Core/Orca/BrawlOnline/BoMode.h)
+    {"BrawlOnlineFrameEnd",          Orca::BoMode::FrameEnd,                HookType::Replace, HookFlag::Fixed},
+#endif
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    // hers-full: the core's gameplay session's Brawl hooks, beside FRAME_END (BrawlOnline/HersHooks.h)
+    {"BoHersLoopTop",                Orca::BoMode::Hers::LoopTop,           HookType::Replace, HookFlag::Fixed},
+    {"BoHersLoopEnd",                Orca::BoMode::Hers::LoopEnd,           HookType::Replace, HookFlag::Fixed},
+    {"BoHersPadRead",                Orca::BoMode::Hers::PadRead,           HookType::Start,   HookFlag::Fixed},
+    {"BoHersPadThreadLoop",          Orca::BoMode::Hers::PadThreadLoop,     HookType::Start,   HookFlag::Fixed},
+    {"BoHersPacingElapsed",          Orca::BoMode::Hers::PacingElapsed,     HookType::Start,   HookFlag::Fixed},
+    {"BoHersPacingSteps",            Orca::BoMode::Hers::PacingSteps,       HookType::Start,   HookFlag::Fixed},
+    {"BoHersRngTrace",               Orca::BoMode::Hers::RngTrace,          HookType::Start,   HookFlag::Fixed},
+    {"BoHersWaveSoundAlloc",         Orca::BoMode::Hers::WaveSoundAlloc,    HookType::Replace, HookFlag::Fixed},
+    {"BoHersSeqSoundAlloc",          Orca::BoMode::Hers::SeqSoundAlloc,     HookType::Replace, HookFlag::Fixed},
+    {"BoHersStrmSoundAlloc",         Orca::BoMode::Hers::StrmSoundAlloc,    HookType::Replace, HookFlag::Fixed},
+    {"BoHersSoundAttach",            Orca::BoMode::Hers::SoundAttach,       HookType::Start,   HookFlag::Fixed},
+    {"BoHersSoundStop",              Orca::BoMode::Hers::SoundStop,         HookType::Replace, HookFlag::Fixed},
+    {"BoHersStageCreate",            Orca::BoMode::Hers::StageCreate,       HookType::Start,   HookFlag::Fixed},
+    {"BoHersStageFile",              Orca::BoMode::Hers::StageFile,         HookType::Start,   HookFlag::Fixed},
+#endif
+    // A contract match (Core/Omc/Hooks.h)
+    {"OmcLoopTop",                      Omc::Hooks::LoopTop,                         HookType::Replace, HookFlag::Fixed},
+    {"OmcPacingElapsed",                Omc::Hooks::PacingElapsed,                   HookType::Start,   HookFlag::Fixed},
+    {"OmcPacingSteps",                  Omc::Hooks::PacingSteps,                     HookType::Start,   HookFlag::Fixed},
+    {"OmcPadThread",                    Omc::Hooks::PadThread,                       HookType::Start,   HookFlag::Fixed},
+    {"OmcStageCreate",                  Omc::Hooks::StageCreate,                     HookType::Start,   HookFlag::Fixed},
+    {"OmcStageFile",                    Omc::Hooks::StageFile,                       HookType::Start,   HookFlag::Fixed},
+    {"OmcMatchSetup",                   Omc::Hooks::MatchSetup,                      HookType::Start,   HookFlag::Fixed},
+    {"OmcPlayOnline",                   Omc::Hooks::PlayOnline,                      HookType::Start,   HookFlag::Fixed},
+    // A region port binds these only after checking the game's entire audio.nw4r table.
+    {"Nw4rWave",                     Orca::Audio::Nw4rHooks::Wave,         HookType::Replace, HookFlag::Fixed},
+    {"Nw4rSequence",                 Orca::Audio::Nw4rHooks::Sequence,     HookType::Replace, HookFlag::Fixed},
+    {"Nw4rStream",                   Orca::Audio::Nw4rHooks::Stream,       HookType::Replace, HookFlag::Fixed},
+    {"Nw4rAttach",                   Orca::Audio::Nw4rHooks::Attach,       HookType::Start,   HookFlag::Fixed},
+    {"Nw4rStop",                     Orca::Audio::Nw4rHooks::Stop,         HookType::Replace, HookFlag::Fixed},
+});
 // clang-format on
 
 void Patch(Core::System& system, u32 addr, std::string_view func_name)
@@ -104,6 +161,60 @@ void PatchFixedFunctions(Core::System& system)
   // This has to always be installed even if cheats are not enabled because of the possibility of
   // loading a savestate where PC is inside the code handler while cheats are disabled.
   Patch(system, Gecko::HLE_TRAMPOLINE_ADDRESS, "GeckoHandlerReturnTrampoline");
+
+  const auto backend = Orca::GetOnlineBackend();
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: one hook at Brawl's FRAME_END runs Orca's frame boundary in a session and the Brawl
+  // Online core's game bridge otherwise. The profile's own hook is never installed beside it.
+  if (backend == Orca::OnlineBackend::Bo || backend == Orca::OnlineBackend::LegacyBo)
+  {
+    if (Orca::BoMode::HookFrameEnd())
+    {
+      Patch(system, Orca::BoMode::FRAME_END, Orca::BoMode::FRAME_END_HOOK);
+      if (backend == Orca::OnlineBackend::Bo)
+      {
+        Patch(system, Orca::BoProto::LOOP_TOP, "BoProtoLoopTop");
+        Patch(system, 0x809435F0, "BoProtoStageCreate");
+        Patch(system, 0x80949C20, "BoProtoStageFile");
+        Patch(system, 0x8002BA84, "BoProtoPadThread");
+        Patch(system, 0x800172D0, "BoProtoPacingElapsed");
+        Patch(system, 0x8001730C, "BoProtoPacingSteps");
+        return;
+      }
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+      for (const auto& hook : Orca::BoMode::Hers::HOOKS)
+        Patch(system, hook.address, hook.name);
+#endif
+    }
+    return;
+  }
+#endif
+  if (backend == Orca::OnlineBackend::Omc)
+  {
+    for (const auto& hook : Omc::Hooks::FIXED_HOOKS)
+      Patch(system, hook.address, hook.name);
+  }
+
+  // Orca rollback frame boundary, in a session whose profile names one, after checking the
+  // instruction there.
+  if (const Orca::Profile* profile = Orca::ActiveProfile(); profile && profile->frame_hook)
+  {
+    const u32 hook = *profile->frame_hook;
+    const u32 word = system.GetMemory().Read_U32(hook & 0x1FFFFFFF);
+    // A launcher profile's game isn't in RAM yet when its loader boots: install the hook now, and
+    // the boundary ignores every pass until the expected instruction is there (FrameHookLive).
+    if (!profile->frame_hook_word || word == *profile->frame_hook_word || profile->IsLauncher())
+    {
+      Patch(system, hook, "OrcaFrameBoundary");
+      NOTICE_LOG_FMT(ROLLBACK, "{}: frame boundary hook at {:08x}{}", profile->game_id, hook,
+                     word == profile->frame_hook_word ? "" : " (live once the game is loaded)");
+    }
+    else
+    {
+      ERROR_LOG_FMT(ROLLBACK, "{}: expected {:08x} at {:08x}, found {:08x}; no frame boundary hook",
+                    profile->game_id, *profile->frame_hook_word, hook, word);
+    }
+  }
 }
 
 void PatchFunctions(Core::System& system)
@@ -305,5 +416,21 @@ u32 UnpatchRange(Core::System& system, u32 start_addr, u32 end_addr)
   Host_JitCacheInvalidation();
 
   return count;
+}
+
+bool NeedsExactTime(u32 hook_index)
+{
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode's FRAME_END hook runs the frame boundary in a session.
+  if (hook_index < os_patches.size() &&
+      (std::string_view(os_patches[hook_index].name) == Orca::BoMode::FRAME_END_HOOK ||
+       std::string_view(os_patches[hook_index].name) == "BoProtoLoopTop"))
+  {
+    return true;
+  }
+#endif
+  return hook_index < os_patches.size() &&
+         (std::string_view(os_patches[hook_index].name) == "OrcaFrameBoundary" ||
+          std::string_view(os_patches[hook_index].name) == "OmcLoopTop");
 }
 }  // namespace HLE
