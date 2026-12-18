@@ -40,6 +40,7 @@
 #include "Core/Orca/Session/DirectLink.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RelayQueue.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Session/YouGameRoom.h"
@@ -5718,6 +5719,46 @@ ReplayArchive FriendsReplay(int first, int current, int friends = 0)
     frame.ports = ports;
   return replay;
 }
+}
+
+namespace Orca::Test
+{
+void CheckVersusDropIn(const std::vector<Net::Pads>& log, int keyframe);
+}
+
+TEST(OrcaRoom, LocalVersusRestoresP2WhenTheWaitingFriendLeaves)
+{
+  FriendsHeadlessCore core;
+  const ScopedEnv stdio("YOUGAME_STDIO", "1");
+  const ScopedEnv virtual_only("ORCA_VIRTUAL_PAD_ONLY", "1");
+  Orca::UX::StartControllerStreamFromStdio();
+  const Common::ScopeGuard cleanup([] { Orca::UX::StopControllerStream(); });
+  std::string buttons;
+  for (int i = 0; i < 17; ++i)
+    buttons += fmt::format(R"({}{{"value":{},"pressed":{}}})", i ? "," : "", i == 0 ? 1 : 0, i == 0);
+  for (const bool packing : {false, true})
+  {
+    SCOPED_TRACE(packing);
+    Orca::Bridge::Route({fmt::format(
+        R"(yg {{"push":{{"type":"controllers","snapshot":{{"schema":1,"session":"versus",)"
+        R"("sequence":{},"sentAt":1000,"receivedAt":0,"owned":false,"suspended":false,)"
+        R"("ports":[],"pads":[{{"mapping":"standard","index":0,"seat":0,"axes":[0,0,0,0],"buttons":[{}]}},)"
+        R"({{"mapping":"standard","index":1,"seat":1,"axes":[0,0,0,0],"buttons":[{}]}}]}}}}}})",
+        packing ? 2 : 1, buttons, buttons)});
+    auto store = MakeHttpKeyframeStore([](bool, std::string*, std::string*, std::string*) {
+      return false;
+    });
+    const auto [capture, log] = Rollback::OnlineMatch::PumpCanceledJoinForTest(
+        core.system, FriendsReplay(0, 302), packing,
+        [](int) { return EncodePad(Orca::UX::LocalPad(true).value_or(Orca::UX::NeutralPad())); },
+        std::move(store));
+    ASSERT_GE(log.size(), 2u);
+    EXPECT_EQ(log[0][1], UNPLUGGED_PAD);
+    EXPECT_EQ(DecodePad(log[1][1]).button, PAD_BUTTON_A);
+    ASSERT_EQ(capture, 2);
+    ASSERT_EQ(log.size(), 62u);
+    Orca::Test::CheckVersusDropIn(log, capture);
+  }
 }
 
 TEST_F(OrcaRoomRuntime, LaunchJoinHostGoneBeforeCapsEndsAtTheBoundary)

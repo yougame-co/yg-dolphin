@@ -7838,7 +7838,25 @@ void CoalesceToSeats(std::optional<Packet>* outgoing,
   }
   std::erase_if(*addressed, [&](const auto& entry) { return !packets.contains(entry.first); });
   for (const auto& [recipient, packet] : packets)
-    CoalescePacket(&(*addressed)[recipient], packet);
+  {
+    auto& pending = (*addressed)[recipient];
+    // A rollback can enqueue several chunks of a joiner's backlog before one relay flush.
+    // Keep the earliest full chunk (including its aligned co-seats) and the latest metadata.
+    // Otherwise every trip around the receive window can evict the same missing input.
+    if (pending && pending->pads.size() == MAX_PADS_IN_PACKET &&
+        pending->first_frame < packet.first_frame)
+    {
+      Packet next = packet;
+      next.first_frame = pending->first_frame;
+      next.pads = std::move(pending->pads);
+      next.co = std::move(pending->co);
+      CoalescePacket(&pending, next);
+    }
+    else
+    {
+      CoalescePacket(&pending, packet);
+    }
+  }
 }
 
 bool YouGameRoom::RoomRecovery() const
