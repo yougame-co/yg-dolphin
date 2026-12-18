@@ -324,6 +324,27 @@ void CPUManager::SetStepping(bool stepping)
   }
 }
 
+bool CPUManager::WaitForResume()
+{
+  std::unique_lock lock(m_state_change_lock);
+  if (IsStepping())
+  {
+    // SetStepping and PauseAndLock both wait for this acknowledgement. Keep the current
+    // instruction on the stack, including any setup messages already sent by the hook.
+    const bool active = m_state_cpu_thread_active;
+    m_state_cpu_thread_active = false;
+    m_state_cpu_idle_cvar.notify_all();
+    m_state_cpu_cvar.wait(lock, [this, &lock] {
+      if (m_state_paused_and_locked)
+        return false;
+      ExecutePendingJobs(lock);
+      return !m_state_paused_and_locked && (!IsStepping() || m_state_cpu_step_instruction);
+    });
+    m_state_cpu_thread_active = active;
+  }
+  return m_state != State::PowerDown;
+}
+
 void CPUManager::Break()
 {
   std::lock_guard state_lock(m_state_change_lock);
