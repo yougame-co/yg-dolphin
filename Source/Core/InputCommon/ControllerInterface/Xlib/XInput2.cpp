@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 
 #include "Common/Logging/Log.h"
+#include "InputCommon/Shortcuts.h"
 
 #include "Core/Host.h"
 
@@ -66,6 +67,23 @@ constexpr int XINPUT_MAJOR = 2, XINPUT_MINOR = 1;
 
 namespace ciface::XInput2
 {
+std::string GetShortcutKey(Display* display, KeyCode code)
+{
+  auto* keyboard = XkbGetKeyboard(display, XkbAllComponentsMask, XkbUseCoreKbd);
+  if (!keyboard)
+    return {};
+  std::string result;
+  if (keyboard->names && keyboard->names->keys && code <= keyboard->max_key_code)
+  {
+    std::string position(keyboard->names->keys[code].name, XkbKeyNameLength);
+    while (!position.empty() && (position.back() == ' ' || position.back() == '\0'))
+      position.pop_back();
+    result = InputCommon::Shortcuts::XkbPositionKey(position);
+  }
+  XkbFreeKeyboard(keyboard, XkbAllComponentsMask, True);
+  return result;
+}
+
 constexpr std::string_view SOURCE_NAME = "XInput2";
 
 class InputBackend final : public ciface::InputBackend
@@ -228,6 +246,7 @@ KeyboardMouse::KeyboardMouse(Window window, int opcode, int pointer, int keyboar
       AddInput(key_input = new Key(keycode_name, keycode, m_state.keyboard.data()));
     else
       key_input->AddKeyCode(keycode);
+    key_input->m_shortcut_key = GetShortcutKey(m_display, static_cast<KeyCode>(keycode));
   }
 
   // Add combined left/right modifiers with consistent naming across platforms.
@@ -268,28 +287,35 @@ KeyboardMouse::~KeyboardMouse()
 // Update the mouse cursor controls
 void KeyboardMouse::UpdateCursor(bool should_center_mouse)
 {
-  double root_x, root_y, win_x, win_y;
-  Window root, child;
+  double root_x = 0, root_y = 0, win_x = 0, win_y = 0;
+  Window root = 0, child = 0;
 
-  XWindowAttributes win_attribs;
-  XGetWindowAttributes(m_display, m_window, &win_attribs);
+  // Orca: a window that went away (the YouGame app's, embedded) answers an X error, which no longer
+  // ends the process: read nothing then, rather than freeing a mask that was never filled in.
+  XWindowAttributes win_attribs = {};
+  if (!XGetWindowAttributes(m_display, m_window, &win_attribs))
+    return;
   const auto win_width = std::max(win_attribs.width, 1);
   const auto win_height = std::max(win_attribs.height, 1);
 
   {
-    XIButtonState button_state;
-    XIModifierState mods;
-    XIGroupState group;
+    XIButtonState button_state = {};
+    XIModifierState mods = {};
+    XIGroupState group = {};
 
-    // Get the absolute position of the mouse pointer and the button state.
+    // Get the absolute position of the mouse pointer and the button state. Orca: zeroed above, so
+    // a failed query (an X error) leaves no mask to copy or free.
     XIQueryPointer(m_display, pointer_deviceid, m_window, &root, &child, &root_x, &root_y, &win_x,
                    &win_y, &button_state, &mods, &group);
 
     // X buttons are 1-indexed, so to get 32 button bits we need a larger type
     // for the shift.
     u64 buttons_zero_indexed = 0;
-    std::memcpy(&buttons_zero_indexed, button_state.mask,
-                std::min<size_t>(button_state.mask_len, sizeof(m_state.buttons)));
+    if (button_state.mask)
+    {
+      std::memcpy(&buttons_zero_indexed, button_state.mask,
+                  std::min<size_t>(button_state.mask_len, sizeof(m_state.buttons)));
+    }
     m_state.buttons = buttons_zero_indexed >> 1;
 
     free(button_state.mask);

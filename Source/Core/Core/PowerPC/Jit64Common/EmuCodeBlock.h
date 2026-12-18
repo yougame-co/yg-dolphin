@@ -98,6 +98,17 @@ public:
   void SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize, s32 offset,
                          BitSet32 registersInUse, int flags = 0);
 
+  static constexpr u32 GATHER_PIPE_ADDRESS = 0xcc008000;
+  enum class GatherPipeStore
+  {
+    None,
+    Direct,
+    Guarded,
+  };
+  void EmitGatherPipeWrite(int bits, Gen::X64Reg value, bool swap);
+  void WriteFloatToMemory(GatherPipeStore pipe, Gen::X64Reg addr, int bits, s32 offset,
+                          BitSet32 registers_in_use, int flags = 0);
+
   // applies to safe and unsafe WriteRegToReg
   bool WriteClobbersRegValue(int accessSize, bool swap);
 
@@ -132,6 +143,7 @@ public:
 
 protected:
   Jit64& m_jit;
+  bool m_fifo_burst = true;
   ConstantPool m_const_pool;
   FarCodeCache m_far_code;
 

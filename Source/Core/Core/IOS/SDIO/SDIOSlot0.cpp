@@ -12,6 +12,7 @@
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/PictureGap.h"
 #include "Common/SDCardUtil.h"
 
 #include "Core/CPUThreadConfigCallback.h"
@@ -20,6 +21,12 @@
 #include "Core/HW/Memmap.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/VersionInfo.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/CardOverlay.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Rollback/Cow.h"
 #include "Core/System.h"
 
 namespace IOS::HLE
@@ -54,7 +61,9 @@ void SDIOSlot0Device::RefreshConfig()
 void SDIOSlot0Device::DoState(PointerWrap& p)
 {
   Device::DoState(p);
-  if (p.IsReadMode())
+  // Orca: a rollback load keeps the session's card open rather than reopening it by path (the path
+  // is the verified image, and the file must not be swapped mid-session).
+  if (p.IsReadMode() && !(Orca::SessionActive() && m_card.IsOpen()))
   {
     OpenInternal();
   }
@@ -87,7 +96,35 @@ void SDIOSlot0Device::EventNotify()
 void SDIOSlot0Device::OpenInternal()
 {
   const std::string filename = File::GetUserPath(F_WIISDCARDIMAGE_IDX);
-  m_card.Open(filename, "r+b");
+  // Orca: a session without a card opens none (not the player's own); a session's card is a
+  // verified image it must never change (writes are refused), and a missing one is an error, not a
+  // reason to make a blank card.
+  if (Orca::SessionActive() && !Config::Get(Config::MAIN_WII_SD_CARD))
+    return;
+  // Orca: a card whose writes are off is opened read-only, in a session or not. A build that ships
+  // its card inside a signed app bundle (macOS) can only read it there, so "r+b" would fail, the
+  // blank-card fallback would fail too, and the guest would read from no file at all.
+  if (!Config::Get(Config::MAIN_ALLOW_SD_WRITES))
+  {
+    m_card.Open(filename, "rb");
+    if (!m_card)
+      ERROR_LOG_FMT(IOS_SD, "Orca: could not open the read-only SD card image {}", filename);
+#ifdef ORCA_BRAWL_ONLINE
+    m_overlay = Orca::BoMode::CardOverlayFor(filename, m_card);
+#endif
+    return;
+  }
+  m_overlay = nullptr;
+  // Orca: shared, because the YouGame link reads the same card on its own thread as the game starts
+  // (Omc::CardFingerprint). Windows opens a file for writing exclusively by default, so this open
+  // failed whenever that read was still going.
+  m_card.Open(filename, "r+b", File::SharedAccess::ReadWrite);
+  if (!m_card && File::Exists(filename))
+  {
+    // A card that is there but can't be opened is never replaced by a blank one.
+    ERROR_LOG_FMT(IOS_SD, "Could not open the SD Card image {}", filename);
+    return;
+  }
   if (!m_card)
   {
     WARN_LOG_FMT(IOS_SD, "Failed to open SD Card image, trying to create a new 128 MB image...");
@@ -285,17 +322,27 @@ s32 SDIOSlot0Device::ExecuteCommand(const Request& request, u32 buffer_in, u32 b
     const u32 size = req.bsize * req.blocks;
     const u64 address = GetAddressFromRequest(req.arg);
 
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Card);
     if (!m_card.Seek(address, File::SeekOrigin::Begin))
       ERROR_LOG_FMT(IOS_SD, "Seek failed");
 
-    if (m_card.ReadBytes(memory.GetPointerForRange(req.addr, size), size))
+    u8* const buffer = memory.GetPointerForRange(req.addr, size);
+    // Guest RAM, which the read() under fread fills without faulting.
+    Rollback::Cow::PrepareHostWrite(buffer, buffer ? size : 0);
+    if (m_card.ReadBytes(buffer, size))
     {
+      if (m_overlay)
+        m_overlay->Apply(address, {buffer, size});
       DEBUG_LOG_FMT(IOS_SD, "Outbuffer size {} got {}", rw_buffer_size, size);
     }
     else
     {
-      ERROR_LOG_FMT(IOS_SD, "Read Failed - error: {}, eof: {}", std::ferror(m_card.GetHandle()),
-                    std::feof(m_card.GetHandle()));
+      // No open card (its image could not be opened): report it, never ask a null FILE for errors.
+      if (!m_card.IsOpen())
+        ERROR_LOG_FMT(IOS_SD, "Read Failed - no SD card image is open");
+      else
+        ERROR_LOG_FMT(IOS_SD, "Read Failed - error: {}, eof: {}", std::ferror(m_card.GetHandle()),
+                      std::feof(m_card.GetHandle()));
       ret = RET_FAIL;
     }
   }
@@ -319,13 +366,17 @@ s32 SDIOSlot0Device::ExecuteCommand(const Request& request, u32 buffer_in, u32 b
       const u32 size = req.bsize * req.blocks;
       const u64 address = GetAddressFromRequest(req.arg);
 
+      const Common::PictureGap::Scope gap(Common::PictureGap::Work::Card);
       if (!m_card.Seek(address, File::SeekOrigin::Begin))
         ERROR_LOG_FMT(IOS_SD, "Seek failed");
 
       if (!m_card.WriteBytes(memory.GetPointerForRange(req.addr, size), size))
       {
-        ERROR_LOG_FMT(IOS_SD, "Write Failed - error: {}, eof: {}", std::ferror(m_card.GetHandle()),
-                      std::feof(m_card.GetHandle()));
+        if (!m_card.IsOpen())
+          ERROR_LOG_FMT(IOS_SD, "Write Failed - no SD card image is open");
+        else
+          ERROR_LOG_FMT(IOS_SD, "Write Failed - error: {}, eof: {}",
+                        std::ferror(m_card.GetHandle()), std::feof(m_card.GetHandle()));
         ret = RET_FAIL;
       }
     }
