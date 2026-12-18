@@ -1,0 +1,172 @@
+# Cross-play build for Linux x86-64: yg-dolphin/yg-dolphin (NoGUI) zip, the layout the YouGame app's
+# linux-x64 build unpacks. Modelled on omc-mac-build.yml and yg-dolphin's linux-x64-build.yml.
+# Started by hand only. No secrets, no game files.
+# flavour staging: YouGame's test site, STAGING flat-bundle key. flavour prod: the live site, PRODUCTION key.
+# source_ref: the commit to build (default: the dispatched ref), so a workflow change never moves the source.
+# bo_hers_full_live (default off, staging only): Brawl Online mode for Luis's hand test of hers-full on her
+# live servers (orca-lead, 12-12), as bo-track2-build's hers-full: -DORCA_BRAWL_ONLINE=ON
+# -DORCA_BO_SERVERS=hers-full -DORCA_BO_LIVE=ON (Tools/orca-package-linux.sh ORCA_BO_HERS_FULL_LIVE). Its own
+# artifact names (bo-hersfull-linux-*-<sha>) and no replay runtime zip: it is never a listing's build. It
+# reaches brawlonline.net only with the player's opt-in file, and never on an agent or test seat.
+name: omc-linux-build
+run-name: "omc-linux ${{ inputs.flavour }}${{ inputs.bo_hers_full_live && ' bo-hersfull' || '' }} source=${{ inputs.source_ref || github.sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Commit to build (full sha); empty = the dispatched ref"
+        required: false
+        default: ""
+      flavour:
+        description: "staging (test site, STAGING key) or prod (live site, PRODUCTION key)"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, prod]
+      bo_hers_full_live:
+        description: "Brawl Online hers-full with ORCA_BO_LIVE (her live servers, opt-in file only): staging only, Luis's hand test"
+        required: false
+        default: false
+        type: boolean
+  # A push only registers the workflow so it can be dispatched from a branch; the job is skipped.
+  push:
+    branches: [claude/omc-36e-maclinux-ci]
+    paths: ['.github/workflows/omc-linux-build.yml']
+concurrency:
+  group: omc-linux-${{ github.ref }}-${{ inputs.flavour }}-${{ inputs.source_ref }}${{ inputs.bo_hers_full_live && '-bohersfull' || '' }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04 # glibc 2.35: the oldest the package script supports
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the inputs
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          FLAVOUR: ${{ inputs.flavour }}
+          BO_HERS_FULL_LIVE: ${{ inputs.bo_hers_full_live }}
+        run: |
+          [ "$BO_HERS_FULL_LIVE" != true ] || [ "$FLAVOUR" = staging ] || { echo "bo_hers_full_live is staging only"; exit 1; }
+          [ -z "$SOURCE_REF" ] || [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "source_ref must be a full 40-hex sha"; exit 1; }
+          [[ "$FLAVOUR" == staging || "$FLAVOUR" == prod ]] || { echo "flavour must be staging or prod"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - name: Submodules (all but Qt and FFmpeg-bin)
+        run: |
+          for m in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
+            case "$m" in Externals/Qt|Externals/FFmpeg-bin) continue ;; esac
+            git submodule update --init --recursive --depth 1 -- "$m" || git submodule update --init --recursive -- "$m"
+          done
+          echo "SRC=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ninja-build pkg-config zip binutils ccache \
+            gcc-12 g++-12 libx11-dev libxi-dev libxext-dev libxrandr-dev libegl-dev libgl-dev \
+            libpulse-dev libasound2-dev libudev-dev libvulkan-dev
+      - name: Compiler cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ccache
+          key: omc-ccache-linux-${{ inputs.flavour }}${{ inputs.bo_hers_full_live && '-bohersfull' || '' }}-${{ env.SRC }}
+          restore-keys: |
+            omc-ccache-linux-${{ inputs.flavour }}${{ inputs.bo_hers_full_live && '-bohersfull' || '' }}-
+            omc-ccache-linux-${{ inputs.flavour }}-
+      - name: Build and package (${{ inputs.flavour }})
+        env:
+          FLAVOUR: ${{ inputs.flavour }}
+          CC: gcc-12
+          CXX: g++-12
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          ORCA_BUILD_JOBS: 4
+          # Brawl Online hers-full with ORCA_BO_LIVE (staging only; the script refuses it otherwise).
+          ORCA_BO_HERS_FULL_LIVE: ${{ inputs.bo_hers_full_live && '1' || '' }}
+          # staging: "1"; prod: empty, and unset below (the script then refuses the STAGING key).
+          ORCA_STAGING_BUILD: ${{ inputs.flavour == 'staging' && '1' || '' }}
+          # Public flat-bundle keys (the same pair as yg-dolphin's linux-x64-build.yml).
+          ORCA_BUNDLE_PUBLIC_KEY: ${{ inputs.flavour == 'prod' && '3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f' || '8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab' }}
+        run: |
+          [ -n "$ORCA_STAGING_BUILD" ] || unset ORCA_STAGING_BUILD
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          if [ "$FLAVOUR" = staging ]; then YG=ON; else YG=OFF; fi
+          # The package script reconfigures without YOUGAME_STAGING, so the cache keeps what is set here.
+          # Same switches as the script's own configure (it runs right after), plus YOUGAME_STAGING.
+          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DYOUGAME_STAGING=$YG -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_QT=OFF -DENABLE_NOGUI=ON -DORCA_BUILD_DISC_TOOLS=ON \
+            -DUSE_SYSTEM_LIBS=OFF -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF \
+            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF -DENABLE_VULKAN=ON \
+            -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF -DUSE_SANITIZERS=OFF \
+            -DORCA_BUNDLE_TRUST_TEST_KEY=OFF -DORCA_BUNDLE_PUBLIC_KEY="$ORCA_BUNDLE_PUBLIC_KEY" \
+            -DORCA_SIGNIN_PREVIEW=OFF -DORCA_BO_LIVE=OFF \
+            -DENABLE_ALSA=OFF -DENABLE_PULSEAUDIO=OFF -DENABLE_BLUEZ=OFF -DENABLE_EVDEV=OFF \
+            -DENABLE_HWDB=OFF -DCMAKE_DISABLE_FIND_PACKAGE_LIBUDEV=ON -DUSE_SYSTEM_ICONV=ON >/dev/null
+          Tools/orca-package-linux.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
+          grep -q "^YOUGAME_STAGING:BOOL=$YG\$" "$RUNNER_TEMP/build/CMakeCache.txt"
+          grep -q '^ORCA_BUNDLE_TRUST_TEST_KEY:BOOL=OFF$' "$RUNNER_TEMP/build/CMakeCache.txt"
+          ccache -s | head -8 || true
+          cd "$RUNNER_TEMP/out" && sha256sum *.zip | tee SHA256SUMS
+      # The app's replay build list (runtime/orca/<version>/, desktop-release-lead's layout): the same
+      # zip as orca-linux-x64.zip (yg-dolphin/yg-dolphin with SOURCE.txt and COPYING beside it), and the
+      # GPL source of exactly this build, orca-src-<commit10>.tar.gz (every submodule it builds from).
+      - name: Replay runtime zip and source tarball
+        if: ${{ !inputs.bo_hers_full_live }}
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/runtime"; mkdir -p "$R"
+          cp "$RUNNER_TEMP"/out/yg-dolphin-*-linux-x64*.zip "$R/orca-linux-x64.zip"
+          unzip -Z1 "$R/orca-linux-x64.zip" | grep -qx 'yg-dolphin/yg-dolphin'
+          unzip -Z1 "$R/orca-linux-x64.zip" | grep -qx 'yg-dolphin/SOURCE.txt'
+          unzip -Z1 "$R/orca-linux-x64.zip" | grep -qx 'yg-dolphin/COPYING'
+          C10="${SRC:0:10}"
+          # Matches orca-lead's mksource.sh, which the site accepts: no top-level folder (a --transform
+          # prefix also rewrote the symlink targets), and none of the submodules the NoGUI build never
+          # links (Qt, mGBA with its 1116 test ROMs, FFmpeg-bin, libadrenotools) nor a nested googletest.
+          SKIP="Externals/Qt Externals/mGBA/mgba Externals/FFmpeg-bin Externals/libadrenotools"
+          SKIP="$SKIP $(git submodule foreach --quiet --recursive 'echo "$displaypath"' | grep '/googletest$' | grep -v '^Externals/gtest' || true)"
+          RE="^($(echo $SKIP | sed 's/ /|/g'))/"
+          git ls-files -z --recurse-submodules | grep -zvE "$RE" |
+            tar --null -T - --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
+              -czf "$R/orca-src-$C10.tar.gz"
+          if tar tzf "$R/orca-src-$C10.tar.gz" | grep -qE '^Externals/(Qt|mGBA/mgba|FFmpeg-bin|libadrenotools)/'; then
+            echo "source tarball has a skipped submodule"; exit 1; fi
+          if tar tvzf "$R/orca-src-$C10.tar.gz" | grep -q -- "-> orca-src-"; then
+            echo "source tarball has a prefixed symlink target"; exit 1; fi
+          cd "$R" && sha256sum orca-linux-x64.zip "orca-src-$C10.tar.gz" | tee SHA256SUMS
+          ls -l "$R"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !inputs.bo_hers_full_live }}
+        with:
+          name: orca-runtime-linux-${{ inputs.flavour }}-${{ env.SRC }}
+          path: |
+            ${{ runner.temp }}/runtime/*
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.bo_hers_full_live && 'bo-hersfull-linux' || 'omc-linux' }}-${{ inputs.flavour }}-${{ env.SRC }}
+          path: |
+            ${{ runner.temp }}/out/*.zip
+            ${{ runner.temp }}/out/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+      # The symbols orca-package-linux.sh splits off the shipped binary (gnu-debuglink, same build id):
+      # a player's crash address only reads as a line with these. Kept longer than the zip, since a
+      # crash on a released build can come in weeks later.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.bo_hers_full_live && 'bo-hersfull-linux-debug' || 'omc-linux-debug' }}-${{ inputs.flavour }}-${{ env.SRC }}
+          path: ${{ runner.temp }}/out/*.debug
+          retention-days: 90
+          if-no-files-found: error
