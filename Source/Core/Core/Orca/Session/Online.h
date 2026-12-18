@@ -56,6 +56,7 @@ std::string RoomQueue();
 // A cup match whose ticket carries rules: it plays under the locked (casual) online rules.
 bool RoomCupRules();
 bool RoomDoubles();
+bool RoomMultiPeerDoubles();
 // Complete room team assignment; metadata only until frame-synchronized team rules ship.
 std::map<int, int> RoomTeams();
 // A room match is running and its result isn't in yet.
