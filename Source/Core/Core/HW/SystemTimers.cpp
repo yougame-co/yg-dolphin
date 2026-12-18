@@ -84,12 +84,17 @@ static int GetAudioDMACallbackPeriod(u32 cpu_core_clock, u32 aid_sample_rate_div
 
 void SystemTimersManager::AudioDMACallback(Core::System& system, u64 userdata, s64 cycles_late)
 {
-  system.GetDSP().UpdateAudioDMA();  // Push audio to speakers.
   auto& system_timers = system.GetSystemTimers();
   const int callback_period = GetAudioDMACallbackPeriod(
       system_timers.m_cpu_core_clock, system.GetAudioInterface().GetAIDSampleRateDivisor());
-  system.GetCoreTiming().ScheduleEvent(callback_period - cycles_late,
-                                       system_timers.m_event_type_audio_dma);
+  auto& core_timing = system.GetCoreTiming();
+#ifdef ORCA_BRAWL_ONLINE
+  // Keep the callback on time. A load holds the DMA without spending the re-run's pause.
+  const bool held = core_timing.IsRollbackLoadWait() && core_timing.RollbackAudioWaits();
+  if (!held && !core_timing.TakeRollbackAudioPause(callback_period))
+#endif
+    system.GetDSP().UpdateAudioDMA();  // Push audio to speakers.
+  core_timing.ScheduleEvent(callback_period - cycles_late, system_timers.m_event_type_audio_dma);
 }
 
 void SystemTimersManager::IPC_HLE_UpdateCallback(Core::System& system, u64 userdata,
