@@ -318,6 +318,8 @@ public:
   // A cup match whose ticket carries rules (CupSetWins): it plays under the locked online rules.
   bool CupRules() const;
   bool Doubles() const;
+  // More than two machines including this one. Co-seats share their lead's connection.
+  bool MultiPeerDoubles() const;
   // Complete seat-to-team assignment from the room, otherwise empty. No guest writes.
   std::map<int, int> Teams() const;
   // Friends policy before welcome, or a casual/ranked welcome with room.recovery:true.

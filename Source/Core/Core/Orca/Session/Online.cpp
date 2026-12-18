@@ -398,6 +398,12 @@ bool RoomDoubles()
   return room && room->Doubles();
 }
 
+bool RoomMultiPeerDoubles()
+{
+  const auto room = Room();
+  return room && room->MultiPeerDoubles();
+}
+
 std::map<int, int> RoomTeams()
 {
   const auto room = Room();

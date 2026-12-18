@@ -742,7 +742,12 @@ int LocalSeatCount();
 std::vector<Orca::Net::Pads> PumpSoloSeatsForTest(Core::System& system,
     const std::vector<int>& co_seats, int frames, bool fresh_tail,
     const std::function<Orca::Net::Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports);
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus = false, int keyframe = -1);
+// The next friend's capture offset in the returned solo log, or -1 if capture failed.
+std::pair<int, std::vector<Orca::Net::Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Orca::Net::Pad(int)>& sample,
+    std::unique_ptr<Orca::Net::KeyframeStore> store);
 Orca::Net::Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room);
 std::optional<Orca::Net::Pad> PumpSeenLocalPadForTest(int lead,
     const std::vector<int>& co_seats, const std::function<Orca::Net::Pad(int)>& sample);
