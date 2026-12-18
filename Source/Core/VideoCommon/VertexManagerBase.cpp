@@ -13,10 +13,15 @@
 #include "Common/EnumMap.h"
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
+#include "Common/PictureGap.h"
 #include "Common/SmallVector.h"
 
 #include "Core/DolphinAnalytics.h"
 #include "Core/HW/SystemTimers.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/Profile.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AbstractGfx.h"
@@ -901,6 +906,22 @@ void VertexManagerBase::UpdatePipelineObject()
   case ShaderCompilationMode::AsynchronousUberShaders:
   case ShaderCompilationMode::AsynchronousSkipRendering:
   {
+#ifdef ORCA_BRAWL_ONLINE
+    // Brawl's name tags are drawn once, into a texture: left out, they would stay blank until the
+    // game draws them again. Brawl Online's plugin marks them, so wait for those shaders, as her
+    // client does.
+    static const bool brawl_online = Orca::BoMode::Enabled();
+    if (g_ActiveConfig.iShaderCompilationMode == ShaderCompilationMode::AsynchronousSkipRendering &&
+        brawl_online &&
+        reinterpret_cast<const u32*>(&bpmem)[BPMEM_NO_SKIP_DRAWS] == NO_SKIP_DRAWS_ON)
+    {
+      m_current_pipeline_object = g_shader_cache->WaitForPipelineForUid(m_current_pipeline_config);
+      if (!m_current_pipeline_object)
+        m_pipeline_config_changed = true;
+      return;
+    }
+#endif
+
     // Can we background compile shaders? If so, get the pipeline asynchronously.
     auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config);
     if (res)
@@ -910,7 +931,34 @@ void VertexManagerBase::UpdatePipelineObject()
       return;
     }
 
-    if (g_ActiveConfig.iShaderCompilationMode == ShaderCompilationMode::AsynchronousUberShaders)
+    // Orca: in a session, never compile a missing ubershader here on the emulation thread; with
+    // D3D's FXC that freezes the game for seconds. Skip the draw instead, as in
+    // AsynchronousSkipRendering, until a pipeline is ready. This is safe for determinism because
+    // nothing drawn reaches RAM in a session. BO mode too: a stock Brawl Online client skips
+    // such draws by default (its AsynchronousSkipRendering). See ORCA.md, "Match start".
+    static const bool session = Orca::PreparesMatchShaders();
+    if (g_ActiveConfig.iShaderCompilationMode == ShaderCompilationMode::AsynchronousUberShaders &&
+        session)
+    {
+      if (const auto uber =
+              g_shader_cache->GetUberPipelineForUidIfReady(m_current_uber_pipeline_config))
+      {
+        m_current_pipeline_object = *uber;
+      }
+      else
+      {
+        m_pipeline_config_changed = true;
+        static bool said = false;
+        if (!said)
+        {
+          said = true;
+          NOTICE_LOG_FMT(VIDEO, "Orca: skipping draws whose ubershader is still compiling in the "
+                                "background, until it or the specialized pipeline is ready");
+        }
+      }
+    }
+    else if (g_ActiveConfig.iShaderCompilationMode ==
+             ShaderCompilationMode::AsynchronousUberShaders)
     {
       // Specialized shaders not ready, use the ubershaders.
       m_current_pipeline_object =
@@ -1060,6 +1108,7 @@ void VertexManagerBase::RenderDrawCall(
     std::span<u8> custom_pixel_shader_uniforms, PrimitiveType primitive_type,
     const AbstractPipeline* current_pipeline)
 {
+  const Common::PictureGap::Scope gap(Common::PictureGap::Work::Draw);
   // Now we can upload uniforms, as nothing else will override them.
   geometry_shader_manager.SetConstants(primitive_type);
   pixel_shader_manager.SetConstants();

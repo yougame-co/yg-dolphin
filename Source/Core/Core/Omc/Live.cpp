@@ -1,0 +1,3021 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// A match against another build, through libomc's session (omc/session.h). Everything here runs on
+// the CPU thread. The other build may be any: what comes from it is checked before the game gets it.
+
+#include "Core/Omc/Match.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <map>
+#include <mutex>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <fmt/format.h>
+#include <picojson.h>
+
+#include "Common/FileUtil.h"
+#include "Common/HttpRequest.h"
+#include "Common/IOFile.h"
+#include "Common/Logging/Log.h"
+#include "Common/Version.h"
+#include "Core/Config/GraphicsSettings.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/HW/CPU.h"
+#include "Core/Omc/Arrivals.h"
+#include "Core/Omc/PadSampler.h"
+#include "Core/Omc/CardFingerprint.h"
+#include "Core/Omc/Guest.h"
+#include "Core/Omc/JoinPanel.h"
+#include "Core/Omc/LeftText.h"
+#include "Core/Omc/LoadWait.h"
+#include "Core/Omc/LocalPad.h"
+#include "Core/Omc/Picks.h"
+#include "Core/Omc/QueueRules.h"
+#include "Core/Omc/Records.h"
+#include "Core/Omc/SecondSeat.h"
+#include "Core/Omc/SelectExit.h"
+#include "Core/Omc/Signing.h"
+#include "Core/Omc/TimeTrim.h"
+#include "Core/Omc/VirtualLink.h"
+#include "Core/Omc/YouGameMatch.h"
+#include "Core/Orca/Audio/Nw4rHooks.h"
+#include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Engine/Module.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
+#include "Core/Orca/Mod.h"
+#include "Core/Orca/Perf.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/Session/Online.h"
+#include "Core/Orca/UX/Overlay.h"
+#include "Core/Orca/UX/Probe.h"
+#include "Core/Orca/UX/TextEntry.h"
+#include "Core/Orca/Status.h"
+#include "Core/Rollback/Diag.h"
+#include "Core/Rollback/OnlineMatch.h"
+#include "Core/Rollback/RerunHide.h"
+#include "Core/Rollback/SessionPort.h"
+#include "Core/System.h"
+#include "Core/WiiRoot.h"
+#include "omc/session.h"
+#include "omc/udp.h"
+#include "InputCommon/GCPadStatus.h"
+#include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/PerformanceMetrics.h"
+#include "VideoCommon/VideoBackendBase.h"
+
+namespace Omc
+{
+namespace
+{
+// CPU thread only. These host measurements never feed the virtual clock or the game.
+// Time from the ready barrier to the result, excluding boot, menus and the virtual linger.
+struct VirtualStats
+{
+  using Timer = std::chrono::steady_clock;
+  Timer::time_point start{}, pass_start{};
+  Timer::duration exchange{}, first_passes{}, reruns{};
+  std::clock_t cpu_start{};
+  DT sleep_start{};
+  u64 updates = 0;
+  u64 forward = 0;
+  u64 limited = 0;
+
+  void Begin(Core::System& system)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "omc: virtual settings: speed={} video={} vsync={} audio={}",
+                   Config::Get(Config::MAIN_EMULATION_SPEED), g_video_backend->GetConfigName(),
+                   Config::Get(Config::GFX_VSYNC), Config::Get(Config::MAIN_AUDIO_BACKEND));
+    start = Timer::now();
+    cpu_start = std::clock();
+    sleep_start = system.GetPerfMetrics().GetThrottleSleep();
+  }
+
+  void EndPass(bool rerun)
+  {
+    const auto elapsed = Timer::now() - pass_start;
+    if (rerun)
+    {
+      reruns += elapsed;
+      return;
+    }
+    first_passes += elapsed;
+    ++forward;
+    if (!Core::GetIsThrottlerTempDisabled())
+      ++limited;
+  }
+
+  void Log(u64 rerun_frames) const
+  {
+    if (!forward)
+      return;
+    const auto seconds = [](auto d) { return std::chrono::duration<double>(d).count(); };
+    const double wall = seconds(Timer::now() - start);
+    const double cpu = static_cast<double>(std::clock() - cpu_start) / CLOCKS_PER_SEC;
+    const auto sleep = Core::System::GetInstance().GetPerfMetrics().GetThrottleSleep() - sleep_start;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "omc: virtual timing: {:.3f}s wall, {:.3f}s CPU ({:.1f}%), {} forward ({:.3f}s), "
+                   "{} reruns ({:.3f}s), {:.2f} emulated fps, {} updates, {:.3f} ms exchange/forward, "
+                   "{:.3f} ms throttle sleep total, {} forward without throttle override",
+                   wall, cpu, 100 * cpu / wall, forward, seconds(first_passes), rerun_frames,
+                   seconds(reruns), (forward + rerun_frames) / wall, updates,
+                   1000 * seconds(exchange) / forward, 1000 * seconds(sleep), limited);
+  }
+};
+
+constexpr u32 FRAME_US = 16683;
+constexpr u32 PACKET_WAIT_US = 2000;
+constexpr u64 LINGER_US = 1'000'000;
+// The waiting line's message type (VideoCommon/OrcaOSD.h in Brawl Online builds).
+#ifdef ORCA_BRAWL_ONLINE
+constexpr OSD::MessageType WAITING_MESSAGE = OSD::ORCA_JOIN;
+#else
+constexpr OSD::MessageType WAITING_MESSAGE = OSD::MessageType::OrcaJoin;
+#endif
+constexpr u64 WAITING_US = 5'000'000, WAITING_AFTER_US = 500'000;
+// Holding for the other player's binding pick: this long with no pick of theirs, live or binding,
+// and the match is given up (S32f: a stuck select ends with a line, never silence).
+constexpr u64 PICKS_QUIET_US = 120'000'000;
+constexpr u32 ALONE_FRAMES = 120;
+// Project+'s overtime: a game level when the clock runs out gets 10 s more, again each time it is
+// still level. Two seats that never touch each other stay level for ever, so after this many in a
+// row with no stock or damage changing the match ends as a draw (18 x 10 s: 3 minutes of overtime).
+constexpr std::size_t OVERTIME_LIMIT = 18;
+constexpr u32 MEET_US = 30'000'000;  // for a player YouGame found, who is there now or never
+constexpr int MAX_PACKETS = 200;  // read at once
+constexpr u8 MAX_PREDICTION = 7;
+constexpr const char* MODE = OMC_BPP0_1V1;
+constexpr int MESSAGE_MS = 8000;
+
+using Cause = QueueRules::Cause;
+using FollowUp = QueueRules::FollowUp;
+
+// For the log: which panel answer ended a session.
+constexpr const char* ChoiceName(JoinPanel::Choice choice)
+{
+  using enum JoinPanel::Choice;
+  switch (choice)
+  {
+  case Find:
+    return "Find a match";
+  case Host:
+    return "Host";
+  case Join:
+    return "Join";
+  case SignOut:
+    return "Sign out";
+  case Cancel:
+    return "Cancel";
+  case Retry:
+    return "Try again";
+  case Leave:
+    return "Leave";
+  case Lobby:
+    return "Back to lobby";
+  default:
+    return "other";
+  }
+}
+
+template <auto Free>
+struct Deleter
+{
+  template <typename T>
+  void operator()(T* p) const
+  {
+    Free(p);
+  }
+};
+
+using UdpPtr = std::unique_ptr<omc_udp, Deleter<omc_udp_free>>;
+using RecordPtr = std::unique_ptr<omc_record, Deleter<omc_record_free>>;
+
+class Live final : public Match
+{
+public:
+  bool HasMenu() const override { return m_menu; }
+  bool Offline() const override { return !m_session; }
+  void FindFromMenu() override
+  {
+    if (!m_menu)
+      return;
+    m_find_menu = true;
+    m_casual_select = true;
+  }
+
+  // Started with no OMC_* variable: a build that declares the shared pool (YouGame::ArmedByBuild).
+  static bool Armed()
+  {
+    return EnvVar("OMC_MENU").empty() && EnvVar("OMC_JOIN").empty() && EnvVar("OMC_HOST").empty() &&
+           EnvVar("OMC_SECRET").empty();
+  }
+
+  // The sampler's thread reads members declared after it: stop it first.
+  ~Live() override { m_sampler.Stop(); }
+
+  Live()
+      : m_menu(!VirtualLink::Enabled() && (!EnvVar("OMC_MENU").empty() || Armed())),
+        m_out(EnvVar("OMC_OUT"))
+  {
+    // A virtual pair is local and unsigned. Never start a finder or open a real socket for it.
+    if (VirtualLink::Enabled())
+    {
+      if (EnvVar("OMC_RECORD").empty() || !EnvVar("OMC_MENU").empty() ||
+          !EnvVar("OMC_SECRET").empty() || EnvVar("OMC_HOST").empty() == EnvVar("OMC_JOIN").empty())
+      {
+        Fail("YG_VCLOCK needs a recorded host/join pair");
+        return;
+      }
+    }
+    else
+    {
+      YouGame::Start();
+      m_pool = YouGame::HostedPool();
+      YouGame::PrepareSeat();
+    }
+    const bool matchmade = !m_menu && !EnvVar("OMC_SECRET").empty();
+    // Armed by the build (no OMC_* variable): the game starts as it always does, the menu one press
+    // away (Escape, or Z and Start) and named on the game's own Online page (OnlineMenu.cpp).
+    if (m_menu && Armed())
+    {
+      JoinPanel::Arm();
+      NOTICE_LOG_FMT(ROLLBACK, "omc: online menu armed, closed until Escape or Z and Start");
+    }
+    else if (m_menu)
+      JoinPanel::Ask();
+    else if (const char* error =
+                 matchmade ? Open("", EnvVar("OMC_MACHINE") == "0", true) :
+                             Open(EnvVar("OMC_JOIN"), EnvVar("OMC_JOIN").empty()))
+    {
+      Fail(error);
+      return;
+    }
+    // Both sides must have the same gameplay files. Reading the card takes a few seconds.
+    m_reading = std::async(std::launch::async, [this] { return OwnFingerprint(); });
+  }
+
+private:
+  static u32 Number(const char* name, u32 otherwise)
+  {
+    const std::string value = EnvVar(name);
+    return value.empty() ? otherwise : static_cast<u32>(std::strtoul(value.c_str(), nullptr, 10));
+  }
+
+  // Every match signs its result: as the player its launcher handed it (omc-client, whose ticket names
+  // that player), else as the player YouGame names, else as this computer's guest.
+  void Sign()
+  {
+    if (!m_me)
+    {
+      int handed = 1;
+      m_me = Signing::Handed(OMC_BPP0_PROFILE, &handed);
+      if (m_me)
+        NOTICE_LOG_FMT(ROLLBACK, "omc: this match's result is signed as the player omc-client handed");
+      else if (handed < 0)
+        WARN_LOG_FMT(ROLLBACK, "omc: the seat omc-client handed doesn't check; not using it");
+    }
+    if (!m_me)
+      m_me = YouGame::MatchSeat();
+    if (!m_me)
+    {
+      const auto key = Signing::GuestKey(File::GetUserPath(D_USER_IDX) + "Omc/guest.key");
+      m_me = key ? Signing::Guest(*key, OMC_BPP0_PROFILE, static_cast<u64>(std::time(nullptr))) :
+                   nullptr;
+      if (m_me)
+        NOTICE_LOG_FMT(ROLLBACK, "omc: this match's result is signed as a guest");
+      else
+        WARN_LOG_FMT(ROLLBACK, "omc: no key here to sign this match's result");
+    }
+    // A matchmade match carries the matchmaker's signed ticket, so its receipt names who matched it.
+    if (m_me && m_me->ticket_len == 0)
+    {
+      const std::vector<u8> ticket = SessionTicket();
+      if (!ticket.empty())
+      {
+        if (auto with = Signing::WithTicket(*m_me, ticket))
+        {
+          m_me = std::move(with);
+          NOTICE_LOG_FMT(ROLLBACK, "omc: the result carries the matchmaker's ticket ({} bytes)",
+                         ticket.size());
+        }
+      }
+    }
+    // The next match's.
+    YouGame::PrepareSeat();
+  }
+
+  // Their seats, before the match counts. A wrong one only means no result; the match still plays.
+  static void CheckTheirSeats(const omc_peer_info& peer)
+  {
+    omc_identity them{};
+    const bool shown = peer.identity &&
+                       omc_identity_read(&them, peer.identity, peer.identity_len) == 0;
+    switch (Signing::Check(shown ? &them : nullptr, OMC_BPP0_PROFILE,
+                           static_cast<u64>(std::time(nullptr))))
+    {
+    case Signing::Seats::None:
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the other player shows no seat, so no signed result");
+      break;
+    case Signing::Seats::Wrong:
+      WARN_LOG_FMT(ROLLBACK, "omc: the other player's seat doesn't check: no result will count");
+      break;
+    case Signing::Seats::Good:
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the other player's seat checks, {}",
+                     them.seats[0].n_vouchers > 0 ? "with an account" : "as a guest");
+      break;
+    }
+  }
+
+  static std::vector<u8> FromHex(const std::string& hex)
+  {
+    std::vector<u8> out;
+    if (hex.size() % 2 != 0)
+      return out;
+    for (std::size_t i = 0; i < hex.size(); i += 2)
+    {
+      char* end = nullptr;
+      const std::string pair = hex.substr(i, 2);
+      const unsigned long b = std::strtoul(pair.c_str(), &end, 16);
+      if (end != pair.c_str() + 2)
+        return {};
+      out.push_back(static_cast<u8>(b));
+    }
+    return out;
+  }
+
+  // A matchmaker's go (omc-client -matchmade): OMC_SECRET (hex), OMC_MACHINE (0 hosts),
+  // OMC_UDP_PORT, OMC_PEERS (comma separated, best first), OMC_RELAY, OMC_RELAY_KEY (hex) and
+  // OMC_TICKET_ID (hex). Both sides send at once, which opens both routers; the relay carries it
+  // when a direct path can't.
+  const char* OpenMatchmade(std::vector<u8>* secret)
+  {
+    *secret = FromHex(EnvVar("OMC_SECRET"));
+    const std::string machine = EnvVar("OMC_MACHINE");
+    if (secret->size() < OMC_SECRET || (machine != "0" && machine != "1") ||
+        EnvVar("OMC_UDP_PORT").empty())
+      return "the matchmaker's go can't be read";
+    SetUdp(omc_udp_open(static_cast<u16>(Number("OMC_UDP_PORT", 0))));
+    if (!m_udp)
+      return "the port can't be opened";
+    std::vector<std::string> peers;
+    const std::string list = EnvVar("OMC_PEERS");
+    for (std::size_t at = 0; at <= list.size();)
+    {
+      const std::size_t comma = std::min(list.find(',', at), list.size());
+      if (comma > at)
+        peers.push_back(list.substr(at, comma - at));
+      at = comma + 1;
+    }
+    std::vector<const char*> addresses;
+    for (const std::string& peer : peers)
+      addresses.push_back(peer.c_str());
+    const int n = static_cast<int>(std::min<std::size_t>(addresses.size(), 4));
+    const bool direct = n > 0 && omc_udp_peers(m_udp.get(), addresses.data(), n) == 0;
+    bool relay = false;
+    if (const std::string address = EnvVar("OMC_RELAY"); !address.empty())
+    {
+      const std::vector<u8> id = FromHex(EnvVar("OMC_TICKET_ID"));
+      const std::vector<u8> key = FromHex(EnvVar("OMC_RELAY_KEY"));
+      const int seat = machine == "0" ? 0 : 1;
+      relay = omc_udp_relay(m_udp.get(), address.c_str(), id.data(), id.size(), seat, key.data(),
+                            key.size()) == 0;
+    }
+    if (!direct && !relay)
+      return "the matchmaker's go has no way to reach the other player";
+    NOTICE_LOG_FMT(ROLLBACK, "omc: matchmade as machine {}: {} direct address(es){}", machine,
+                   direct ? n : 0, relay ? ", relay" : "");
+    return nullptr;
+  }
+
+  // `join`: the other side's code, or with a link the one both have. `matchmade`: a matchmaker's go
+  // in the environment instead. nullptr, or what is wrong.
+  const char* Open(const std::string& join, bool host, bool matchmade = false, std::string room = {})
+  {
+    m_room = std::move(room);
+    m_host = host;
+    // A match by code, or a YouGame room (a friend's, a page's, an invite): the host's own Rules menu plays
+    // when both builds can ("1v1-friends"). A queue (Find, or a launcher's matchmade go) plays MODE.
+    m_code_modes = !matchmade && !m_queued;
+    m_left_select = false;
+    SelectExit::Stop();
+    m_play = static_cast<u8>(Number("OMC_PORT", m_host ? 0 : 1));
+    const std::string record = EnvVar("OMC_RECORD");
+    if (!record.empty() && !LoadRecord(record))
+      return "OMC_RECORD can't be played";
+
+    m_code.fill(0);
+    std::vector<u8> secret(OMC_SECRET);
+    if (VirtualLink::Enabled())
+    {
+      m_virtual = VirtualLink::Open(Number("YG_VCLOCK_PORT", 0), host ? 0 : 1, 60000, 1001);
+      if (!m_virtual)
+        return "cannot open the virtual loopback relay";
+      m_clock = m_virtual->Source();
+      if (LastCheckpoint() < OMC_BPP0_START_FRAME || LastCheckpoint() % OMC_BPP0_EVERY)
+        return "the virtual match needs a final checkpoint";
+    }
+    else if (matchmade)
+    {
+      if (const char* error = OpenMatchmade(&secret))
+        return error;
+    }
+    else if (m_link.ctx)
+    {
+      if (omc_code_secret(join.c_str(), secret.data()) != 0)
+        return "that is not a join code";
+    }
+    else
+    {
+      SetUdp(m_host ? omc_udp_host(static_cast<u16>(Number("OMC_HOST", 0)), nullptr,
+                                   m_code.data()) :
+                      omc_udp_join(join.c_str()));
+      if (!m_udp)
+        return m_host ? "the port can't be opened" : "that is not a join code";
+      std::memcpy(secret.data(), omc_udp_secret(m_udp.get()), secret.size());
+    }
+
+    omc_config config{};
+    config.host = m_host;
+    config.secret = secret.data();
+    config.secret_len = secret.size();
+    config.profile = OMC_BPP0_PROFILE;
+    // Name, version and commit, written into every record.
+    static const std::string build = "Orca " + std::string(Orca::Mod::EngineVersion()) + " " +
+                                       Common::GetScmRevGitStr().substr(0, 10);
+    config.build = build.c_str();
+    config.input_bytes = OMC_BPP0_PAD_BYTES;
+    config.first_frame = OMC_BPP0_START_FRAME;
+    config.hash_every = OMC_BPP0_EVERY;
+    config.frame_us = FRAME_US;
+    m_delay = Number("OMC_DELAY", m_record ? 0 : 1);
+    config.delay = static_cast<u8>(m_delay);
+    config.max_prediction = MAX_PREDICTION;
+    config.send = SendPacket;
+    config.ctx = this;
+    config.check = omc_bpp0_check;
+    config.clean = omc_bpp0_clean;
+    // Input suggestions (gap analysis §6): offered unless OMC_SUGGEST=0; used only when the other side offers them.
+    // Recorded inputs arrive at the frame read. No wall-clock sampler on a virtual link.
+    m_suggest = !m_virtual && EnvVar("OMC_SUGGEST") != "0";
+    config.suggest = m_suggest ? 1 : 0;
+    config.meet_us = (m_link.ctx || matchmade) ? MEET_US : 0;
+    // A YouGame match: the matchmaker's replay-equivalence group, or none (""). Else $OMC_EQUIV.
+    if (m_link.ctx)
+      config.equiv = m_equiv.c_str();
+    if (m_virtual)
+    {
+      m_virtual->Configure(&config);
+      m_session.reset(omc_session_new(&config));
+      if (!m_session)
+        return "the virtual session cannot be opened";
+      Core::SetIsThrottlerTempDisabled(true);
+      return nullptr;
+    }
+    Sign();
+    config.me = m_me.get();
+    // After Sign(): a match opened as the game starts waits there for YouGame's answers.
+    const char* const own = std::getenv("OMC_PLAYER_NAME");
+    const bool blank = !own || std::strspn(own, " ") == std::strlen(own);
+    const std::string player_name = blank ? YouGame::PlayerName() : "";
+    if (!player_name.empty())
+      config.name = player_name.c_str();
+    config.unix_time = static_cast<u64>(std::time(nullptr));
+    m_session.reset(omc_session_new(&config));
+    if (!m_session && config.me)
+    {
+      WARN_LOG_FMT(ROLLBACK, "omc: this player can't sign the match's result");
+      config.me = nullptr;
+      m_session.reset(omc_session_new(&config));
+    }
+    if (!m_session)
+      return "the session can't be opened";
+    // Where the name this copy's hello carries came from, never the name itself: $OMC_PLAYER_NAME (the
+    // app sets it), else the player's YouGame name, for a copy started on its own, else omc's "Player"
+    // (session.c). A blank one gives its length, to tell it from an unset one.
+    if (!blank)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: own name: from OMC_PLAYER_NAME ({} bytes)", std::strlen(own));
+    else if (!player_name.empty())
+      NOTICE_LOG_FMT(ROLLBACK, "omc: own name: from YouGame ({} bytes)",
+                     player_name.size());
+    else if (!own)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: own name: default (OMC_PLAYER_NAME unset)");
+    else
+      NOTICE_LOG_FMT(ROLLBACK, "omc: own name: default (OMC_PLAYER_NAME blank, {} bytes)",
+                     std::strlen(own));
+    if (m_host && !matchmade)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: join code {}", m_code.data());
+    return nullptr;
+  }
+
+  // ---- its packets: through YouGame's link when there is one, else the socket ----
+
+  static void SendPacket(void* live, const void* packet, std::size_t len)
+  {
+    const auto* const self = static_cast<const Live*>(live);
+    // The pad sampler's thread sends suggestions too (SendSuggestion): one send at a time.
+    std::lock_guard lock(self->m_send_lock);
+    if (self->m_link.ctx)
+      self->m_link.send(self->m_link.ctx, packet, len);
+    else
+      omc_udp_send(self->m_udp.get(), packet, len);
+  }
+
+  // The socket, with a reader thread unless OMC_ARRIVAL_THREAD=0 (then it is read here, as before).
+  void SetUdp(omc_udp* udp)
+  {
+    m_sampler.Stop();  // its sends use the socket this frees
+    m_arrivals.Stop();
+    m_udp.reset(udp);
+    if (m_udp && EnvVar("OMC_ARRIVAL_THREAD") != "0")
+      m_arrivals.Start(m_udp.get());
+  }
+
+  // One packet and when it arrived: stamped by the reader thread, else the time it is read here.
+  std::size_t ReadPacket(std::array<u8, OMC_PACKET>* packet, u32 wait_us, u64* arrived_us)
+  {
+    if (m_link.ctx)
+    {
+      const std::size_t n = m_link.read(m_link.ctx, packet->data(), wait_us);
+      *arrived_us = NowUs();
+      return n;
+    }
+    if (m_arrivals.Running())
+    {
+      std::optional<Omc::Arrival> a = m_arrivals.Queue().Pop(wait_us);
+      if (!a)
+        return 0;
+      *packet = a->bytes;
+      *arrived_us = a->at_us;
+      std::lock_guard lock(m_send_lock);
+      return omc_udp_take(m_udp.get(), packet->data(), a->size, &a->from);
+    }
+    // Never wait while holding the send lock: the 1 kHz pad sampler sends under it too.
+    const auto read_now = [&] {
+      std::lock_guard lock(m_send_lock);
+      return omc_udp_read(m_udp.get(), packet->data(), 0);
+    };
+    std::size_t n = read_now();
+    if (n == 0 && wait_us != 0)
+    {
+      std::this_thread::sleep_for(std::chrono::microseconds(wait_us));
+      n = read_now();
+    }
+    *arrived_us = NowUs();
+    return n;
+  }
+
+  void ReceivePackets(u32 wait_us)
+  {
+    if (m_virtual)  // Step drained this tick. A late-input poll must never advance time.
+      return;
+    for (int left = MAX_PACKETS; left != 0 && ReceivePacket(wait_us) != Came::Nothing; --left)
+      wait_us = 0;
+    // Orca reads the socket itself, so it names the path (direct or relay) the way omc_udp_poll would.
+    if (!m_link.ctx && m_udp && m_session)
+      omc_udp_say_path(m_udp.get(), m_session.get());
+  }
+
+  enum class Came
+  {
+    Nothing,
+    Junk,
+    Theirs,
+  };
+
+  Came ReceivePacket(u32 wait_us)
+  {
+    std::array<u8, OMC_PACKET> packet;
+    u64 arrived_us = 0;
+    const std::size_t size = ReadPacket(&packet, wait_us, &arrived_us);
+    if (size == 0)
+      return Came::Nothing;
+    if (omc_receive(m_session.get(), packet.data(), size, arrived_us) == 0)
+      return Came::Junk;
+    if (!m_link.ctx)
+    {
+      // The pad sampler's sends read the address this writes.
+      std::lock_guard lock(m_send_lock);
+      omc_udp_accept(m_udp.get());
+    }
+    return Came::Theirs;
+  }
+
+  // ---- between matches ----
+
+  void OnYouGame(const YouGame::News& news)
+  {
+    using Kind = YouGame::News::Kind;
+    if (news.kind == Kind::Status && m_wait_lobby && !m_session)
+    {
+      // Back in the lobby's room (WaitInRoom): its waiting panel, with Leave, stays.
+      NOTICE_LOG_FMT(ROLLBACK, "omc: waiting in the lobby: {}", news.text);
+      return;
+    }
+    if (news.kind == Kind::Status)
+    {
+      CloseSession("YouGame's status");
+      // No session, and before the menus the game may ask its own question (a save file).
+      JoinPanel::Wait({}, news.text, !m_reached_menus);
+      return;
+    }
+    if (news.kind == Kind::Failed)
+    {
+      m_wait_lobby = false;
+      CloseSession("YouGame's search failed");
+      m_retry_room = news.room;
+      if (m_retry_room.empty())
+        JoinPanel::Ask(news.text);
+      else
+        JoinPanel::AskRetry(news.text);
+      return;
+    }
+    if (news.kind == Kind::CodeNeeded)
+      return YouGame::SetJoinCode(NewCode());
+    CloseSession("a new match");
+    m_link = news.link;
+    m_me = news.me;
+    m_queued = news.queued;
+    m_lobby = YouGame::StartedByApp() && !news.queued && !news.room.empty();
+    m_wait_lobby = false;
+    m_equiv = news.equiv;
+    if (const char* error = Open(news.text, news.player == 0, false, news.room))
+      Fail(error);
+  }
+
+  // Only its secret is used: the match goes over YouGame's link.
+  static std::string NewCode()
+  {
+    std::array<char, OMC_CODE> code{};
+    const UdpPtr udp(omc_udp_host(0, nullptr, code.data()));
+    return udp ? code.data() : "";
+  }
+
+  // A normal end waits for the results to go away. Losing the opponent opens the panel over them.
+  void Menu(Core::System& system, bool results)
+  {
+    // The overlay can cancel a search or leave a lobby even with the panel closed. Drop any
+    // pending match and automatic retry before consuming news for it.
+    if (YouGame::TakeOverlayLeave())
+    {
+      m_lobby = m_wait_lobby = m_room_gone = false;
+      m_find = m_find_menu = false;
+      m_retry_room.clear();
+      YouGame::Leave("left from the overlay");
+      CloseSession("left from the overlay");
+      JoinPanel::Close();
+      Orca::Status::Event("left");
+      return;
+    }
+    for (const YouGame::News& news : YouGame::Take())
+      OnYouGame(news);
+    if (m_session && m_closed && (!m_over_us || NowUs() - *m_over_us >= LINGER_US))
+    {
+      // From Find a match, and it never started: straight back into the same queue, the message
+      // staying up while it searches.
+      if (m_closed == FollowUp::Requeue)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "omc: the match never started: searching again");
+        YouGame::Requeue();
+        CloseSession("searching again");
+        JoinPanel::Wait({}, m_message, !m_reached_menus);
+        return;
+      }
+      // A friend's room whose match never connected: Try again there comes first.
+      // Not one that closed for good: Try again there would fail the same way.
+      const bool room_gone = std::exchange(m_room_gone, false);
+      m_retry_room = !m_queued && !m_connected && !room_gone ? m_room : std::string();
+      m_wait_lobby = m_wait_lobby && m_lobby && !room_gone;
+      const std::string lobby_room = m_wait_lobby ? m_room : std::string();
+      const bool over_results = m_closed == FollowUp::OverResults;
+      YouGame::Leave(YouGame::MATCH_OVER);
+      CloseSession("the match is over");
+      // The lobby stays open: this copy sits in its room again for the next friend, who meets it
+      // there as any join does. Waiting only for the app's next join left both copies waiting.
+      if (!lobby_room.empty())
+        YouGame::WaitInRoom(lobby_room);
+      if (over_results)
+      {
+        // Replace even a pending Escape or an open Keep playing page with the reason for the close.
+        NOTICE_LOG_FMT(ROLLBACK, "omc: opponent gone after the match, opening the join panel");
+        return AskAgain();
+      }
+      m_ask = true;
+    }
+    JoinPanel::Answer answer = JoinPanel::Take();
+    if (answer.choice == JoinPanel::Choice::None && (std::exchange(m_find, false) || m_find_menu.exchange(false)))
+      answer.choice = JoinPanel::Choice::Find;
+    if (answer.choice == JoinPanel::Choice::None)
+    {
+      if (m_ask && !results)
+      {
+        m_ask = false;
+        AskAgain();
+      }
+      return;
+    }
+    m_ask = false;
+    const bool playing = m_connected && !m_closed;
+    // This panel runs between matches. In a fight the normal quit and receipt rules apply.
+    if (answer.choice == JoinPanel::Choice::Open && m_wait_lobby && !m_session)
+      return JoinPanel::WaitLobby("Waiting for a friend...");
+    if (answer.choice == JoinPanel::Choice::Open)
+      return m_lobby ? JoinPanel::AskLobby({}, playing ? "Keep playing" : "Close", playing) :
+                       JoinPanel::Ask({}, playing ? "Keep playing" : "Play offline", playing);
+    if (answer.choice == JoinPanel::Choice::Offline)
+    {
+      JoinPanel::Close();
+      if (CanShowMenuHint(system))
+      {
+        OSD::AddTypedMessage(WAITING_MESSAGE,
+                             "Press Escape, or hold Z and Start, for the online menu", MESSAGE_MS);
+        m_hint_until_us = NowUs() + MESSAGE_MS * 1000;
+      }
+      return;
+    }
+    const std::string why =
+        fmt::format("the player's choice in the panel: {}", ChoiceName(answer.choice));
+    if (playing)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the player left the match ({})", why);
+      Core::DisplayMessage("You left the match", MESSAGE_MS);
+    }
+    YouGame::Leave(why);
+    CloseSession(why);
+    if (answer.ClosesAfterLeave())
+      return JoinPanel::Close();
+    if (answer.choice == JoinPanel::Choice::SignOut)
+    {
+      YouGame::SignOut();
+      JoinPanel::Ask("Signed out of YouGame");
+    }
+    else if (answer.choice == JoinPanel::Choice::Cancel)
+      JoinPanel::Ask();
+    else if (answer.choice == JoinPanel::Choice::Lobby)
+      YouGame::QuitToApp();
+    else if (answer.choice == JoinPanel::Choice::Find)
+      YouGame::FindMatch();
+    else if (answer.choice == JoinPanel::Choice::Retry)
+    {
+      if (m_retry_room.empty())
+        JoinPanel::Ask();
+      else
+        YouGame::RetryRoom(m_retry_room);
+    }
+    else if (const char* error = Open(answer.code, answer.code.empty()))
+      Fail(error);
+    else
+      JoinPanel::Wait(m_code.data());
+  }
+
+  void AskAgain() const
+  {
+    if (!m_retry_room.empty())
+      JoinPanel::AskRetry(m_message);
+    else if (m_wait_lobby)
+      JoinPanel::WaitLobby(m_message + ". Waiting for a friend...");
+    else if (m_lobby)
+      JoinPanel::AskLobby(m_message);
+    else if (YouGame::StartedByApp())
+      JoinPanel::Ask(m_message, "Close");
+    else
+      JoinPanel::Ask(m_message);
+  }
+
+  bool CanShowMenuHint(Core::System& system) const
+  {
+    const Core::CPUThreadGuard guard(system);
+    const Orca::UX::GuardMemory memory(guard);
+    return JoinPanel::CanShowHint(m_session || m_wait_lobby, Orca::UX::ReadSceneName(memory),
+                                  Orca::UX::ReadSequenceName(memory));
+  }
+
+  // `why` is logged whenever a session closes, so a pairing that stalls or a match that ends says why.
+  void CloseSession(std::string_view why)
+  {
+    if (m_session && !m_connected)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the match's session closes before it connected ({})", why);
+    else if (m_session)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the match's session closes ({})", why);
+    m_sampler.Stop();
+    if (m_session && !m_closed)
+      omc_leave(m_session.get(), "quit");
+    SayMatch(false);
+    m_session.reset();
+    SetUdp(nullptr);
+    if (m_link.ctx)
+      m_link.done(m_link.ctx);
+    m_link = {};
+    m_me = nullptr;
+    m_ask = m_chose = m_offered = m_connected = m_started = m_early = m_queued = false;
+    EndEntry();
+    m_closed.reset();
+    m_their_picks = {};
+    m_their_name.clear();
+    m_equiv.clear();
+    m_their_live.reset();
+    m_sent_live.reset();
+    m_next.reset();
+    m_barrier.reset();
+    m_over_us.reset();
+  }
+
+  // ---- input suggestions: the pad sampler ----
+
+  // OMC_RECORD_LEAD=<file>: for a record made from timed pad samples (a tape), how long before each frame's read
+  // its input change really happened, as "port frame microseconds" lines. The record's virtual pad then changes
+  // that long before the read, the way a real pad does between frames, so the sampler can see it early. Without
+  // the file a record's input changes exactly at the read, and suggestions gain nothing (an honest baseline).
+  void LoadLeads()
+  {
+    m_leads.clear();
+    const std::string path = EnvVar("OMC_RECORD_LEAD");
+    if (path.empty())
+      return;
+    std::ifstream in(path);
+    u32 port = 0, frame = 0, lead = 0;
+    while (in >> port >> frame >> lead)
+      m_leads[static_cast<u64>(port) << 32 | frame] = lead;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: record leads: {} changes from {}", m_leads.size(), path);
+  }
+
+  // The frame read, for the sampler: where the pad came from, that source's raw pad at the read, which buttons the
+  // read's filters took away (the YouGame shortcut, a held Start), and whether a gate made it neutral. CPU thread.
+  void PublishFrameRead(PadSource source, const std::optional<GCPadStatus>& raw, const GCPadStatus& pad,
+                        const std::array<u8, OMC_BPP0_PAD_BYTES>& input)
+  {
+    const auto neutral = [](const GCPadStatus& p) {
+      return p.button == 0 && p.stickX == GCPadStatus::MAIN_STICK_CENTER_X &&
+             p.stickY == GCPadStatus::MAIN_STICK_CENTER_Y &&
+             p.substickX == GCPadStatus::C_STICK_CENTER_X &&
+             p.substickY == GCPadStatus::C_STICK_CENTER_Y && p.triggerLeft == 0 && p.triggerRight == 0;
+    };
+    std::lock_guard lock(m_read_lock);
+    m_frame_read.has = true;
+    m_frame_read.source = source;
+    m_frame_read.raw = raw;
+    m_frame_read.cleared = raw ? static_cast<u16>(raw->button & ~pad.button) : 0;
+    m_frame_read.gated = raw && neutral(pad) && !neutral(*raw);
+    m_frame_read.input = input;
+  }
+
+  // What the next frame read would give at this moment. The sampler's thread: it reads only the frame read's
+  // published copy, the raw source through PeekPad (the app stream and the adapter, under their own locks; never
+  // UpdateInput), and what the match set up before the sampler started.
+  struct SampleFrom
+  {
+    int port = 0;
+    std::array<u8, 12> layout{};
+    const omc_record* record = nullptr;
+    std::array<u8, 2> record_ports{};
+    u32 delay = 0;
+  };
+
+  bool SampleLocalPad(const SampleFrom& from, Omc::PadSnapshot* out)
+  {
+    if (!from.record)
+    {
+      FrameRead read;
+      {
+        std::lock_guard lock(m_read_lock);
+        read = m_frame_read;
+      }
+      // A gate holding the pad neutral, or a source that changes only at the frame read (Dolphin's own devices,
+      // polled there): nothing new to say between frames.
+      if (!read.has || read.gated)
+        return false;
+      std::optional<GCPadStatus> now = PeekPad(read.source);
+      if (!now)
+        return false;
+      now->button &= static_cast<u16>(~read.cleared);
+      const auto input = GamePad(*now, from.layout);
+      std::memcpy(out->bytes.data(), input.data(), input.size());
+      out->size = static_cast<u8>(input.size());
+      return true;
+    }
+    // The next read takes the record's input for frame (read + 1) + delay; before its lead it still shows the last.
+    const u32 next = m_record_read.load() + 1 + from.delay;
+    const u64 last_read = m_last_read_us.load();
+    const auto lead = m_leads.find(static_cast<u64>(from.port) << 32 | next);
+    const u64 now = NowUs(), due = last_read + FRAME_US;
+    const bool changed = lead != m_leads.end() && now < due ? due - now <= lead->second : now >= due;
+    const u8* input = omc_record_input(from.record, changed ? next : next - 1);
+    if (!input)
+      return false;
+    input += from.port == from.record_ports[1] ? OMC_BPP0_PAD_BYTES : 0;
+    std::memcpy(out->bytes.data(), input, OMC_BPP0_PAD_BYTES);
+    out->size = OMC_BPP0_PAD_BYTES;
+    return true;
+  }
+
+  void SendSuggestion(int port, const Omc::PadSnapshot& change)
+  {
+    std::array<u8, OMC_PACKET> packet;
+    std::size_t n = 0;
+    {
+      std::lock_guard lock(m_sctx_lock);
+      n = omc_suggest_build(&m_sctx, port, change.bytes.data(), packet.data(), packet.size());
+    }
+    if (n)
+      SendPacket(this, packet.data(), n);  // one send at a time with the session's (m_send_lock)
+  }
+
+  void StartSampler()
+  {
+    m_sampler.Stop();
+    if (!m_suggest || !m_session)
+      return;
+    {
+      std::lock_guard lock(m_read_lock);
+      m_frame_read = {};
+    }
+    {
+      std::lock_guard lock(m_sctx_lock);
+      m_sctx.sent = 0;
+    }
+    SampleFrom from;
+    from.port = m_play;
+    std::copy(std::begin(m_setup.pad_layout[m_play]), std::end(m_setup.pad_layout[m_play]), from.layout.begin());
+    from.record = m_record.get();
+    from.record_ports = m_record_ports;
+    from.delay = m_delay;
+    Omc::PadSampler::Options options;
+    options.clock = [this] { return NowUs(); };
+    m_sampler.Start([this, from](Omc::PadSnapshot* out) { return SampleLocalPad(from, out); },
+                    [this, port = from.port](const Omc::PadSnapshot& change) { SendSuggestion(port, change); },
+                    options);
+  }
+
+  bool LoadRecord(const std::string& path)
+  {
+    m_record.reset(omc_record_load_file(path.c_str()));
+    u32 first = 0, count = 0;
+    int n_ports = 0;
+    u16 bytes = 0;
+    u8 ports[OMC_MAX_PORTS] = {};
+    if (!m_record ||
+        omc_record_inputs(m_record.get(), &first, &count, ports, &n_ports, &bytes) != 0 ||
+        n_ports != 2 || bytes != OMC_BPP0_PAD_BYTES || first != OMC_BPP0_START_FRAME || count == 0)
+    {
+      return false;
+    }
+    m_record_ports = {ports[0], ports[1]};
+    LoadLeads();
+    return m_play == ports[0] || m_play == ports[1];
+  }
+
+  // A record's own when there is one: its match was played with those files. OMC_OWN_FP=1 uses this
+  // machine's files all the same.
+  std::optional<Fingerprint> OwnFingerprint() const
+  {
+    if (!m_record || EnvVar("OMC_OWN_FP") == "1")
+      return CardFingerprint(File::GetUserPath(F_WIISDCARDIMAGE_IDX));
+    Fingerprint print{};
+    const char* hex = omc_record_get(m_record.get(), "fingerprint");
+    for (std::size_t i = 0; hex && i < print.size() && hex[2 * i] && hex[2 * i + 1]; ++i)
+      print[i] = static_cast<u8>(std::strtoul(std::string(hex + 2 * i, 2).c_str(), nullptr, 16));
+    return print;
+  }
+
+  void Fail(const char* why)
+  {
+    ERROR_LOG_FMT(ROLLBACK, "omc: {}", why);
+    YouGame::Leave(why);
+    CloseSession(why);
+    if (m_menu)
+      JoinPanel::Ask(fmt::format("Can't connect: {}", why));
+    else
+      m_finished = true;
+  }
+
+  // ---- the session ----
+
+  // The app hears each change once: on as the match starts, over at its end or when its session
+  // closes (Stop, quit, the other player gone).
+  void SayMatch(bool on)
+  {
+    if (std::exchange(m_said_match, on) != on)
+      YouGame::SayMatch(on);
+  }
+
+  // The other build is gone, or never was one we can play.
+  void Close(const std::string& message, Cause cause = Cause::GaveUp)
+  {
+    if (m_closed)
+      return;
+    EndEntry();
+    // A LEAVE or the silence timeout can beat the room's players update or the direct link's
+    // peer_left. Once closed we won't hear that second signal. Check before MatchOver sets the time.
+    const bool already_over = m_over_us.has_value();
+    // On the select screens no match starts without them: back to the menu.
+    if (Choosing())
+    {
+      m_left_select = true;
+      SelectExit::Start();
+    }
+    MatchOver(message, 0, cause);
+    m_closed = QueueRules::OnClose(already_over, cause, m_end);
+  }
+
+  // On this player's select screens with the other player, no match loading or played.
+  bool Choosing() const { return m_chose && Waiting() && !m_next; }
+
+  // After a match, that the other player went is only for the panel.
+  void MatchOver(const std::string& message, u32 different = 0, Cause cause = Cause::GaveUp)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "omc: {}", message);
+    m_message = message;
+    if (m_over_us)
+      return;
+    SayMatch(false);
+    if (m_keep_every)
+      m_out = Records::ForMatchEndingNow(m_room);
+    omc_stats stats{};
+    if (m_session)
+      omc_get_stats(m_session.get(), &stats);
+    // Before its first checkpoint a match never started: no receipt, and from Find a match, back into
+    // the queue.
+    m_end = QueueRules::After(stats.checks_equal + different, m_queued, cause);
+    if (m_end.requeue)
+      m_message = QueueRules::RequeueText(message);
+    Core::DisplayMessage(m_message, MESSAGE_MS);
+    NOTICE_LOG_FMT(ROLLBACK, "omc: checkpoints: {} compared, {} equal; end: {}",
+                   stats.checks_equal + different, stats.checks_equal, message);
+    NOTICE_LOG_FMT(ROLLBACK, "omc: {} rollbacks, {} frames at most; round trip {} us",
+                   stats.rollbacks, stats.longest_rollback, stats.rtt_us);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "omc: time sync: {} windows ({} slower, {} faster), mean {:.0f} us a frame; "
+                   "ahead {:.2f}..{:.2f} frames; {} whole-frame waits",
+                   m_trim.windows, m_trim.slower, m_trim.faster, m_trim.MeanUs(), m_trim.min_ahead,
+                   m_trim.max_ahead, stats.waits);
+    m_sampler.Stop();
+    {
+      omc_suggest_stats sug{};
+      if (m_session)
+        omc_get_suggest(m_session.get(), &sug);
+      u32 sent = 0;
+      {
+        std::lock_guard lock(m_sctx_lock);
+        sent = m_sctx.sent;
+      }
+      const auto sampled = m_sampler.GetStats();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "omc: suggest: {} ({}), sent {} for {} local changes, received {}, used {}, helped {}, "
+                     "hurt {}, judge off {} times; sampler {} samples, max gap {} us",
+                     m_suggest ? "on" : "off", sug.negotiated ? "negotiated" : "not negotiated", sent,
+                     sampled.changes, sug.received, sug.used, sug.helped, sug.hurt, sug.judge_off,
+                     sampled.samples, sampled.max_gap_us);
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "omc: phase: {:+.2f} frames at the end, mean {:+.2f}, spread {:.2f} (sd over {} "
+                   "windows)",
+                   m_trim.last_ahead, m_trim.MeanAhead(), m_trim.SpreadAhead(), m_trim.windows);
+    {
+      omc_slack slack{};
+      if (m_session)
+        omc_get_slack(m_session.get(), &slack);
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "omc: arrival slack: {} inputs, {:.1f}% late; p10 {:+.1f} p50 {:+.1f} p90 {:+.1f} "
+                     "ms ({}; {} dropped)",
+                     slack.n, slack.n ? 100.0 * slack.late / slack.n : 0.0,
+                     omc_slack_pct(&slack, 10) / 1000.0, omc_slack_pct(&slack, 50) / 1000.0,
+                     omc_slack_pct(&slack, 90) / 1000.0,
+                     m_arrivals.Running() ? "stamped on arrival" : "stamped when read",
+                     m_arrivals.Queue().Dropped());
+    }
+    if (m_port)
+    {
+      const auto& c = m_port->CatchUpLog();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "omc: catch-up: {} late re-runs spread (latest at most {:.1f} ms), {} frames "
+                     "{:.2f} ms earlier on average (at most {:.1f}), {:.0f} ms dropped",
+                     c.Bursts(), c.MaxLateMs(), c.Frames(), c.MeanMs(),
+                     Rollback::CatchUp::STEP_MAX_MS, c.DroppedMs());
+    }
+    if (m_end.didnt_start)
+      DidntStart(message);
+    // Before a match's setup there is nothing either side signed: the receipt is a match's.
+    if (!m_end.receipt || (Waiting() && !m_next))
+      NOTICE_LOG_FMT(ROLLBACK, "omc: no match had started, so there is no result to sign");
+    else
+      SendReceipt();
+    m_over_us = NowUs();
+    // This player has picked nothing for the next match yet. Kept, the last match's picks made a
+    // rematch timeout read as if this side had pressed Start (both "in": the generic line, 12-11).
+    m_picked = {};
+    // An Escape from during the match isn't for now.
+    if (m_menu)
+      JoinPanel::Take();
+    const omc_record* record = m_out.empty() ? nullptr : omc_session_record(m_session.get());
+    if (!record)
+      return;
+    const RecordPtr cut = m_quit ? BeforeQuit(record, *m_quit) : nullptr;
+    if (!Records::Save(cut ? cut.get() : record, m_out))
+      ERROR_LOG_FMT(ROLLBACK, "omc: the match record could not be saved");
+  }
+
+  // A launcher holding this computer's matchmaker socket (omc-client, refmm) puts the other player
+  // back in its queue. Not on the side the other player left: their side says it. Nothing listens
+  // for a join code (-2). YouGame's own queue hears it from YouGameMatch, when the link failed.
+  void DidntStart(const std::string& why)
+  {
+    const int told = omc_didnt_start(m_session.get(), why.c_str());
+    if (told == 0)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: told the launcher the match didn't start");
+    else if (told == -1)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: a checkpoint had passed: not didnt-start");
+  }
+
+  // The matchmaker's signed ticket in omc-client's session file (OMC_SESSION, "ticket": standard
+  // base64), or empty.
+  static std::vector<u8> SessionTicket()
+  {
+    const std::string session = EnvVar("OMC_SESSION");
+    std::string text;
+    if (session.empty() || !File::ReadFileToString(session, text))
+      return {};
+    picojson::value v;
+    if (!picojson::parse(v, text).empty() || !v.is<picojson::object>() || !v.contains("ticket") ||
+        !v.get("ticket").is<std::string>())
+      return {};
+    std::vector<u8> out;
+    u32 bits = 0;
+    int have = 0;
+    for (const char c : v.get("ticket").get<std::string>())
+    {
+      int x;
+      if (c >= 'A' && c <= 'Z')
+        x = c - 'A';
+      else if (c >= 'a' && c <= 'z')
+        x = c - 'a' + 26;
+      else if (c >= '0' && c <= '9')
+        x = c - '0' + 52;
+      else if (c == '+' || c == '-')
+        x = 62;
+      else if (c == '/' || c == '_')
+        x = 63;
+      else if (c == '=')
+        break;
+      else
+        return {};
+      bits = (bits << 6) | static_cast<u32>(x);
+      have += 6;
+      if (have >= 8)
+      {
+        have -= 8;
+        out.push_back(static_cast<u8>(bits >> have));
+      }
+    }
+    return out;
+  }
+
+  // A matchmaker's session file (omc-client's OMC_SESSION) may name its results log: the receipt
+  // goes there too, as raw bytes to <results>/receipts.
+  static void PostToMatchmaker(std::span<const u8> receipt)
+  {
+    const std::string session = EnvVar("OMC_SESSION");
+    std::string text;
+    if (session.empty() || !File::ReadFileToString(session, text))
+      return;
+    picojson::value v;
+    if (!picojson::parse(v, text).empty() || !v.is<picojson::object>() || !v.contains("results") ||
+        !v.get("results").is<std::string>())
+      return;
+    std::string url = v.get("results").get<std::string>();
+    while (!url.empty() && url.back() == '/')
+      url.pop_back();
+    if (url.empty())
+      return;
+    url += "/receipts";
+    std::thread([url, body = std::vector<u8>(receipt.begin(), receipt.end())] {
+      Common::HttpRequest request(std::chrono::seconds(10));
+      const Common::HttpRequest::Headers headers{{"Content-Type", "application/octet-stream"}};
+      const auto response = request.Post(url, std::span<const u8>(body), headers);
+      // HttpRequest only counts 200 as a reply; a log that answers 201 Created took it too.
+      const s32 code = request.GetLastResponseCode();
+      if (response || (code >= 200 && code < 300))
+        NOTICE_LOG_FMT(ROLLBACK, "omc: signed result sent to the matchmaker's log");
+      else
+        WARN_LOG_FMT(ROLLBACK, "omc: the matchmaker's log didn't take the signed result ({})",
+                     code);
+    }).detach();
+  }
+
+  void SendReceipt()
+  {
+    std::size_t size = 0;
+    const void* bytes = m_session ? omc_session_receipt(m_session.get(), &size) : nullptr;
+    omc_receipt receipt{};
+    if (!bytes || omc_receipt_read(&receipt, bytes, size) != 0)
+    {
+      // Before its first checkpoint a match never started: nothing to sign, and no one's result.
+      NOTICE_LOG_FMT(ROLLBACK, "omc: no signed result (no checkpoint yet, or no seat shown)");
+      return;
+    }
+    // One receipt per match: the library gives the last match's again until the next one, so a leave
+    // after the result would post it twice.
+    std::array<u8, sizeof receipt.match> match{};
+    std::memcpy(match.data(), receipt.match, match.size());
+    if (m_receipt_match == match)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: this match's signed result went out already");
+      return;
+    }
+    m_receipt_match = match;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: signed result: kind {}, {} bytes", static_cast<int>(receipt.kind),
+                   size);
+    // The library sends it to every results log it knows, and keeps it until they have it.
+    YouGame::SendResult({static_cast<const u8*>(bytes), size});
+    PostToMatchmaker({static_cast<const u8*>(bytes), size});
+    if (!m_out.empty())
+      File::IOFile(m_out + ".receipt", "wb").WriteBytes(bytes, size);
+  }
+
+  // A pause screen's quit ends the match, each build in its own way: the record ends before it.
+  static RecordPtr BeforeQuit(const omc_record* r, u32 quit)
+  {
+    RecordPtr out(omc_record_new());
+    for (const char* key : {"contract", "profile", "mode", "build", "fingerprint"})
+    {
+      if (const char* value = omc_record_get(r, key))
+        omc_record_set(out.get(), key, value);
+    }
+    std::size_t size = 0;
+    if (const u8* setup = omc_record_setup(r, &size))
+      omc_record_set_setup(out.get(), setup, size);
+    u64 hash = 0;
+    if (omc_record_start_l1(r, &hash) == 0)
+      omc_record_set_start_l1(out.get(), hash);
+    u32 first = 0, count = 0, frame = 0;
+    int n_ports = 0;
+    u16 bytes = 0;
+    u8 ports[OMC_MAX_PORTS] = {};
+    if (omc_record_inputs(r, &first, &count, ports, &n_ports, &bytes) == 0)
+    {
+      omc_record_input_format(out.get(), first, ports, n_ports, bytes);
+      for (frame = first; frame < std::min(first + count, quit); ++frame)
+        omc_record_add_input(out.get(), frame, omc_record_input(r, frame));
+    }
+    for (u32 i = 0; omc_record_hash_at(r, i, &frame, &hash) == 0 && frame < quit; ++i)
+      omc_record_add_hash(out.get(), frame, hash);
+    return out;
+  }
+
+  void OnEvent(const omc_event& e)
+  {
+    switch (e.type)
+    {
+    case OMC_CONNECTED:
+    {
+      omc_peer_info peer{};
+      omc_peer(m_session.get(), &peer);
+      m_connected = true;
+      m_their_name = SelectExit::Them(peer.name ? peer.name : "");
+      m_sent_live.reset();
+      if (m_menu)
+      {
+        JoinPanel::Close();
+        m_found.emplace();
+      }
+      NOTICE_LOG_FMT(ROLLBACK, "omc: connected to {}", peer.build ? peer.build : "?");
+      // Whether their hello named them (never the name): "default" is omc's "Player" or none.
+      NOTICE_LOG_FMT(ROLLBACK, "omc: their name: {}",
+                     m_their_name == "The other player" ? "default" : "given");
+      CheckTheirSeats(peer);
+      if (m_queued)
+        YouGame::Connected();
+      break;
+    }
+    case OMC_REJECTED:
+      Close(RefusedText(e.text ? e.text : ""));
+      break;
+    case OMC_PROPOSAL:
+      // A pick for the match already set up, sent late, isn't for the next one.
+      if (Waiting() && !m_next)
+      {
+        m_their_picks = DecodePicks({e.data, e.len});
+        m_their_pick_us = NowUs();
+        if (m_their_picks.character != Picks{}.character)
+          m_their_live = m_their_picks;
+      }
+      break;
+    case OMC_SELECT:
+    {
+      // Their pick as they choose (libomc's SELECT, 0.2): only shown, never binding. One that doesn't
+      // read as the profile's picks is dropped.
+      const Picks live = DecodePicks({e.data, e.len});
+      if (live.character == Picks{}.character)
+        break;
+      m_their_live = live;
+      m_their_pick_us = NowUs();
+      break;
+    }
+    case OMC_SETUP:
+      OnSetup(e);
+      break;
+    case OMC_BARRIER:
+      m_barrier = Decode(e);
+      if (!m_barrier)
+        Leave("error", "The other player's game sent a match start that can't be played");
+      break;
+    case OMC_START:
+      m_started = true;
+      SetDelay();
+      SayMatch(true);
+      StartSampler();
+      break;
+    case OMC_RESULT:
+      if (m_virtual)
+      {
+        omc_stats stats{};
+        omc_get_stats(m_session.get(), &stats);
+        m_virtual_stats.Log(m_rerun_frames);
+        const u32 last = LastCheckpoint();
+        const u32 expected = (last - OMC_BPP0_START_FRAME) / OMC_BPP0_EVERY + 1;
+        if (stats.checks_equal == expected)
+          NOTICE_LOG_FMT(ROLLBACK, "omc: virtual result: {} equal through frame {}", expected, last);
+        else
+          ERROR_LOG_FMT(ROLLBACK, "omc: incomplete virtual result: {} of {} equal", stats.checks_equal,
+                        expected);
+      }
+      // A draw is a result both games agree on too: say so in the log, the same as for a winner.
+      if (DeadOvertimes() >= OVERTIME_LIMIT)
+        NOTICE_LOG_FMT(ROLLBACK, "omc: Match over: both games agree on the result (a draw)");
+      MatchOver(DeadOvertimes() >= OVERTIME_LIMIT ? "No winner after overtime: the match is a draw" :
+                                                     "Match over: both games agree on the result");
+      break;
+    case OMC_DESYNC:
+      // After a dead overtime, a peer without the draw rule plays on and calls it a desync.
+      MatchOver(DeadOvertimes() >= OVERTIME_LIMIT ?
+                    "No winner after overtime: the other player's game doesn't end it, so it doesn't count" :
+                    "This match doesn't count: the two games drifted apart",
+                e.mine != e.theirs);
+      NOTICE_LOG_FMT(ROLLBACK, "omc: frame {}: {:016x} here, {:016x} there", e.frame, e.mine,
+                     e.theirs);
+      break;
+    case OMC_LEFT:
+    {
+      // unreachable, timeout, error: this side couldn't play it. Anything else (load and load-here
+      // included): they left. The line names the reason (LeftText.h).
+      const std::string_view why = e.text ? e.text : "";
+      const bool lost = why == "unreachable" || why == "timeout" || why == "error";
+      Close(Omc::LeftText(why, Them(), m_picked.ready, m_their_picks.ready || m_next != nullptr,
+                          m_over_us || Choosing()),
+            lost ? Cause::GaveUp : Cause::TheyLeft);
+      break;
+    }
+    default:
+      break;
+    }
+  }
+
+  static std::string RefusedText(std::string_view what)
+  {
+    if (what == "fingerprint")
+      return "Your game files are not the same as the other player's";
+    return "The other player's game can't play against this version";
+  }
+
+  std::string Them() const { return m_their_name.empty() ? "The other player" : m_their_name; }
+  // Them() inside a sentence: "the other player" when their game gave no name.
+  std::string ThemInLine() const
+  {
+    const std::string them = Them();
+    return them == "The other player" ? "the other player" : them;
+  }
+
+  // omc_bpp0_check has been over its rules.
+  static std::unique_ptr<omc_bpp0_setup> Decode(const omc_event& e)
+  {
+    auto setup = std::make_unique<omc_bpp0_setup>();
+    if (omc_bpp0_setup_decode(setup.get(), e.data, e.len) != 0 ||
+        !ValidStage(StageKind(*setup)))
+    {
+      return nullptr;
+    }
+    for (u32 port = 0; port < 4; ++port)
+    {
+      if ((PlayedPorts(*setup) >> port & 1) && !ValidCharacter(setup->ports[port].character))
+        return nullptr;
+    }
+    return setup;
+  }
+
+  void OnSetup(const omc_event& e)
+  {
+    // A new match's setup: the last one's sampler (it reads what the match set up) is gone first.
+    m_sampler.Stop();
+    m_next = Decode(e);
+    if (!m_next || std::popcount(e.ports) != 1 || (m_picked.ready && !Plays(m_picked, *m_next, e)))
+    {
+      m_next.reset();
+      Leave("error", "The other player's game sent a match that can't be played");
+      return;
+    }
+    m_play = static_cast<u8>(std::countr_zero(e.ports));
+    m_their_picks = {};
+    m_early = false;
+    m_barrier.reset();
+    m_started = false;
+  }
+
+  // The character and controls this player picked. The stage is the host's to say.
+  static bool Plays(const Picks& picked, const omc_bpp0_setup& setup, const omc_event& e)
+  {
+    const int port = std::countr_zero(e.ports);
+    return setup.ports[port].character == picked.character &&
+           std::ranges::equal(setup.pad_layout[port], picked.layout);
+  }
+
+  void ApplyDelay()
+  {
+    const u32 frames = m_pool ? Orca::Online::PoolDelay(m_fallback_delay, m_auto_delay) :
+                                m_fallback_delay;
+    if (frames != m_delay && !omc_set_delay(m_session.get(), static_cast<u8>(frames)))
+      m_delay = frames;
+  }
+
+  // Hold the RTT pick for this match, including when switching back from a fixed profile.
+  void SetDelay()
+  {
+    if (m_record || (!m_pool && !EnvVar("OMC_DELAY").empty()))
+      return;
+    omc_stats stats{};
+    omc_get_stats(m_session.get(), &stats);
+    // The median of the last few round trips, not the running average: that starts at the first one,
+    // so a single late first sample (297 ms on a 33 ms link) would hold a high delay all match.
+    const u32 rtt_us = stats.rtt_count ? stats.rtt_median_us : stats.rtt_us;
+    m_auto_delay = static_cast<u32>(Rollback::OnlineMatch::DelayForOneWay(rtt_us / 2000.0));
+    m_fallback_delay = Number("OMC_DELAY", m_auto_delay);
+    ApplyDelay();
+    std::string samples;
+    for (u32 i = 0; i < stats.rtt_count; ++i)
+      samples += fmt::format("{}{}", i ? " " : "", (stats.rtt_recent_us[i] + 500) / 1000);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "omc: input delay {} from round trip {} us (median of {}: [{}] ms; average {} us)",
+                   m_delay, rtt_us, stats.rtt_count, samples, stats.rtt_us);
+  }
+
+  // "quit": this player chose to leave. Anything else: this side couldn't go on, unless `cause` says.
+  void Leave(const char* why, const std::string& message, std::optional<Cause> cause = {})
+  {
+    if (m_closed || !m_session)
+      return;
+    omc_leave(m_session.get(), why);
+    Close(message, cause.value_or(std::string_view(why) == "quit" ? Cause::Quit : Cause::GaveUp));
+  }
+
+  u64 NowUs() const { return omc_clock_now_us(m_clock); }
+
+  // One barrier per regular session update, including a retry when prediction is blocked.
+  // Never called from a pad poll, late-input refresh or rollback replay.
+  bool BeginUpdate(u32 wait_us)
+  {
+    if (!m_virtual)
+    {
+      ReceivePackets(wait_us);
+      return true;
+    }
+    const bool done = m_over_us && NowUs() - *m_over_us >= LINGER_US;
+    const auto start = std::chrono::steady_clock::now();
+    if (!m_virtual->Step(m_session.get(), done))
+    {
+      Fail("virtual relay exchange failed");
+      return false;
+    }
+    if (m_port)
+    {
+      m_virtual_stats.exchange += std::chrono::steady_clock::now() - start;
+      ++m_virtual_stats.updates;
+    }
+    if (m_virtual->Finished())
+    {
+      m_finished = true;
+      return false;
+    }
+    return true;
+  }
+
+  // Outside the match's own frames.
+  void Poll(u32 wait_us)
+  {
+    if (!m_session)
+      return;
+    if (!m_offered)
+    {
+      if (m_reading.valid())
+      {
+        if (!m_virtual && m_reading.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+          return;
+        m_fingerprint = m_reading.get();
+      }
+      const char* mode = m_record ? omc_record_get(m_record.get(), "mode") : nullptr;
+      if (!m_fingerprint)
+        return Fail("the game's files can't be read");
+      // In order: the first one both sides offer is the one they play.
+      const bool friends = !mode && m_code_modes;
+      if ((friends && omc_offer_mode(m_session.get(), OMC_BPP0_FRIENDS, m_fingerprint->data()) != 0) ||
+          omc_offer_mode(m_session.get(), mode ? mode : MODE, m_fingerprint->data()) != 0)
+        return Fail("the game's files can't be read");
+      m_offered = true;
+    }
+    if (!BeginUpdate(wait_us))
+      return;
+    const u64 now = NowUs();
+    if (!m_virtual && now - m_updated_us < FRAME_US)
+      return;
+    for (const omc_event& e : Update(now))
+      OnEvent(e);
+  }
+
+  std::span<const omc_event> Update(u64 now)
+  {
+    m_updated_us = now;
+    // During play and stalls Menu isn't running. Use the normal local quit path so the result
+    // is settled and a deliberate leave never requeues or waits for another friend.
+    if (m_session && !m_closed && YouGame::TakeOverlayLeave())
+    {
+      m_lobby = m_wait_lobby = false;
+      m_room_gone = true;
+      Leave("quit", "You left the match");
+      YouGame::Leave("left from the overlay");
+      Orca::Status::Event("left");
+      return {};
+    }
+    if (m_pool && m_started && m_session && !m_closed && !m_record)
+      ApplyDelay();
+    // libomc first: the other side's LEAVE (its reason, such as the lobby limit) can come in the
+    // same moment as its link's close, and its words say more than "left" (#113541).
+    int n = 0;
+    const omc_event* events = m_session ? omc_update(m_session.get(), now, &n) : nullptr;
+    const std::span<const omc_event> batch{events, static_cast<std::size_t>(n)};
+    if (m_session && m_suggest)
+    {
+      // What a suggestion needs, copied here on the session's thread: the sampler never touches the session.
+      std::lock_guard lock(m_sctx_lock);
+      omc_suggest_prepare(m_session.get(), &m_sctx);
+    }
+    const bool told_why =
+        std::ranges::any_of(batch, [](const omc_event& e) { return e.type == OMC_LEFT; });
+    // YouGame's link said the other copy went (its Cancel, quit or crash): a match still being
+    // played ends now rather than after libomc's 7 s of silence. From the game set on (a result
+    // exchanged or agreed, the other copy closing its link once it has it) it is left to the
+    // normal end, so a finished match is never turned into a leave.
+    const bool peer_left = YouGame::TakePeerLeft();
+    if (peer_left && m_session && !m_closed && told_why)
+    {
+      // OMC_LEFT closes it with the reason; what follows is as for a plain close here.
+      NOTICE_LOG_FMT(ROLLBACK, "omc: their link closed with their reason: the reason is shown");
+      m_wait_lobby = m_over_us || !m_game_set;
+    }
+    else if (peer_left && m_session && !m_closed)
+    {
+      if (m_over_us || !m_game_set)
+      {
+        Close(Them() + " left", Cause::TheyLeft);
+        m_wait_lobby = true;
+      }
+      else
+        NOTICE_LOG_FMT(ROLLBACK, "omc: their link closed after the game set: the match ends as it was");
+    }
+    // The room closed for good (the host closed the lobby): the same, with the room's words.
+    if (const std::string words = YouGame::TakeRoomClosed(); !words.empty() && m_session && !m_closed)
+    {
+      m_room_gone = true;
+      if (m_over_us || !m_game_set)
+        Close(words, Cause::TheyLeft);
+      else
+        NOTICE_LOG_FMT(ROLLBACK, "omc: the room closed after the game set: the match ends as it was");
+    }
+    return batch;
+  }
+
+  struct Stall
+  {
+    ~Stall()
+    {
+      if (told_us != 0 && picks)
+        OSD::DiscardTypedMessage(WAITING_MESSAGE);
+      else if (told_us != 0)
+        Orca::UX::SetWaitLine({}, 0);
+    }
+    u64 since_us;
+    u64 told_us = 0;
+    bool picks = false;  // waiting for the other player's picks
+  };
+
+  // The game stands still for the other side, which the session gives a limit. Leaves when the player
+  // presses Escape, or holds Z and Start.
+  void StandStill(Stall* stall)
+  {
+    const u64 now = NowUs(), waited = now - stall->since_us;
+    Orca::UX::RepresentDuringStall(static_cast<int>(waited / 1000));
+    if (waited < WAITING_AFTER_US)
+      return;
+    if (m_menu)
+      WatchMenuCombo();
+    const JoinPanel::Choice choice = m_menu ? JoinPanel::Take().choice : JoinPanel::Choice::None;
+    // The panel can still be open when their pick is taken back: its rows work here too.
+    if (choice == JoinPanel::Choice::Leave)
+    {
+      JoinPanel::Close();
+      return Leave("quit", "You left the match");
+    }
+    if (choice == JoinPanel::Choice::Offline)
+      JoinPanel::Close();
+    // An Escape from before the message doesn't count.
+    if (stall->told_us != 0 &&
+        (choice == JoinPanel::Choice::Open || choice == JoinPanel::Choice::Cancel))
+    {
+      return Leave("quit", "You left the match");
+    }
+    const u64 every = WAITING_US;
+    if (now - stall->told_us >= every)
+    {
+      // One line, gone when the game goes on, lasting past the next one. In a match it goes under
+      // the game's timer (the overlay's wait slot): Dolphin's top-left line ran across P+'s.
+      const u32 ms = static_cast<u32>(every / 1000 + 1500);
+      if (stall->picks)
+        OSD::AddTypedMessage(WAITING_MESSAGE, SelectExit::WaitingText(Them(), m_menu), ms);
+      else
+        Orca::UX::SetWaitLine(m_menu ? fmt::format("Waiting for {} · Esc or hold Z+Start to leave",
+                                                   ThemInLine()) :
+                                       fmt::format("Waiting for {}", ThemInLine()),
+                              ms);
+      stall->told_us = now;
+    }
+  }
+
+  // Holds the game until the other side is as far. False: it won't be.
+  template <typename F>
+  bool WaitFor(Core::System& system, F&& ready, bool picks = false)
+  {
+    Stall stall{NowUs()};
+    stall.picks = picks;
+    while (!ready())
+    {
+      StandStill(&stall);
+      if (!m_session || m_closed || m_over_us || Stopping(system))
+        return false;
+      if (picks && NowUs() - std::max(stall.since_us, m_their_pick_us) >= PICKS_QUIET_US)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "omc: no pick from the other player for {} s on the select",
+                       PICKS_QUIET_US / 1'000'000);
+        Leave("picks", Them() + " didn't finish picking", Cause::TheyLeft);
+        return false;
+      }
+      if (m_reading.valid())
+        m_reading.wait_for(std::chrono::microseconds(PACKET_WAIT_US));
+      Poll(PACKET_WAIT_US);
+    }
+    system.GetCoreTiming().ResetThrottleToNow();
+    return true;
+  }
+
+  // For the other player to finish picking. Someone still choosing isn't gone, so every pick of
+  // theirs (a live one included) starts the limit again; two minutes with none and the match is given up
+  // (BO, bb and .27 send no live picks, and a player resting on one square sends none).
+  // libomc closes the session (OMC_LEFT) sooner when their link goes quiet for 7 s or they back out.
+  template <typename F>
+  bool WaitForPicks(Core::System& system, F&& ready)
+  {
+    return WaitFor(system, std::forward<F>(ready), true);
+  }
+
+  static bool Stopping(Core::System& system)
+  {
+    return Core::GetState(system) == Core::State::Stopping ||
+           system.GetCPU().GetState() != CPU::State::Running;
+  }
+
+  // ---- the match's start ----
+
+  bool Prepare(Core::System& system, const Guest& g, u32 stage_kind) override
+  {
+    m_game_set.reset();
+    m_first_runs = 0;
+    m_trim = {};
+    m_sudden_death.clear();
+    m_overtime.clear();
+    m_timers = {};
+    m_alone = 0;
+    // A select the other player left starts no match of its own: the game's is quit (LeaveAloneMatch).
+    m_online = (m_session && !m_closed) || std::exchange(m_left_select, false);
+    if (!m_session || m_closed || m_found)
+      return false;
+    m_waited_before_load.reset();
+    m_recovery = {};
+    m_over_us.reset();
+    ClearSlow();
+    m_quit.reset();
+    m_start_held = 0;
+    m_frame_differs = false;
+    m_ran.reset();
+    m_events.clear();
+    m_new_frame = true;
+    m_picked = {};
+    m_rules = {};
+    m_shown.clear();
+    if (!WaitFor(system, [&] { return m_connected; }) || m_found)
+      return false;
+    if (!(m_record ? SendRecordedSetup() : Pick(system, g, stage_kind)) ||
+        !WaitForPicks(system, [&] { return m_next != nullptr; }))
+    {
+      return false;
+    }
+    // The guest is past its select screens with the host's setup in hand, so the match is loading now: from
+    // here libomc gives the load 120 s (OMC_LEFT load / load-here). Before this, a host already at the start
+    // waits 90 s for it (OMC_LEFT start / picks).
+    if (!m_host)
+      omc_accept(m_session.get());
+    m_setup = *m_next;
+    m_next.reset();
+    // That select ended. Until the next one, SelectExit would override the player's results pad
+    // with neutral input even after the join panel closed.
+    m_chose = false;
+    // Whatever was pressed there isn't for after the match.
+    if (m_menu)
+      JoinPanel::Close();
+    return true;
+  }
+
+  bool SendRecordedSetup()
+  {
+    if (!m_host)
+      return true;
+    std::size_t size = 0;
+    const u8* setup = omc_record_setup(m_record.get(), &size);
+    const u8 mine = static_cast<u8>(1 << m_play);
+    const u8 all = static_cast<u8>(1 << m_record_ports[0] | 1 << m_record_ports[1]);
+    // The recorded match's rules, so the barrier keeps them (a "1v1-friends" match plays its host's).
+    auto recorded = std::make_unique<omc_bpp0_setup>();
+    if (setup && Mode() == OMC_BPP0_FRIENDS && omc_bpp0_setup_decode(recorded.get(), setup, size) == 0)
+    {
+      m_rules.friends = true;
+      std::copy(std::begin(recorded->set_rule), std::end(recorded->set_rule), m_rules.rule.begin());
+      m_rules.items = recorded->set_rule[0x0C];
+      m_rules.hazards = recorded->hazards_off;
+    }
+    return setup && omc_setup(m_session.get(), setup, size, mine, all & ~mine) == 0;
+  }
+
+  // Read the panel we advertised in our picks even if the host's SETUP has already arrived.
+  // OnSetup takes the actual match input port (m_play) from that SETUP.
+  u8 PickPort() const { return SecondSeat::SelectPorts(m_host).own; }
+
+  // This player's character and stage, as chosen on this machine's select screens.
+  bool Pick(Core::System& system, const Guest& g, u32 stage_kind)
+  {
+    Picks mine;
+    const omc_bpp0_port player = SelectedPlayer(g, PickPort());
+    if (!ValidCharacter(player.character))
+      return false;
+    mine.character = player.character;
+    mine.costume = player.costume;
+    mine.ready = true;
+    if (stage_kind == 0)
+      stage_kind = SelectedStage(g);
+    if (ValidStage(stage_kind))
+      mine.stage = static_cast<u16>(stage_kind);
+    // Test seats only: ORCA_TEST_STAGE=<hex stage kind> picks this player's stage, which counts when
+    // this game hosts (with ORCA_TEST_DEV_GAME set on an online build).
+    if (const char* test = std::getenv("ORCA_TEST_STAGE"); test && Orca::UX::TestKnobsAllowed())
+    {
+      const unsigned long kind = std::strtoul(test, nullptr, 16);
+      if (ValidStage(static_cast<u32>(kind)))
+      {
+        mine.stage = static_cast<u16>(kind);
+        NOTICE_LOG_FMT(ROLLBACK, "omc: test stage {:#x} (ORCA_TEST_STAGE)", mine.stage);
+      }
+    }
+    m_picked = mine;
+    // The host set the match up from the picks sent as this player left the character select.
+    if (!m_host && m_next)
+    {
+      if (m_next->ports[m_play].character == mine.character)
+        return true;
+      Leave("error", "Your pick changed after the match was set up");
+      return false;
+    }
+    const auto proposal = EncodePicks(mine, PickPort());
+    if (omc_propose(m_session.get(), proposal.data(), proposal.size()) != 0)
+      return false;
+    if (!m_host)
+      return true;
+    if (!WaitForPicks(system, [&] { return m_their_picks.ready; }))
+      return false;
+    Picks theirs = m_their_picks;
+    theirs.costume = LoadableCostume(g, theirs.character, theirs.costume);
+    // Two players with the same pick must still look different.
+    if (theirs.character == mine.character && theirs.costume == mine.costume)
+      theirs.costume = OtherCostume(g, theirs.character, theirs.costume);
+    ChooseRules(g);
+    const auto setup = BuildSetup({mine, theirs}, ChooseStage(mine.stage, theirs.stage), m_rules);
+    if (omc_setup(m_session.get(), setup.data(), setup.size(), 1 << 0, 1 << 1) == 0)
+      return true;
+    // The mode's rules refused this host's own setup: say which, and let the guest go (LEAVE "refused").
+    const std::string mode = Mode();
+    const int field = omc_bpp0_check(mode.c_str(), setup.data(), setup.size(), nullptr, 0, 1 << 0 | 1 << 1);
+    const std::string why = fmt::format("mode {} refuses its {}", mode, omc_bpp0_refusal(field));
+    ERROR_LOG_FMT(ROLLBACK, "omc: the host's setup was refused: {}", why);
+    Leave("refused", fmt::format("The match couldn't be set up ({})", why));
+    return false;
+  }
+
+  // The mode both sides agreed on ("" before they meet).
+  std::string Mode() const
+  {
+    omc_peer_info peer;
+    return m_session && omc_peer(m_session.get(), &peer) == 0 && peer.mode ? peer.mode : "";
+  }
+
+  // Host: the rules this match plays (at the setup; the barrier applies the same again), and the lines
+  // about them for this player's screen, each once a match.
+  void ChooseRules(const Guest& g)
+  {
+    // Test seats only: ORCA_TEST_RULES=<stocks>,<minutes>,<items 0-5>,<hazards 0|1> sets this
+    // game's own rules before the first match reads them, as its player would on the rules screen;
+    // later matches read whatever the game holds then.
+    static bool s_test_rules_set = false;
+    if (const char* test = std::getenv("ORCA_TEST_RULES");
+        test && !std::exchange(s_test_rules_set, true) && Orca::UX::TestKnobsAllowed())
+    {
+      unsigned stocks = 0, minutes = 0, items_set = 0, hazards_on = 0;
+      if (std::sscanf(test, "%u,%u,%u,%u", &stocks, &minutes, &items_set, &hazards_on) == 4)
+      {
+        SetHostRulesForTest(g, static_cast<u8>(stocks), static_cast<u8>(minutes), static_cast<u8>(items_set),
+                            hazards_on != 0);
+        NOTICE_LOG_FMT(ROLLBACK, "omc: test rules {} (ORCA_TEST_RULES)", test);
+      }
+    }
+    std::array<u8, 0x10> rule{};
+    u8 items = 0, hazards = 0x20;
+    const bool read = ReadHostRules(g, &rule, &items, &hazards);
+    auto s = std::make_unique<omc_bpp0_setup>();
+    std::vector<std::string> lines;
+    m_rules = {};
+    if (Mode() == OMC_BPP0_FRIENDS)
+    {
+      m_rules.friends = true;
+      if (read)
+      {
+        omc_bpp0_friends_rules(s.get(), rule.data(), items, hazards);
+        lines = RulesLeft(rule, items, hazards);
+      }
+      else
+      {
+        omc_bpp0_rules(s.get());
+        lines.push_back("Your rules can't be read; playing the standard rules (4 stocks, 8 minutes, no items)");
+      }
+      std::copy(std::begin(s->set_rule), std::end(s->set_rule), m_rules.rule.begin());
+      m_rules.items = s->set_rule[0x0C];
+      m_rules.hazards = s->hazards_off;
+    }
+    else if (read && m_code_modes)
+    {
+      // By code with a build that plays only 1v1: say so when the host's own rules differ.
+      auto standard = std::make_unique<omc_bpp0_setup>();
+      omc_bpp0_rules(standard.get());
+      const bool left = omc_bpp0_friends_rules(s.get(), rule.data(), items, hazards) != nullptr;
+      if (left || std::memcmp(s->set_rule, standard->set_rule, sizeof s->set_rule) != 0 ||
+          s->hazards_off != standard->hazards_off)
+      {
+        lines.push_back(Them() + "'s game plays the standard rules (4 stocks, 8 minutes, no items)");
+      }
+    }
+    for (const std::string& line : lines)
+    {
+      if (std::find(m_shown.begin(), m_shown.end(), line) != m_shown.end())
+        continue;
+      m_shown.push_back(line);
+      NOTICE_LOG_FMT(ROLLBACK, "omc: rules: {}", line);
+      OSD::AddMessage(line, OSD::Duration::VERY_LONG, OSD::Color::YELLOW);
+    }
+  }
+
+  bool AtStart(Core::System& system, const Guest& g) override
+  {
+    if (m_host)
+    {
+      std::vector<u8> bytes(OMC_BPP0_MAX_SETUP);
+      if (!ReadSetup(g, &m_setup) ||
+          omc_bpp0_add_value(m_setup.start, &m_setup.n_start, FEEDS_GPU, 1) != 0)
+      {
+        return GiveUp("the match's start can't be read");
+      }
+      // The rules the setup took, again: the start may change only what the mode lets it.
+      ApplyRules(&m_setup, m_rules);
+      bytes.resize(omc_bpp0_setup_encode(&m_setup, bytes.data(), bytes.size()));
+      if (omc_barrier(m_session.get(), bytes.data(), bytes.size()) != 0)
+        return GiveUp("the match's start was refused");
+    }
+    else
+    {
+      if (!WaitFor(system, [&] { return m_barrier != nullptr; }))
+        return GiveUp("the host never got to the match's start");
+      m_setup = *m_barrier;
+    }
+    std::string skipped;
+    const std::string refused = WriteBarrier(g, m_setup, &skipped);
+    omc_bpp0_l1 l1;
+    const u64 hash = ReadL1(g, &l1);
+    NOTICE_LOG_FMT(ROLLBACK, "omc: at the start ({:016x}); refused: {}{}", hash,
+                   refused.empty() ? "none" : refused,
+                   skipped.empty() ? "" : "; menu task skipped: " + skipped);
+    HoldLoadForTest(system);
+    if (omc_ready(m_session.get(), hash) != 0 ||
+        !WaitFor(system, [&] { return m_started; }))
+    {
+      return GiveUp("the other side isn't at the same start");
+    }
+    return true;
+  }
+
+  // Test seats only: YG_HOLD_LOAD_S=<seconds> holds this game at the match's start, link alive, as a load
+  // that doesn't finish would. libomc's load limit then ends it (OMC_LEFT load / load-here).
+  void HoldLoadForTest(Core::System& system)
+  {
+    const char* const env = std::getenv("YG_HOLD_LOAD_S");
+    const long seconds = env ? std::strtol(env, nullptr, 10) : 0;
+    if (seconds <= 0)
+      return;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: holding the load {} s (YG_HOLD_LOAD_S)", seconds);
+    const u64 until = NowUs() + static_cast<u64>(seconds) * 1'000'000;
+    WaitFor(system, [&] { return NowUs() >= until; });
+  }
+
+  bool GiveUp(const char* why)
+  {
+    // Already closed with its own reason (the other player left, a load ran out): a wait that ended
+    // because of it adds no second error.
+    if (m_closed || !m_session)
+      return false;
+    ERROR_LOG_FMT(ROLLBACK, "omc: {}", why);
+    Leave("error", fmt::format("The match was ended: {}", why));
+    return false;
+  }
+
+  // ---- its frames ----
+
+  void SelectSnapshots(const Guest& g)
+  {
+    const auto* profile = Orca::ActiveProfile();
+    auto* module = Orca::Engine::ActiveModule();
+    const char* reason;
+    if (EnvVar("YG_REGION_MODE") == "0")
+      reason = "YG_REGION_MODE=0";
+    else if (!module || !profile)
+      reason = "no active module or profile";
+    else if (LoadWait::TimedOut() || !LoadWait::Settled(g))
+      reason = "initial I/O did not settle";
+    else
+    {
+      m_port->TryBeginRegionMode(*profile, module->Describe().rollback_regions);
+      if (m_port->RegionMode())
+      {
+        SaveRecoveryPoint(m_setup.start_frame);
+        if (m_virtual)
+        {
+          m_recovery.fault = EnvVar("YG_TEST_REGION_FAIL");
+          LoadWait::SetTimeoutForTest(m_recovery.fault == "timeout");
+        }
+      }
+      return;
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Using whole snapshots for this session: {}", reason);
+  }
+
+  void NextFrame(Core::System& system, const Guest& g) override
+  {
+    if (!m_port)
+    {
+      if (m_virtual)
+      {
+        m_virtual->Ready();
+        if (!WaitFor(system, [&] { return m_virtual->BothReady(); }))
+        {
+          End();
+          return;
+        }
+      }
+      const auto clock = m_virtual ? std::optional{m_virtual->Clock().Source()} : std::nullopt;
+      m_port = std::make_unique<Rollback::RingPort>(system, MAX_PREDICTION, false, clock);
+      SelectSnapshots(g);
+      if (!m_virtual)
+        Core::SetIsThrottlerTempDisabled(false);
+      else
+        m_virtual_stats.Begin(system);
+    }
+    if (m_virtual && m_ran)
+      m_virtual_stats.EndPass(m_port->Resimulating());
+    if (m_ran)
+    {
+      Orca::Audio::Nw4rHooks::EndPass();
+      FrameRan(g);
+    }
+    // Check every deferred boundary before processing even the first queued save/load.
+    // Another Wait at the loop top will clear the timeout flag.
+    if (m_port->RegionMode() && LoadWait::TimedOut())
+      RecoverWhole(m_recovery.first + static_cast<u32>(m_recovery.pads.size()), "I/O timeout");
+    m_ran.reset();
+
+    Stall stall{NowUs()};
+    bool waited = false;
+    while (true)
+    {
+      while (m_recovery.next || !m_events.empty())
+      {
+        // Keep libomc's event storage alive until the requested state exists again.
+        if (m_recovery.next)
+        {
+          if (RebuildWhole(system))
+            return;
+          continue;
+        }
+        const omc_event e = m_events.front();
+        m_events.pop_front();
+        if (RunEvent(system, e))
+        {
+          if (waited)
+            m_port->ResetPacing();
+          return;
+        }
+      }
+      // A rollback that ended without a new frame.
+      SetResimulating(system, false);
+      if (QuitIsFinal())
+        Leave("quit", "Match over: a player quit");
+      if (m_closed || m_over_us || Stopping(system))
+      {
+        ClearSlow();
+        End();
+        Idle(system, g, true);
+        return;
+      }
+      if (!m_new_frame)
+      {
+        waited = true;
+        const auto held_from = SlowClock::now();
+        {
+          // Waiting for the other side is not this machine's work (Orca/Perf.h), and neither are
+          // the sleeps and presents inside it.
+          Orca::Perf::StepScope perf_scope;
+          if (!m_virtual)
+            WaitForUpdate();
+        }
+        const auto held = SlowClock::now() - held_from;
+        m_slow_held += held;
+        Orca::Perf::AddWait(std::chrono::duration_cast<std::chrono::nanoseconds>(held));
+        StandStill(&stall);
+      }
+      else if (!m_virtual && RollBackEarly(system))
+      {
+        continue;
+      }
+      // Nothing runs past a quit: the game takes the match down a few frames later.
+      if (!m_quit)
+        AddInput(g);
+      m_new_frame = false;
+      if (!BeginUpdate(0))
+      {
+        End();
+        return;
+      }
+      const auto events = Update(NowUs());
+      m_events.assign(events.begin(), events.end());
+    }
+  }
+
+  // A wrong guess is put right as soon as the input is here, in the time the next frame waits for. An
+  // update without inputs only rolls back. The next frame's input is read when it is due.
+  bool RollBackEarly(Core::System& system)
+  {
+    if (!Rollback::CanRollBackEarly(system))
+      return false;
+    system.GetCoreTiming().SetEarlyPoll(
+        [this] { return m_events.empty() && !m_port->Resimulating() && WrongFrames() > 0; },
+        m_alive);
+    if (!Rollback::EarlyRollbackDue(system, [this] { return WrongFrames(); }))
+      return false;
+    const auto events = Update(NowUs());
+    m_events.assign(events.begin(), events.end());
+    return true;
+  }
+
+  int WrongFrames()
+  {
+    if (!m_session)
+      return 0;
+    ReceivePackets(0);
+    omc_stats stats{};
+    omc_get_stats(m_session.get(), &stats);
+    return static_cast<int>(stats.wrong_frames);
+  }
+
+  // Before `frame` runs: it and the frames after it use the inputs that came since the update, which
+  // saves another rollback.
+  void TakeLateInputs(u32 frame)
+  {
+    ReceivePackets(0);
+    omc_refresh(m_session.get(), frame);
+  }
+
+  // Continuous time sync (TimeTrim.h): every WINDOW first runs, the next WINDOW frames get a little
+  // longer when this side runs ahead of the other, a little shorter when behind. Pacing only.
+  void TrimPace()
+  {
+    if (!m_session || ++m_first_runs % Omc::TimeTrim::WINDOW != 0)
+      return;
+    omc_stats stats{};
+    omc_get_stats(m_session.get(), &stats);
+    const double frame_us = m_virtual ? m_virtual->Clock().FrameUs() : FRAME_US;
+    const double per_frame = Omc::TimeTrim::PerFrameUs(stats.frames_ahead, frame_us);
+    m_trim.Add(stats.frames_ahead, per_frame);
+    m_port->StretchPacing(std::chrono::microseconds{std::lround(per_frame)},
+                          Omc::TimeTrim::WINDOW);
+  }
+
+  // Only the first frame and corrected, confirmed prefixes are safe restart points.
+  // Refresh the independent Whole image so a lost COW log needs only a short replay.
+  void SaveRecoveryPoint(u32 frame)
+  {
+    using Timer = std::chrono::steady_clock;
+    const bool measure = Rollback::Diag::SnapTime();
+    const auto start = measure ? Timer::now() : Timer::time_point{};
+    const auto bytes = m_port->SaveRecoveryPoint();
+    if (measure)
+    {
+      const double ms = std::chrono::duration<double, std::milli>(Timer::now() - start).count();
+      if (!m_recovery.copies)
+        m_recovery.start = start;
+      const double seconds = std::chrono::duration<double>(start - m_recovery.start).count();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "omc: recovery frame {}, {} RAM bytes, {:.3f} ms, {:.3f} copies/s",
+                     frame, bytes, ms, seconds > 0 ? m_recovery.copies / seconds : 0.0);
+      ++m_recovery.copies;
+    }
+    m_recovery.first = frame;
+    m_recovery.waited = LoadWait::WaitedTicks();
+    m_recovery.pads.clear();
+  }
+
+  void FailRollback()
+  {
+    m_events.clear();
+    m_recovery = {};
+    GiveUp("a rollback state could not be restored");
+  }
+
+  void RecoverWhole(u32 target, const char* reason)
+  {
+    if (!m_port->RegionMode())
+      return FailRollback();
+
+    WARN_LOG_FMT(ROLLBACK, "omc: switching to Whole after {} at {}, rebuilding from {}", reason,
+                 target, m_recovery.first);
+    if (!m_port->RecoverWhole() || target < m_recovery.first ||
+        target - m_recovery.first > m_recovery.pads.size())
+      return FailRollback();
+
+    LoadWait::SetWaitedTicks(m_recovery.waited);
+    m_recovery.pads.resize(target - m_recovery.first);
+    m_recovery.next = m_recovery.first;
+  }
+
+  // Replay only the passes that produced this timeline, without advancing libomc, resampling
+  // inputs or reporting results twice. Recreate every possible outstanding rollback target.
+  bool RebuildWhole(Core::System& system)
+  {
+    const u32 frame = *m_recovery.next;
+    const size_t index = frame - m_recovery.first;
+    if (m_recovery.pads.size() - index <= MAX_PREDICTION)
+    {
+      if (!m_port->Save(static_cast<int>(frame)))
+      {
+        FailRollback();
+        return false;
+      }
+      m_waited[frame % m_waited.size()] = LoadWait::WaitedTicks();
+    }
+    if (index == m_recovery.pads.size())
+    {
+      SetResimulating(system, false);
+      m_port->ResetPacing();
+      m_recovery = {};
+      return false;
+    }
+    SetResimulating(system, true);
+    Rollback::RerunHide::SetRerunFollows(index + 1 < m_recovery.pads.size());
+    m_port->SetPads(static_cast<int>(frame), Orca::Net::Pads{});
+    m_pads = m_recovery.pads[index];
+    ++*m_recovery.next;
+    return true;
+  }
+
+  // The session counts time in updates, one a frame. Waiting for the other side: sooner when
+  // something came, else a frame later.
+  void WaitForUpdate()
+  {
+    bool came = false;
+    while (true)
+    {
+      const u64 since = NowUs() - m_updated_us;
+      if (since >= FRAME_US || (came && since >= PACKET_WAIT_US))
+        return;
+      came |= ReceivePacket(PACKET_WAIT_US) == Came::Theirs;
+    }
+  }
+
+  void SetResimulating(Core::System& system, bool resimulating)
+  {
+    m_port->SetResimulating(resimulating);
+    if (resimulating || m_port->RegionMode() || !m_waited_before_load)
+      return;
+    // The schedule is the one from before the load: the frames may have waited longer this time.
+    LoadWait::SkipOnSchedule(system, LoadWait::WaitedTicks() - *m_waited_before_load);
+    m_waited_before_load.reset();
+  }
+
+  // True: a frame is to run.
+  bool RunEvent(Core::System& system, const omc_event& e)
+  {
+    const int frame = static_cast<int>(e.frame);
+    switch (e.type)
+    {
+    case OMC_SAVE:
+    {
+      TakeLateInputs(e.frame);
+      omc_stats stats{};
+      omc_get_stats(m_session.get(), &stats);
+      // Late inputs can confirm a frame whose previous predictions still need correcting.
+      constexpr u32 checkpoint_interval = 120;
+      if (m_port->RegionMode() && e.frame >= m_recovery.first + checkpoint_interval &&
+          stats.confirmed >= e.frame && stats.frame - stats.wrong_frames >= e.frame)
+        SaveRecoveryPoint(e.frame);
+      if (!m_events.empty() && m_events.front().rolling_back && stats.confirmed > e.frame)
+        return false;
+      if (m_recovery.fault == "save" && e.frame >= 300)
+        m_port->DropRegionTrackingForTest();
+      if (!m_port->Save(frame))
+        RecoverWhole(e.frame, "save failure");
+      else if (!m_port->RegionMode())
+        m_waited[e.frame % m_waited.size()] = LoadWait::WaitedTicks();
+      return false;
+    }
+    case OMC_LOAD:
+      if (m_recovery.fault == "load" && e.frame >= 300)
+        m_port->DropRegionTrackingForTest();
+      if (!m_port->Load(frame))
+      {
+        // Retry this load from Whole before consuming any of its queued advances. A
+        // failed restore (including the retry) discards the entire batch.
+        m_events.push_front(e);
+        RecoverWhole(e.frame, "load failure");
+        return false;
+      }
+      if (!m_port->RegionMode())
+      {
+        if (!m_waited_before_load)
+          m_waited_before_load = LoadWait::WaitedTicks();
+        LoadWait::SetWaitedTicks(m_waited[e.frame % m_waited.size()]);
+      }
+      TakeLateInputs(e.frame);
+      return false;
+    case OMC_ADVANCE:
+    {
+      SetResimulating(system, e.rolling_back != 0);
+      // A re-run that another re-run follows is never shown (Rollback/RerunHide.h).
+      Rollback::RerunHide::SetRerunFollows(
+          e.rolling_back != 0 &&
+          std::any_of(m_events.begin(), m_events.end(), [](const omc_event& next) {
+            return next.type == OMC_ADVANCE && next.rolling_back != 0;
+          }));
+      if (e.rolling_back)
+        ++m_rerun_frames;
+      else
+        TrimPace();
+      m_port->BeginSoundPass(frame);
+      m_port->SetPads(frame, Orca::Net::Pads{});
+      u32 n = 0;
+      for (u32 port = 0; port < 4; ++port)
+      {
+        if (PlayedPorts(m_setup) >> port & 1)
+          std::memcpy(m_pads[port].data(), e.inputs + OMC_BPP0_PAD_BYTES * n++, OMC_BPP0_PAD_BYTES);
+      }
+      if (m_port->RegionMode())
+      {
+        // A corrected pass replaces the old prediction and invalidates its suffix.
+        if (e.frame < m_recovery.first || e.frame - m_recovery.first > m_recovery.pads.size())
+        {
+          m_ran.reset();
+          FailRollback();
+          return false;
+        }
+        m_recovery.pads.resize(e.frame - m_recovery.first);
+        m_recovery.pads.push_back(m_pads);
+      }
+      m_new_frame = m_new_frame || !e.rolling_back;
+      m_ran = e.frame;
+      if (m_virtual)
+        m_virtual_stats.pass_start = std::chrono::steady_clock::now();
+      if (!e.rolling_back && !m_record)
+        NoteSlow(static_cast<int>(e.frame));
+      return true;
+    }
+    default:
+      OnEvent(e);
+      return false;
+    }
+  }
+
+  void AddInput(const Guest& g)
+  {
+    m_last_read_us.store(NowUs());
+    if (!m_record)
+    {
+      PadSource source = PadSource::None;
+      GCPadStatus pad = ReadLocalPad(&source);
+      const std::optional<GCPadStatus> raw = m_suggest ? PeekPad(source) : std::nullopt;
+      m_start_held = (pad.button & PAD_BUTTON_START) != 0 ? m_start_held + 1 : 0;
+      if (m_start_held < START_HOLD && StartNeedsHold(g))
+        pad.button &= ~PAD_BUTTON_START;
+      const auto input = GamePad(pad, m_setup.pad_layout[m_play]);
+      if (m_suggest)
+        PublishFrameRead(source, raw, pad, input);
+      omc_add_input(m_session.get(), m_play, input.data());
+      return;
+    }
+    omc_stats stats{};
+    omc_get_stats(m_session.get(), &stats);
+    m_record_read.store(stats.frame);
+    // Input given now is played m_delay frames later. The last frames have none that late.
+    const u8* input = nullptr;
+    for (u32 ahead = m_delay + 1; !input && ahead-- != 0;)
+      input = omc_record_input(m_record.get(), stats.frame + ahead);
+    if (input)
+      omc_add_input(m_session.get(), m_play,
+                    input + (m_play == m_record_ports[1] ? OMC_BPP0_PAD_BYTES : 0));
+  }
+
+  // The slow notice, the same as Orca's own online matches (Rollback::OnlineMatch::SlowPace): after ten
+  // whole seconds in a row each under 45 fps, an on-screen line on both sides, again every minute while it
+  // lasts. The side held on the other's inputs for a quarter of that time is the fast one. The app gets
+  // "orca slow mine|theirs|over". The match plays on either way.
+  using SlowPace = Rollback::OnlineMatch::SlowPace;
+  using SlowClock = SlowPace::Clock;
+  void NoteSlow(int frame)
+  {
+    const auto now = SlowClock::now();
+    const SlowPace::Verdict verdict = m_slow_pace.Update(now, frame, m_slow_held);
+    if (verdict == m_slow_shown)
+    {
+      if (verdict != SlowPace::Verdict::Normal && now - m_slow_shown_at >= std::chrono::minutes{1})
+      {
+        m_slow_shown_at = now;
+        ShowSlow(verdict);
+      }
+      return;
+    }
+    m_slow_shown = verdict;
+    m_slow_shown_at = now;
+    const char* which = verdict == SlowPace::Verdict::Mine   ? "mine" :
+                        verdict == SlowPace::Verdict::Theirs ? "theirs" :
+                                                               "over";
+    NOTICE_LOG_FMT(ROLLBACK, "omc: slow match: {} (under {} fps for {} s)", which, SlowPace::SLOW_FPS,
+                   SlowPace::SLOW_FOR);
+    Orca::Status::Line(fmt::format("orca slow {}", which));
+    ShowSlow(verdict);
+  }
+
+  static void ShowSlow(SlowPace::Verdict verdict)
+  {
+    if (verdict == SlowPace::Verdict::Normal)
+      return;
+    OSD::AddMessage(verdict == SlowPace::Verdict::Mine ?
+                        "Your computer is running this match slowly." :
+                        "The other player's computer is running this match slowly.",
+                    8000);
+  }
+
+  void ClearSlow()
+  {
+    if (m_slow_shown != SlowPace::Verdict::Normal)
+      Orca::Status::Line("orca slow over");
+    m_slow_pace.Clear();
+    m_slow_held = {};
+    m_slow_shown = SlowPace::Verdict::Normal;
+  }
+
+  void FrameRan(const Guest& g)
+  {
+    const u32 frame = *m_ran;
+    if (!m_record || frame % OMC_BPP0_EVERY == 0)
+    {
+      omc_bpp0_l1 l1;
+      const u64 hash = ReadL1(g, &l1);
+      // The pause screen stops the game's own count.
+      if (l1.game_frame != frame && !std::exchange(m_frame_differs, true))
+        WARN_LOG_FMT(ROLLBACK, "omc: the game is at {}, not {}", l1.game_frame, frame);
+      // Live only: a record ends at its last checkpoint whatever the game says.
+      const bool over = IsOver(g, l1, frame) || (!m_record && OvertimeDraw(l1, frame));
+      const bool quit = !over && QuitRequested(g);
+      if (frame % OMC_BPP0_EVERY == 0)
+        omc_add_hash(m_session.get(), frame, quit ? 0 : hash);
+      // Test seats only: every 20 s, how far the checkpoints got and what the game's own state says,
+      // so a match that never ends shows whether the two sides still agree.
+      if (!m_record && frame % (OMC_BPP0_EVERY * 40) == 0 && Orca::UX::TestKnobsAllowed())
+      {
+        omc_stats stats{};
+        omc_get_stats(m_session.get(), &stats);
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "omc: test progress: frame {}, {} checkpoints equal so far, confirmed {}; timer {}, "
+                       "game set {}, stocks {}/{}, hash {:016x}",
+                       frame, stats.checks_equal, stats.confirmed, l1.timer, l1.game_set,
+                       l1.fighter[0].stocks, l1.fighter[1].stocks, hash);
+      }
+      if (quit && (!m_quit || frame < *m_quit))
+        m_quit = frame;
+      else if (!quit && m_quit && frame <= *m_quit)
+        m_quit.reset();  // a rollback took it back
+      if (m_record ? frame == LastCheckpoint() : GameSetAt(over, frame))
+      {
+        const omc_result result = Result(l1, frame, hash);
+        omc_finish(m_session.get(), &result);
+      }
+    }
+  }
+
+  bool QuitIsFinal() const
+  {
+    if (!m_quit || !m_session)
+      return false;
+    omc_stats stats{};
+    omc_get_stats(m_session.get(), &stats);
+    // Frames that ran on a wrong guess still have to run again, and that may take the quit back.
+    return stats.confirmed > *m_quit && stats.frame - stats.wrong_frames > *m_quit;
+  }
+
+  // Up to a record's last checkpoint, whatever the game says.
+  u32 LastCheckpoint() const
+  {
+    u32 frame = 0;
+    u64 hash = 0;
+    const auto count = omc_record_hash_count(m_record.get());
+    if (count > 0)
+      omc_record_hash_at(m_record.get(), count - 1, &frame, &hash);
+    return frame;
+  }
+
+  // Game set, but not a tie's: that goes on to sudden death.
+  bool IsOver(const Guest& g, const omc_bpp0_l1& l1, u32 frame)
+  {
+    while (!m_sudden_death.empty() && m_sudden_death.back() >= frame)
+      m_sudden_death.pop_back();  // a rollback took it back
+    const size_t step = m_sudden_death.size();
+    if (step == 0)
+    {
+      if (!l1.game_set || !SuddenDeathFollows(g))
+        return l1.game_set;
+    }
+    else
+    {
+      const bool shown = SceneShowsGameSet(g);
+      if (step == 3)
+        return shown;
+      if (shown != (step == 1))
+        return false;
+    }
+    m_sudden_death.push_back(frame);
+    NOTICE_LOG_FMT(ROLLBACK, "omc: {} at {}",
+                   std::array{"a tie", "the tie's game set", "sudden death"}[step], frame);
+    return false;
+  }
+
+  // Each time the clock runs out and the game gives the level players more time: the frame, and
+  // the stocks and damage then. Both sides read the same game state on every frame, so they reach the
+  // limit on the same frame; a rollback takes back what it re-runs.
+  bool OvertimeDraw(const omc_bpp0_l1& l1, u32 frame)
+  {
+    while (!m_overtime.empty() && m_overtime.back().frame >= frame)
+      m_overtime.pop_back();
+    const auto& before = m_timers[(frame - 1) % m_timers.size()];
+    if (before.frame == frame - 1 && before.read && before.timer <= 1 && l1.timer > before.timer &&
+        !l1.game_set && DeadOvertimes() < OVERTIME_LIMIT)
+    {
+      m_overtime.push_back({frame,
+                            {l1.fighter[0].stocks, l1.fighter[0].damage, l1.fighter[1].stocks,
+                             l1.fighter[1].damage}});
+      NOTICE_LOG_FMT(ROLLBACK, "omc: overtime at {} ({} frames more), {} in a row with nothing changing",
+                     frame, l1.timer, DeadOvertimes());
+      if (DeadOvertimes() == OVERTIME_LIMIT)
+        NOTICE_LOG_FMT(ROLLBACK, "omc: {} overtimes with no stock or damage changing: a draw at {}",
+                       OVERTIME_LIMIT, frame);
+    }
+    m_timers[frame % m_timers.size()] = {frame, l1.timer, true};
+    return DeadOvertimes() >= OVERTIME_LIMIT;
+  }
+
+  // The overtimes since a stock or damage last changed.
+  std::size_t DeadOvertimes() const
+  {
+    std::size_t n = 0;
+    for (auto it = m_overtime.rbegin(); it != m_overtime.rend() && it->state == m_overtime.back().state;
+         ++it)
+      ++n;
+    return n;
+  }
+
+  // The match a draw ended still runs its overtime: once the result is in, the game quits it as its
+  // pause screen would, and goes on as after any match.
+  void QuitDrawnMatch(const Guest& g)
+  {
+    if (DeadOvertimes() >= OVERTIME_LIMIT && m_over_us && InFight(g) && !QuitRequested(g))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the drawn match's game quits");
+      RequestQuit(g);
+    }
+  }
+
+  // The frame that ends the match. A rollback can take that back.
+  bool GameSetAt(bool over, u32 frame)
+  {
+    if (m_game_set && frame > *m_game_set)
+      return false;
+    m_game_set = over ? std::optional<u32>(frame) : std::nullopt;
+    return m_game_set.has_value();
+  }
+
+  omc_result Result(const omc_bpp0_l1& l1, u32 frame, u64 hash) const
+  {
+    omc_result r{};
+    r.final_frame = frame;
+    r.final_l1 = hash;
+    if (m_record)
+      return r;
+    for (u32 port = 0; port < 4; ++port)
+    {
+      if (!(PlayedPorts(m_setup) >> port & 1))
+        continue;
+      const omc_bpp0_fighter& f = l1.fighter[r.n_ports];
+      omc_port_result& p = r.ports[r.n_ports++];
+      p.port = static_cast<u8>(port);
+      p.stocks = static_cast<u8>(std::min<u32>(f.stocks, 255));
+      p.damage_bits = f.damage;
+    }
+    // More stocks, then less damage; level on both: both first.
+    const auto behind = [](const omc_port_result& a, const omc_port_result& b) {
+      if (a.stocks != b.stocks)
+        return a.stocks < b.stocks;
+      return std::bit_cast<float>(a.damage_bits) > std::bit_cast<float>(b.damage_bits);
+    };
+    // A dead overtime ends as a draw whatever the damage (the screen says so): both first.
+    const bool draw = DeadOvertimes() >= OVERTIME_LIMIT;
+    r.ports[0].placement = !draw && behind(r.ports[0], r.ports[1]) ? 2 : 1;
+    r.ports[1].placement = !draw && behind(r.ports[1], r.ports[0]) ? 2 : 1;
+    return r;
+  }
+
+  // ---- after it ----
+
+  // omc_stats counts rollbacks, not re-run frames: those are counted here, at each re-run ADVANCE.
+  SpeedFacts Speed() const override
+  {
+    SpeedFacts facts;
+    facts.live = true;
+    facts.over = m_closed || m_over_us.has_value();
+    facts.peers = m_session && m_connected && !m_closed ? 1 : 0;
+    facts.rerun_total = m_rerun_frames;
+    return facts;
+  }
+
+  void Left() override
+  {
+    if (!m_over_us)
+      Leave("quit", "You left the match");
+  }
+
+  // Without the other player there is no match: the game goes back to its menus, once the player
+  // could read why.
+  void LeaveAloneMatch(const Guest& g)
+  {
+    if (!m_online || !Waiting() || m_game_set || !InFight(g) || ++m_alone != ALONE_FRAMES)
+      return;
+    if (!QuitRequested(g))
+      RequestQuit(g);
+  }
+
+  void EndEntry()
+  {
+    if (!m_found)
+      return;
+    SelectExit::Stop();
+    if (m_found->next_prompt_us)
+      OSD::DiscardTypedMessage(WAITING_MESSAGE);
+    m_found.reset();
+  }
+
+  // Only the first menu after connecting gets a move. Until then a select can still
+  // belong to the last match, so backing out of it must not leave the new pairing.
+  void FoundOpponent(Core::System& system)
+  {
+    const Core::CPUThreadGuard guard(system);
+    Orca::UX::GuardMemory memory(guard);
+    auto& entry = *m_found;
+    const u64 now = NowUs();
+    const bool entered = entry.Advance(memory);
+    if (!std::exchange(entry.logged, true))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: opponent connected on {}: {}", Orca::UX::ReadSceneName(memory),
+                     entered              ? "taking the Versus character select exit" :
+                     SelectExit::Active() ? "pressing through to the main menu for Versus" :
+                                            "waiting for the main menu for Versus");
+    }
+    if (entered)
+    {
+      EndEntry();
+      Core::DisplayMessage(fmt::format("Found {}", ThemInLine()), MESSAGE_MS);
+      return;
+    }
+    if (!SelectExit::Active() && now >= entry.next_prompt_us)
+    {
+      OSD::AddTypedMessage(WAITING_MESSAGE, "Finish this screen to start the match", MESSAGE_MS);
+      entry.next_prompt_us = now + WAITING_US;
+    }
+  }
+
+  // A waiting panel leaves the pad to the game only before the game first reaches its menus, while
+  // its boot can ask a question of its own (a first start's save file). From the main menu on, A
+  // would pick or open things behind the panel, so the panel keeps the pad.
+  void ReachMenus(const Guest& g)
+  {
+    if (m_reached_menus)
+      return;
+    if (!CurrentScene(g, "muMenuMain") && !CurrentScene(g, "scSelctCharacter") &&
+        !CurrentScene(g, "scSelStage") && !InMatchScene(g))
+    {
+      return;
+    }
+    m_reached_menus = true;
+    Orca::UX::TextEntry::SetPadToGame(false);
+    NOTICE_LOG_FMT(ROLLBACK, "omc: the game reached its menus: a waiting panel keeps the pad now");
+  }
+
+  // The first match start: the game finished writing a new save long ago (the menus come too
+  // soon after the save question). Keep it so the next start doesn't ask; a clean shutdown is
+  // the other safe point (Core::CleanUpWiiFileSystemContents).
+  void KeepSaveAtFirstMatch(const Guest& g)
+  {
+    if (m_kept_save || (!InMatchScene(g) && !MatchScenePending(g)))
+      return;
+    m_kept_save = true;
+    Core::KeepFirstSessionSave("first match start");
+  }
+
+  void Idle(Core::System& system, const Guest& g, bool boundary) override
+  {
+    // Only between frames: it resets the rollback's state.
+    if (boundary && m_port && !DrivesPacing())
+    {
+      LoadWait::SetTimeoutForTest(false);
+      m_port.reset();
+    }
+    // Not while a match loads: that match needs its session.
+    if (boundary && m_menu && Waiting() && !InMatchScene(g))
+      Menu(system, CurrentScene(g, "scVsResult").has_value());
+    if (boundary)
+    {
+      // A menu can disappear before the eight seconds are up. The same line is used for picks
+      // once online, so release it before showing any waiting message.
+      if (m_hint_until_us && (NowUs() >= m_hint_until_us || Orca::UX::TextEntry::Capturing() ||
+                              !CanShowMenuHint(system)))
+      {
+        OSD::DiscardTypedMessage(WAITING_MESSAGE);
+        m_hint_until_us = 0;
+      }
+      ReachMenus(g);
+      KeepSaveAtFirstMatch(g);
+      if (m_found)
+        FoundOpponent(system);
+      else
+        SelectExit::Frame(g);
+      // Back out of character select, there is no next match with this player.
+      if (CurrentScene(g, "scSelctCharacter"))
+      {
+        m_chose = m_connected && Waiting() && !m_found;
+        // The select Online -> Casual opened is Orca's queue select: one panel, no join.
+        if (m_casual_select)
+        {
+          if (const auto pick = MakePlainVersusSelect(g))
+          {
+            NOTICE_LOG_FMT(ROLLBACK, "omc: Casual's select (pick {}) is the versus select", *pick);
+            m_casual_select = false;
+          }
+        }
+      }
+      else if (CurrentScene(g, "muMenuMain"))
+      {
+        m_left_select = false;
+        m_casual_select = false;
+        // Join code or menu alike: the other side hears it now, not after its 60 s wait.
+        if (std::exchange(m_chose, false))
+          Leave("quit", "You left the other player");
+      }
+      if (!m_record && !m_found)
+      {
+        TellTheyAreReady(g);
+        HoldForPicks(system, g);
+      }
+    }
+    // Every live match, by menu, join code or a matchmaker's go: one controller per side picks,
+    // and the second seat shows the other player's pick.
+    if (boundary && !m_record)
+    {
+      SecondSeat::Frame(g, m_connected && !m_closed && !m_found, m_online,
+                        SecondSeat::SelectPorts(m_host), m_their_live);
+      if (!m_found)
+        SendLivePick(g);
+    }
+    if (boundary && m_menu && !m_found)
+      LeaveAloneMatch(g);
+    if (boundary)
+      QuitDrawnMatch(g);
+    if (!m_virtual || (boundary && !m_finished))
+      Poll(0);
+    // A moment for the other side to hear the last of it.
+    if (!m_virtual && boundary && m_record && m_over_us && NowUs() - *m_over_us >= LINGER_US)
+      m_finished = true;
+  }
+
+  // The other player left the character select (their Start): only this one's Start holds the
+  // match. One line, again every WAITING_US, gone as this select ends.
+  void TellTheyAreReady(const Guest& g)
+  {
+    const bool theirs = m_their_picks.ready || m_next != nullptr;
+    const bool picking =
+        m_session && m_connected && !m_closed && CurrentScene(g, "scSelctCharacter").has_value();
+    if (!theirs || !picking)
+    {
+      if (std::exchange(m_told_ready_us, 0) != 0)
+        OSD::DiscardTypedMessage(WAITING_MESSAGE);
+      return;
+    }
+    const u64 now = NowUs();
+    if (m_told_ready_us != 0 && now - m_told_ready_us < WAITING_US)
+      return;
+    if (m_told_ready_us == 0)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the other player pressed Start; this player still picks");
+    OSD::AddTypedMessage(WAITING_MESSAGE,
+                         fmt::format("{} is ready · press START", Them()),
+                         static_cast<u32>(WAITING_US / 1000 + 1500));
+    m_told_ready_us = now;
+  }
+
+  // Each side's picks go to the other as it leaves the character select, and neither goes past the
+  // stage select until the other's have come: then both copies load the match, or neither does.
+  void HoldForPicks(Core::System& system, const Guest& g)
+  {
+    if (!m_session || !m_connected || m_closed || !Waiting() || m_next)
+      return;
+    const auto propose = [this](const Picks& picks) {
+      const auto bytes = EncodePicks(picks, PickPort());
+      return omc_propose(m_session.get(), bytes.data(), bytes.size()) == 0;
+    };
+    if (CurrentScene(g, "scSelctCharacter"))
+    {
+      // Back to choose again: what was sent no longer holds.
+      if (std::exchange(m_early, false))
+      {
+        Picks again = m_picked;
+        again.ready = false;
+        propose(again);
+        m_picked = {};
+      }
+      return;
+    }
+    if (!CurrentScene(g, "scSelStage"))
+      return;
+    if (!m_early)
+    {
+      const omc_bpp0_port player = SelectedPlayer(g, PickPort());
+      if (!ValidCharacter(player.character))
+        return;
+      Picks mine;
+      mine.character = player.character;
+      mine.costume = player.costume;
+      mine.ready = true;
+      if (!propose(mine))
+        return;
+      m_picked = mine;
+      m_early = true;
+    }
+    // The host's SETUP can come with no PROPOSAL of its own, or in the same batch as it (OnSetup
+    // clears their picks): the setup holds the picks too, so it ends the wait as well.
+    WaitForPicks(system, [&] { return m_their_picks.ready || m_next != nullptr; });
+    if (!m_their_picks.ready && m_next)
+      NOTICE_LOG_FMT(ROLLBACK, "omc: the host's setup came before its picks; going on with the setup");
+  }
+
+  // This player's pick, as it changes on the character select, for the other side to show: libomc's
+  // SELECT (0.2), the profile's picks with ready 0, hovering included. Builds before it skip the
+  // packet, and it never binds: the match is still set up from the PROPOSALs sent as the select ends.
+  void SendLivePick(const Guest& g)
+  {
+    const SelectPanel own = ReadSelectPanel(g, PickPort());
+    if (!own.readable)
+    {
+      // Each select sends it again: the other side may have a new one since.
+      m_sent_live.reset();
+      return;
+    }
+    if (!m_session || !m_connected || m_closed || own.kind != 1 || own.flying)
+      return;
+    const auto character = SlotCharacter(g, own.character);
+    if (!character)
+      return;  // over no fighter, or Random: the game picks it as the select ends
+    // The token down: the exact pick. In the hand over a fighter: that fighter, costume 0, as
+    // Brawlback and Brawl Online send it.
+    Picks live;
+    live.character = *character;
+    live.costume = own.in_hand ? 0 : CostumeFile(g, *character, static_cast<u8>(own.costume));
+    const std::pair sent{live.character, live.costume};
+    if (m_sent_live == sent)
+      return;
+    const auto picks = EncodePicks(live, PickPort());
+    // Refused while a match is set up or played: tried again next frame.
+    if (omc_select(m_session.get(), picks.data(), picks.size()) != 0)
+      return;
+    m_sent_live = sent;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: this player picked character {:#x} costume {}", live.character,
+                   live.costume);
+  }
+
+  const bool m_menu;
+  bool m_host = true;
+  std::string m_out;
+  // The app started this copy with no OMC_OUT: m_out is each match's own (Records.h), in m_room's name.
+  const bool m_keep_every = Records::KeepEveryMatch();
+  std::string m_room;
+  // The friend's room the last match failed to start in: the panel's Try again joins it again.
+  std::string m_retry_room;
+  // This match came from a friend's lobby in the app (a room, not Find a match): the panel offers
+  // Back to lobby rather than Find a match (JoinPanel::AskLobby). Kept until the next match.
+  bool m_lobby = false;
+  // The other player left a match in that lobby, which stays open: the panel waits there for the
+  // next friend (JoinPanel::WaitLobby), this copy back in the lobby's room (YouGame::WaitInRoom).
+  bool m_wait_lobby = false;
+  u64 m_hint_until_us = 0;
+  bool m_reached_menus = false;  // ReachMenus, CPU thread
+  bool m_kept_save = false;      // KeepSaveAtFirstMatch, CPU thread
+  bool m_room_gone = false;  // the room closed for good under this session: no Try again there
+  std::string m_message;  // the last match's end
+  // Find a match found this match.
+  bool m_queued = false;
+  std::string m_equiv;  // a YouGame match's replay-equivalence group (News::equiv)
+  QueueRules::End m_end{};  // set with m_over_us, kept if the session closes after the match
+  // The match whose signed result went out last.
+  std::optional<std::array<u8, 16>> m_receipt_match;
+  u8 m_play = 0;  // the port played here
+  bool m_pool = false;
+  u32 m_auto_delay = 0;
+  u32 m_fallback_delay = 0;
+  u32 m_delay = 0;  // frames between an input and the frame that plays it
+  std::unique_ptr<VirtualLink> m_virtual;
+  VirtualStats m_virtual_stats{};
+  omc_clock m_clock{};
+  UdpPtr m_udp;
+  // Receives m_udp on its own thread and stamps each packet as it arrives (Arrivals.h). Declared after
+  // m_udp, so it stops before the socket goes.
+  Omc::ArrivalReader m_arrivals;
+  // Input suggestions: the sampler, the lock its sends share with the session's, the frame read's lock and time.
+  Omc::PadSampler m_sampler;
+  mutable std::mutex m_send_lock;  // the session's sends, its socket reads, and the sampler's sends: one at a time
+  bool m_suggest = false;
+  struct FrameRead
+  {
+    bool has = false;
+    PadSource source = PadSource::None;
+    std::optional<GCPadStatus> raw;
+    u16 cleared = 0;
+    bool gated = false;
+    std::array<u8, OMC_BPP0_PAD_BYTES> input{};
+  };
+  std::mutex m_read_lock;  // m_frame_read: the CPU thread writes it each frame read, the sampler copies it
+  FrameRead m_frame_read;
+  std::mutex m_sctx_lock;  // m_sctx: prepared after each omc_update, built from by the sampler
+  omc_suggest_ctx m_sctx{};
+  std::atomic<u64> m_last_read_us{0};
+  std::atomic<u32> m_record_read{0};
+  std::map<u64, u32> m_leads;
+  std::array<char, OMC_CODE> m_code{};  // the host's join code
+  YouGameLinkCalls m_link;
+  std::shared_ptr<const omc_identity> m_me;
+  RecordPtr m_record;
+  std::array<u8, 2> m_record_ports{};
+  std::unique_ptr<omc_session, Deleter<omc_session_free>> m_session;
+  std::future<std::optional<Fingerprint>> m_reading;
+  std::optional<Fingerprint> m_fingerprint;
+  bool m_ask = false;  // the panel is to open, once the results are gone
+  // Tests only, where nobody can press "Find a match".
+  bool m_find = EnvVar("OMC_FIND") == "1";
+  // The game's Online -> Casual (FindFromMenu), from the game's thread.
+  std::atomic<bool> m_find_menu = false;
+  // Set with m_find_menu; the next character select is made the versus select (CPU thread).
+  std::atomic<bool> m_casual_select = false;
+  bool m_offered = false;
+  bool m_chose = false;  // entered character select with this player for the upcoming match
+  u64 m_updated_us = 0;
+  bool m_connected = false;
+  std::optional<SelectExit::Entry> m_found;  // OMC_CONNECTED until the Versus exit
+  std::optional<FollowUp> m_closed;  // set once when the session ends, consumed by Menu
+  std::string m_their_name;  // as their game says, or empty
+  bool m_code_modes = false;  // a match by code or a YouGame room: offers 1v1-friends first
+  MatchRules m_rules;         // host: what this match's setup plays (ChooseRules)
+  std::vector<std::string> m_shown;  // host: the rules lines on this player's screen this match
+  bool m_early = false;  // this select's picks are sent
+  bool m_left_select = false;  // the other player went while this one was picking
+
+  // The next match, then the running one.
+  Picks m_picked, m_their_picks;
+  std::optional<Picks> m_their_live;  // their last pick, ready or not, for the second seat
+  u64 m_their_pick_us = 0;  // when the last pick of theirs, live or binding, came
+  u64 m_told_ready_us = 0;  // when "<name> is ready" last showed (TellTheyAreReady)
+  std::optional<std::pair<u8, u8>> m_sent_live;  // character and costume sent on this select
+  std::unique_ptr<omc_bpp0_setup> m_next, m_barrier;
+  bool m_started = false;
+  std::unique_ptr<Rollback::RingPort> m_port;
+  struct Recovery
+  {
+    u32 first = 0;
+    s64 waited = 0;
+    std::vector<Pads> pads;
+    std::optional<u32> next;  // Set only during reconstruction.
+    std::chrono::steady_clock::time_point start{};
+    u32 copies = 0;
+    std::string fault;        // Recorded virtual pairs only.
+  } m_recovery;
+  std::shared_ptr<void> m_alive = std::make_shared<char>();  // for CoreTiming's early poll
+  std::deque<omc_event> m_events;  // not done yet; inputs are valid until the next update
+  std::array<s64, MAX_PREDICTION + 1> m_waited{};  // LoadWait::WaitedTicks() at each save
+  std::optional<s64> m_waited_before_load;
+  std::optional<u32> m_ran;        // the frame that just ran
+  u64 m_rerun_frames = 0;          // rollback re-runs so far, for this machine's speed
+  u32 m_first_runs = 0;            // this match's first runs, for TrimPace's windows
+  Omc::TimeTrimLog m_trim;         // what TrimPace did this match
+  bool m_new_frame = true;         // the last update had one
+  std::optional<u32> m_game_set;
+  // The frames of a tie, of the scene's game set after it, and of the sudden death's start.
+  std::vector<u32> m_sudden_death;
+  // When Project+'s overtime gave more time (stocks and damage, 0 then 1, as they were), and the
+  // clock of the last frames run.
+  struct Overtime
+  {
+    u32 frame = 0;
+    std::array<u32, 4> state{};
+  };
+  std::vector<Overtime> m_overtime;
+  struct TimerRead
+  {
+    u32 frame = 0;
+    u32 timer = 0;
+    bool read = false;
+  };
+  std::array<TimerRead, 2 * (MAX_PREDICTION + 1)> m_timers{};
+  bool m_online = false;  // the match was started to play someone
+  u32 m_alone = 0;        // frames of it without them
+  u32 m_start_held = 0;
+  bool m_frame_differs = false;
+  std::optional<u32> m_quit;  // the frame after which a player quit from the pause screen
+  std::optional<u64> m_over_us;
+  // The app was told a match is on (SayMatch).
+  bool m_said_match = false;
+  SlowPace m_slow_pace;
+  SlowClock::duration m_slow_held{};
+  SlowPace::Verdict m_slow_shown = SlowPace::Verdict::Normal;
+  SlowClock::time_point m_slow_shown_at{};
+};
+}  // namespace
+
+std::unique_ptr<Match> MakeLive()
+{
+  return std::make_unique<Live>();
+}
+}  // namespace Omc

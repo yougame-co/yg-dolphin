@@ -5,6 +5,7 @@
 
 #include <SFML/Network/Packet.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -129,6 +130,9 @@ public:
   bool ChangeGame(const std::string& game);
   void SendChatMessage(const std::string& msg);
   void RequestStopGame();
+  // Orca netplay, joining mid-game: the next boot loads this state file and deletes it. The host
+  // sets it; a client gets it from the host with the saves (SyncSaveDataID::OrcaJoinState).
+  void SetJoinStatePath(std::string path);
   void SendPowerButtonEvent();
   void RequestGolfControl(PlayerId pid);
   void RequestGolfControl();
@@ -142,6 +146,9 @@ public:
   };
   bool WiimoteUpdate(const std::span<WiimoteDataBatchEntry>& entries);
   bool GetNetPads(int pad_nb, bool from_vi, GCPadStatus* pad_status);
+  // Orca netplay: whether the CPU thread is blocked waiting on another player's input. Pausing the core then (a
+  // savestate for a mid-game join) would block the caller until that input comes.
+  bool OrcaWaitingForInput() const { return m_orca_waiting_input; }
 
   u64 GetInitialRTCValue() const;
 
@@ -199,6 +206,13 @@ protected:
 
   std::array<Common::SPSCQueue<GCPadStatus>, 4> m_pad_buffer;
   std::array<Common::SPSCQueue<WiimoteEmu::SerializedWiimoteState>, 4> m_wiimote_buffer;
+  // Orca netplay: the input buffers were emptied at the start packet (guarded by m_crit.game).
+  bool m_orca_cleared_at_start = false;
+  // Orca netplay: controllers whose player left mid-game (the server's PlayerLeave names them; reset at the next start
+  // packet). Once their last input is used they read idle, on every client alike, so the game goes on.
+  std::array<std::atomic<bool>, 4> m_orca_idle_pad{};
+  std::array<std::atomic<bool>, 4> m_orca_idle_wiimote{};
+  std::atomic<bool> m_orca_waiting_input{false};
 
   std::array<GCPadStatus, 4> m_last_pad_status{};
   std::array<bool, 4> m_first_pad_status_received{};
@@ -344,6 +358,8 @@ private:
   std::unique_ptr<IOS::HLE::FS::FileSystem> m_wii_sync_fs;
   std::vector<u64> m_wii_sync_titles;
   std::string m_wii_sync_redirect_folder;
+  std::mutex m_join_state_lock;
+  std::string m_join_state_path;
 };
 
 void NetPlay_Enable(NetPlayClient* const np);
