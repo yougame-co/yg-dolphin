@@ -56,6 +56,10 @@ const Info<bool> MAIN_RUSH_FRAME_PRESENTATION{{System::Main, "Core", "RushFrameP
                                               false};
 const Info<bool> MAIN_SMOOTH_EARLY_PRESENTATION{{System::Main, "Core", "SmoothEarlyPresentation"},
                                                 false};
+#ifdef ORCA_BRAWL_ONLINE
+const Info<bool> MAIN_ROLLBACK_PRESENT_PACING{{System::Main, "Core", "RollbackPresentPacing"},
+                                              true};
+#endif
 #if defined(ANDROID)
 // Currently enabled by default on Android because the performance boost is really needed.
 constexpr bool DEFAULT_CPU_THREAD = true;
