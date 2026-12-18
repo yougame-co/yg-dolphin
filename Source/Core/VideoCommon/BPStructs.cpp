@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -13,6 +15,7 @@
 #include "Common/EnumMap.h"
 #include "Common/Logging/Log.h"
 
+#include "Core/CoreTiming.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/FifoPlayer/FifoPlayer.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
@@ -23,6 +26,9 @@
 #include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BoundingBox.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "VideoCommon/BrawlOnlinePacing.h"
+#endif
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/GeometryShaderManager.h"
@@ -39,12 +45,18 @@
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
+#include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFStateManager.h"
 
 using namespace BPFunctions;
 
 static constexpr Common::EnumMap<float, GammaCorrection::Invalid2_2> s_gammaLUT = {1.0f, 1.7f, 2.2f,
                                                                                    2.2f};
+
+#ifdef ORCA_BRAWL_ONLINE
+// Video thread only. The token follows the real XFB copy that supplied these settings.
+static std::optional<TextureCacheBase::PresentCopy> s_present_copy;
+#endif
 
 void BPInit()
 {
@@ -239,6 +251,15 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   // first and clear afterwards.
   case BPMEM_TRIGGER_EFB_COPY:  // Copy EFB Region or Render to the XFB or Clear the screen.
   {
+#ifdef ORCA_BRAWL_ONLINE
+    // Consume even an invalid or skipped copy so the next one keeps its own decision.
+    bool present = true;
+    if (bpmem.triggerEFBCopy.copy_to_xfb)
+    {
+      present = BrawlOnlinePacing::ShouldPresent(BrawlOnlinePacing::Event::XFBCopy);
+      s_present_copy.reset();
+    }
+#endif
     // The bottom right is within the rectangle
     // The values in bpmem.copyTexSrcXY and bpmem.copyTexSrcWH are updated in case 0x49 and 0x4a in
     // this function
@@ -358,10 +379,22 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         //       Might also clean up some issues with games doing XFB copies they don't intend to
         //       display.
 
-        if (g_ActiveConfig.bImmediateXFB)
+        if (system.GetCoreTiming().UseImmediateXFB() && !VideoCommon_IsSkippingRender())
         {
-          // below div two to convert from bytes to pixels - it expects width, not stride
-          g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
+#ifdef ORCA_BRAWL_ONLINE
+          if (system.GetCoreTiming().InPacedSession() && !is_depth_copy)
+          {
+            s_present_copy = TextureCacheBase::PresentCopy{
+                srcRect, copy_width, height, destStride / 2, yScale, s_gammaLUT[PE_copy.gamma],
+                static_cast<bool>(PE_copy.clamp_top), static_cast<bool>(PE_copy.clamp_bottom),
+                bpmem.copyfilter.GetCoefficients()};
+          }
+          if (present)
+#endif
+          {
+            // Divide by two to convert the byte stride to pixels.
+            g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
+          }
         }
         else
         {
@@ -375,7 +408,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     }
 
     // Clear the rectangular region after copying it.
-    if (PE_copy.clear)
+    if (PE_copy.clear && !VideoCommon_IsSkippingRender())
     {
       const bool color_enable = bpmem.blendmode.color_update != 0;
       const bool alpha_enable = bpmem.blendmode.alpha_update != 0;
@@ -498,6 +531,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_PERF0_TRI:   // Perf: Triangles
   case BPMEM_PERF0_QUAD:  // Perf: Quads
   case BPMEM_PERF1:       // Perf: Some Clock, Texels, TX, TC
+    return;
+  case BPMEM_NO_SKIP_DRAWS:  // Brawl Online's mark (BPMemory.h): read from bpmem by draws
     return;
   // ----------------
   // EFB Copy config
@@ -806,6 +841,8 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
 
   int oldval = ((u32*)&bpmem)[reg];
   int newval = (oldval & ~bpmem.bpMask) | (value & bpmem.bpMask);
+  if (reg == BPMEM_GENMODE)
+    newval = static_cast<int>(ClampGenModeWrite(static_cast<u32>(newval)));
   int changes = (oldval ^ newval) & 0xFFFFFF;
 
   BPCmd bp = {reg, changes, newval};
@@ -816,6 +853,18 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
 
   BPWritten(system.GetPixelShaderManager(), system.GetXFStateManager(),
             system.GetGeometryShaderManager(), bp, cycles_into_future);
+#ifdef ORCA_BRAWL_ONLINE
+  // BPWritten has flushed every draw before Brawl's interrupt token.
+  if (reg == BPMEM_PE_TOKEN_INT_ID && (newval & 0xffff) == BrawlOnlinePacing::END_OF_RENDER_TOKEN &&
+      BrawlOnlinePacing::ShouldPresent(BrawlOnlinePacing::Event::Token) && s_present_copy &&
+      !VideoCommon_IsSkippingRender())
+  {
+    MathUtil::Rectangle<int> rect;
+    if (auto entry = g_texture_cache->CopyEFBForPresent(*s_present_copy, &rect))
+      g_presenter->ImmediateSwapEntry(std::move(entry), rect, s_present_copy->fb_width,
+                                      s_present_copy->height);
+  }
+#endif
 }
 
 void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
@@ -828,13 +877,31 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
   {
   case BPMEM_SETDRAWDONE:
     if ((newval & 0xff) == 0x02)
+    {
       system.GetPixelEngine().SetFinish(cycles_into_future);
+      system.GetFifo().NotePreprocessedSyncPoint();
+    }
+    break;
+  case BPMEM_TRIGGER_EFB_COPY:
+    if (UPE_Copy{.Hex = newval}.copy_to_xfb)
+    {
+#ifdef ORCA_BRAWL_ONLINE
+      BrawlOnlinePacing::Preprocess(BrawlOnlinePacing::Event::XFBCopy);
+#endif
+      system.GetFifo().NotePreprocessedXFBCopy();
+    }
     break;
   case BPMEM_PE_TOKEN_ID:
     system.GetPixelEngine().SetToken(newval & 0xffff, false, cycles_into_future);
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
     system.GetPixelEngine().SetToken(newval & 0xffff, true, cycles_into_future);
+#ifdef ORCA_BRAWL_ONLINE
+    if ((newval & 0xffff) == BrawlOnlinePacing::END_OF_RENDER_TOKEN)
+      BrawlOnlinePacing::Preprocess(BrawlOnlinePacing::Event::Token);
+#endif
+    system.GetFifo().NotePreprocessedSyncPoint();
     break;
   }
 }
