@@ -36,6 +36,15 @@ public:
     QueueEvent(Event{std::forward<F>(callback)});
   }
 
+#ifdef ORCA_BRAWL_ONLINE
+  // Brawl Online core API surface: the same as PushEvent until the online port wires it.
+  template <std::invocable<> F>
+  void PushEventWhileStopped(F&& callback)
+  {
+    PushEvent(std::forward<F>(callback));
+  }
+#endif
+
   template <std::invocable<> F>
   auto PushBlockingEvent(F&& callback) -> std::invoke_result_t<F>
   {
@@ -47,6 +56,9 @@ public:
 
     return task.get_future().get();
   }
+
+  // Drops queued events without running them. Only while the video thread is stopped.
+  void DropEvents();
 
   // Not thread-safe. Only set during initialization.
   void SetPassthrough(bool enable);

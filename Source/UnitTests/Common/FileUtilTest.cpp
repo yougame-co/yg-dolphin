@@ -11,6 +11,7 @@
 #include "Common/BitUtils.h"
 #include "Common/DirectIOFile.h"
 #include "Common/FileUtil.h"
+#include "Common/IOFile.h"
 
 class FileUtilTest : public testing::Test
 {
@@ -152,6 +153,30 @@ TEST_F(FileUtilTest, CreateFullPath)
   EXPECT_TRUE(File::IsFile(p3file));
   EXPECT_FALSE(File::CreateFullPath(p3file + "/"));
   EXPECT_TRUE(File::IsFile(p3file));
+}
+
+TEST_F(FileUtilTest, RenameSyncReplacesAnExistingFile)
+{
+  const std::string source = m_parent_directory + "/replacement.tmp";
+  ASSERT_TRUE(File::WriteStringToFile(m_file_path, "old"));
+  ASSERT_TRUE(File::WriteStringToFile(source, "new"));
+
+  ASSERT_TRUE(File::RenameSync(source, m_file_path));
+  EXPECT_FALSE(File::Exists(source));
+
+  std::string contents;
+  ASSERT_TRUE(File::ReadFileToString(m_file_path, contents));
+  EXPECT_EQ(contents, "new");
+}
+
+TEST_F(FileUtilTest, RenameSyncFailsWithoutASource)
+{
+  ASSERT_TRUE(File::WriteStringToFile(m_file_path, "kept"));
+  EXPECT_FALSE(File::RenameSync(m_invalid_path, m_file_path));
+
+  std::string contents;
+  ASSERT_TRUE(File::ReadFileToString(m_file_path, contents));
+  EXPECT_EQ(contents, "kept");
 }
 
 TEST_F(FileUtilTest, DirectIOFile)
@@ -411,4 +436,47 @@ TEST_F(FileUtilTest, DirectIOFile)
 
   file.Close();
   EXPECT_TRUE(file.Open(destination_path_2, File::AccessMode::Write, File::OpenMode::Always));
+}
+
+TEST_F(FileUtilTest, OpenedFileSizeDoesNotSeekAndSeesGrowth)
+{
+  ASSERT_TRUE(File::WriteStringToFile(m_file_path, "abc"));
+  File::IOFile reader(m_file_path, "rb", File::SharedAccess::ReadWrite);
+  ASSERT_TRUE(reader);
+  ASSERT_TRUE(reader.Seek(1, File::SeekOrigin::Begin));
+  EXPECT_EQ(reader.GetSizeOnDisk(), 3u);
+  EXPECT_EQ(reader.Tell(), 1u);
+  {
+    File::IOFile writer(m_file_path, "ab", File::SharedAccess::ReadWrite);
+    ASSERT_TRUE(writer);
+    ASSERT_TRUE(writer.WriteString("def"));
+  }
+  EXPECT_EQ(reader.GetSizeOnDisk(), 6u);
+  EXPECT_EQ(reader.Tell(), 1u);
+}
+
+TEST_F(FileUtilTest, OpenedFileSizeDoesNotFlushWrites)
+{
+  std::array<char, 4096> buffer;
+  File::IOFile file(m_file_path, "w+b");
+  ASSERT_TRUE(file);
+  ASSERT_EQ(std::setvbuf(file.GetHandle(), buffer.data(), _IOFBF, buffer.size()), 0);
+  ASSERT_TRUE(file.WriteString("abc"));
+  EXPECT_EQ(file.GetSizeOnDisk(), 0u);
+  ASSERT_TRUE(file.Flush());
+  EXPECT_EQ(file.GetSizeOnDisk(), 3u);
+}
+
+TEST_F(FileUtilTest, OpenedFileSizeRejectsClosedAndNonregularFiles)
+{
+  File::IOFile file;
+  EXPECT_FALSE(file.GetSizeOnDisk());
+  ASSERT_TRUE(File::CreateEmptyFile(m_file_path));
+  ASSERT_TRUE(file.Open(m_file_path, "rb"));
+  EXPECT_EQ(file.GetSizeOnDisk(), 0u);
+  ASSERT_TRUE(file.Close());
+  EXPECT_FALSE(file.GetSizeOnDisk());
+  ASSERT_TRUE(File::CreateDir(m_directory_path));
+  File::IOFile directory(m_directory_path, "rb");
+  EXPECT_FALSE(directory.GetSizeOnDisk());
 }
