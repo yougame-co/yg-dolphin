@@ -1235,6 +1235,8 @@ struct YouGameRoom::Impl
   std::vector<int> my_co_seats;
   std::array<int, MAX_SEATS> local_indices{-1, -1, -1, -1};
   std::array<std::vector<int>, MAX_SEATS> seat_groups;
+  int machine_count = 0;  // Connections with a lead seat, updated with seat_groups under mutex.
+  std::shared_ptr<std::atomic<bool>> multi_peer_watch;
   std::map<std::string, std::vector<int>> peer_co_slots;
   std::array<std::string, MAX_SEATS> last_co_owner{};
   std::array<std::set<std::string>, MAX_SEATS> former_co_owners{};
@@ -1503,6 +1505,7 @@ struct YouGameRoom::Impl
   std::string last_published;  // I/O thread only
   bool mirror_closed = false;  // under s_mirror_mutex: the emptied room went out
   std::atomic<bool> leave_requested{false};
+  std::atomic<bool> process_quit{false};  // LeaveNow, never the legacy page Leave.
   // Its host left the room, so this game leaves it too (and plays on alone).
   std::atomic<bool> host_left{false};
   std::atomic<bool> test_drop{false};
@@ -1513,6 +1516,7 @@ struct YouGameRoom::Impl
   // opponent plugged in, game reports, a desync.
   std::string queue = "private";
   bool queue_known = false;
+  bool private_welcome = false;  // I/O thread: explicit queue, not the default or a launch hint.
   bool welcome_recovery = false;  // Only the welcome room.recovery boolean can opt a queue in.
   bool ticket_tourney = false;
   // A cup match's rules from its ticket (CupSetWins): the wins a player needs, or none.
@@ -3365,9 +3369,17 @@ struct YouGameRoom::Impl
     return false;
   }
 
+  bool SoloHostQuit() const
+  {
+    // The welcome and roster must confirm our role. A reopened code can already be occupied.
+    std::lock_guard lock(mutex);
+    return process_quit && options.recovery_enabled && private_welcome && !ticket_tourney &&
+           !joining && !me.empty() && host == me && seat == 0 && machine_count == 1 && peers.empty();
+  }
+
   // Final recovery ends use only an open socket. A user quit may connect once with the
   // cached ticket; both paths share a two-second deadline and never refresh the ticket.
-  void BestEffortLeave(bool connect_on_quit)
+  void BestEffortLeave(bool connect_on_quit, bool solo_quit)
   {
     // All recovery rooms share this transport hold/notice/leave policy.
     if (!RoomRecovery())
@@ -3386,8 +3398,10 @@ struct YouGameRoom::Impl
       if (ticket.empty() || room.empty())
         return;
       std::string error;
-      if (!ConnectRoom(*ws, ticket, std::chrono::milliseconds(1400), &error,
-                       [&] { return Now() >= deadline; }))
+      // Even a solo host still owns a held seat. Allow a moderately slow upgrade to
+      // release it, leaving time for the send and close inside the app's quit grace.
+      const auto timeout = std::chrono::milliseconds(solo_quit ? 600 : 1400);
+      if (!ConnectRoom(*ws, ticket, timeout, &error, [&] { return Now() >= deadline; }))
         return;
     }
     picojson::object leave;
@@ -3608,6 +3622,7 @@ struct YouGameRoom::Impl
         ws = std::move(reconnect_job->socket);
       reconnect_job.reset();
     }
+    const bool solo_quit = SoloHostQuit();
     // All recovery rooms send a bounded best-effort leave after final teardown.
     if (dropped && RoomRecovery())
     {
@@ -3617,7 +3632,7 @@ struct YouGameRoom::Impl
         connect_on_quit = (stop || leave_requested) &&
                           (state != RoomState::Ended || error_code.empty());
       }
-      BestEffortLeave(connect_on_quit);
+      BestEffortLeave(connect_on_quit, solo_quit);
     }
     if (direct)
       direct->Stop();
@@ -3657,13 +3672,15 @@ struct YouGameRoom::Impl
         message["d"] = picojson::value(d);
         SendJson(message, std::chrono::milliseconds(500), false);
       }
+      // With nobody left in the friends room, use the same short send and
+      // close budgets as a recovery leave. Still allow the relay to drain.
       if (ws->IsOpen())
       {
         picojson::object leave;
         leave["t"] = picojson::value("leave");
-        SendJson(leave, std::chrono::milliseconds(500), false);
+        SendJson(leave, std::chrono::milliseconds(solo_quit ? 100 : 500), false);
       }
-      ws->Close();
+      ws->Close(1000, std::chrono::milliseconds(solo_quit ? 200 : 500));
     }
     test_held_socket.reset();
     StopBridge();
@@ -5879,11 +5896,13 @@ struct YouGameRoom::Impl
       my_co_seats.clear();
       local_indices.fill(-1);
       seat_groups = {};
+      machine_count = 0;
       for (const auto& [id, participants] : connections)
       {
         const auto lead = participants.find(0);
         if (lead == participants.end())
           continue;
+        ++machine_count;
         Group group{lead->second.slot, lead->second.name, {}};
         std::vector<int> slots;
         for (const auto& [index, participant] : participants)
@@ -5914,6 +5933,8 @@ struct YouGameRoom::Impl
           present.emplace(id, std::move(group));
         }
       }
+      if (multi_peer_watch)
+        multi_peer_watch->store(doubles && machine_count > 2, std::memory_order_relaxed);
       for (auto& owners : former_co_owners)
         std::erase_if(owners, [&](const std::string& id) { return !connections.contains(id); });
       if (!co_wait_expired && !my_co_seats.empty())
@@ -6291,12 +6312,14 @@ struct YouGameRoom::Impl
         }
       }
 
+      private_welcome = false;
       bool refuse_ranked_doubles = false;
       if (const auto r = m.find("room"); r != m.end() && r->second.is<picojson::object>())
       {
         const auto& room = r->second.get<picojson::object>();
         const std::string q = Str(room, "queue");
         std::lock_guard lock(mutex);
+        private_welcome = q == "private";
         queue = q == "casual" || q == "ranked" ? q : "private";
         queue_known = true;
         if (const auto original = room.find("lobby");
@@ -7838,7 +7861,25 @@ void CoalesceToSeats(std::optional<Packet>* outgoing,
   }
   std::erase_if(*addressed, [&](const auto& entry) { return !packets.contains(entry.first); });
   for (const auto& [recipient, packet] : packets)
-    CoalescePacket(&(*addressed)[recipient], packet);
+  {
+    auto& pending = (*addressed)[recipient];
+    // A rollback can enqueue several chunks of a joiner's backlog before one relay flush.
+    // Keep the earliest full chunk (including its aligned co-seats) and the latest metadata.
+    // Otherwise every trip around the receive window can evict the same missing input.
+    if (pending && pending->pads.size() == MAX_PADS_IN_PACKET &&
+        pending->first_frame < packet.first_frame)
+    {
+      Packet next = packet;
+      next.first_frame = pending->first_frame;
+      next.pads = std::move(pending->pads);
+      next.co = std::move(pending->co);
+      CoalescePacket(&pending, next);
+    }
+    else
+    {
+      CoalescePacket(&pending, packet);
+    }
+  }
 }
 
 bool YouGameRoom::RoomRecovery() const
@@ -7875,6 +7916,21 @@ bool YouGameRoom::Doubles() const
 {
   std::lock_guard lock(m_impl->mutex);
   return m_impl->doubles;
+}
+
+bool YouGameRoom::MultiPeerDoubles() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->doubles && m_impl->machine_count > 2;
+}
+
+std::shared_ptr<const std::atomic<bool>> YouGameRoom::WatchMultiPeerDoubles()
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (!m_impl->multi_peer_watch)
+    m_impl->multi_peer_watch = std::make_shared<std::atomic<bool>>(
+        m_impl->doubles && m_impl->machine_count > 2);
+  return m_impl->multi_peer_watch;
 }
 
 bool YouGameRoom::MatchLive() const
@@ -8175,6 +8231,7 @@ bool YouGameRoom::Connected() const
 
 void YouGameRoom::LeaveNow()
 {
+  m_impl->process_quit = true;
   m_impl->leave_requested = true;
 }
 

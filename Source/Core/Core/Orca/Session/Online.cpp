@@ -398,6 +398,18 @@ bool RoomDoubles()
   return room && room->Doubles();
 }
 
+bool RoomMultiPeerDoubles()
+{
+  const auto room = Room();
+  return room && room->MultiPeerDoubles();
+}
+
+std::shared_ptr<const std::atomic<bool>> WatchRoomMultiPeerDoubles()
+{
+  const auto room = Room();
+  return room ? room->WatchMultiPeerDoubles() : nullptr;
+}
+
 std::map<int, int> RoomTeams()
 {
   const auto room = Room();

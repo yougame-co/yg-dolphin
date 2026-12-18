@@ -17,7 +17,7 @@
 #include <fmt/format.h>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "Core/Win32Shutdown.h"
 #endif
 
 #include "AudioCommon/AudioCommon.h"
@@ -957,14 +957,14 @@ void UpdateTitle(Core::System& system)
 
 void Shutdown(Core::System& system)
 {
-  // During shutdown DXGI expects us to handle some messages on the UI thread.
-  // Therefore we can't immediately block and wait for the emu thread to shut
-  // down, so we join the emu thread as late as possible when the UI has already
-  // shut down.
-  // For more info read "DirectX Graphics Infrastructure (DXGI): Best Practices"
-  // on MSDN.
   if (s_emu_thread.joinable())
+  {
+#ifdef _WIN32
+    JoinWithSentMessages(s_emu_thread);
+#else
     s_emu_thread.join();
+#endif
+  }
 
   // Make sure there's nothing left over in case we're about to exit.
   HostDispatchJobs(system);

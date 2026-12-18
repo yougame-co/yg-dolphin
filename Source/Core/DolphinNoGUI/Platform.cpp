@@ -64,6 +64,7 @@ void Platform::UpdateRunningFlag()
   {
     Embed::Out(std::string(Orca::Bridge::HEARTBEAT_LINE));
   }
+  Orca::Status::PumpJoinProgress(std::chrono::steady_clock::now());
   ProcessEmbedCommands();
   if (m_netplay_pass)
     m_netplay_pass();
