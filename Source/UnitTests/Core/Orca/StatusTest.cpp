@@ -1,12 +1,15 @@
 // Copyright 2026 YouGame
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -33,7 +36,213 @@ void SetEnv(const char* name, const std::string& value)
     setenv(name, value.c_str(), 1);
 #endif
 }
+
+class OrcaJoinProgress : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    ASSERT_NE(out, nullptr);
+    SetEnv("ORCA_SESSION", "1");
+    Orca::Status::SetOutput(out);
+    Orca::Status::Event("joining 50");
+  }
+
+  void TearDown() override
+  {
+    Orca::Status::EndJoinProgress();
+    Orca::Status::PumpJoinProgress(start);
+    Orca::Status::SetOutput(nullptr);
+    if (out)
+      std::fclose(out);
+    SetEnv("ORCA_SESSION", old_session);
+  }
+
+  std::string Lines()
+  {
+    std::rewind(out);
+    char buffer[128];
+    std::string lines;
+    while (std::fgets(buffer, sizeof(buffer), out))
+      lines += buffer;
+    return lines;
+  }
+
+  const std::string old_session = Orca::GetEnv("ORCA_SESSION");
+  std::FILE* out = std::tmpfile();
+  const std::chrono::steady_clock::time_point start{};
+  Rollback::OnlineMatch::JoinProgress progress;
+  std::shared_ptr<std::atomic<bool>> multi_peer = std::make_shared<std::atomic<bool>>(false);
+  int last_percent = 50;
+};
 }  // namespace
+
+TEST_F(OrcaJoinProgress, RebuildAndChaseNeverRegressOrClaimTheSeat)
+{
+  using Rollback::OnlineMatch::JoinPercent;
+  // A late third player starts at the local menu origin, with a moving host after K.
+  constexpr int origin = 229;
+  constexpr int keyframe = 10751;
+  int percent = 50;
+  for (int frame = origin; frame <= keyframe; ++frame)
+  {
+    const int next = JoinPercent(percent, origin, keyframe, frame, keyframe);
+    ASSERT_GE(next, percent);
+    ASSERT_LE(next, 90);
+    percent = next;
+  }
+  EXPECT_EQ(percent, 90);
+  EXPECT_EQ(JoinPercent(50, origin, keyframe, (origin + keyframe) / 2, keyframe), 70);
+  percent = JoinPercent(percent, origin, keyframe, keyframe + 1000, keyframe + 2000);
+  EXPECT_EQ(percent, 95);
+  EXPECT_EQ(JoinPercent(percent, origin, keyframe, keyframe + 990, keyframe + 2500), 95);
+  EXPECT_EQ(JoinPercent(percent, origin, keyframe, keyframe + 2501, keyframe + 2500), 99);
+  EXPECT_EQ(JoinPercent(-1, origin, keyframe, 0, 0), 50);
+  EXPECT_EQ(JoinPercent(50, origin, origin, origin, 0), 90);
+  constexpr int end = std::numeric_limits<int>::max();
+  EXPECT_EQ(JoinPercent(50, 0, end, end - 1, end), 89);
+}
+
+TEST_F(OrcaJoinProgress, BridgePacesJoiningLinesAndStopsAtPlayingOrLeave)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  PublishJoinProgress(50);
+  PumpJoinProgress(start);
+  PublishJoinProgress(65);
+  PumpJoinProgress(start + 999ms);
+  PublishJoinProgress(70);
+  PumpJoinProgress(start + 1s);
+  PublishJoinProgress(99);
+  State("playing");
+  PumpJoinProgress(start + 2s);
+  State("joining 50");
+  PublishJoinProgress(95);
+  PumpJoinProgress(start + 3s);
+  PumpJoinProgress(start + 4s);
+  Event("room-away peer 2 kept waiting-input-timeout");
+  // StepSession has no frame to publish for four seconds.
+  for (int second = 5; second <= 8; ++second)
+    PumpJoinProgress(start + std::chrono::seconds(second));
+  Event("left");
+  PumpJoinProgress(start + 9s);
+  PumpJoinProgress(start + 10s);
+
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state joining 70\n"
+                     "orca state playing\n"
+                     "orca state joining 50\n"
+                     "orca state joining 95\n"
+                     "orca state room-away peer 2 kept waiting-input-timeout\n"
+                     "orca state joining 95\n"
+                     "orca state joining 95\n"
+                     "orca state joining 95\n"
+                     "orca state joining 95\n"
+                     "orca state left\n");
+}
+
+TEST_F(OrcaJoinProgress, ThirdMachineBeforeLoadAndDelayedFirstStepWithEmptyRebuild)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  const auto at_unpack = multi_peer;
+  *multi_peer = true;
+  progress.Load(at_unpack, 229, 229);
+  PumpJoinProgress(start);
+  progress.Verified();
+  PumpJoinProgress(start + 1s);
+  PumpJoinProgress(start + 2s);
+  progress.Chase(329, 429, true, last_percent);
+  PumpJoinProgress(start + 3s);
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state joining 90\n"
+                     "orca state joining 90\n"
+                     "orca state joining 95\n");
+}
+
+TEST_F(OrcaJoinProgress, ThirdMachineDuringRebuildKeepsProgressEvenAfterLeaving)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  progress.Load(multi_peer, 229, 10751);
+  progress.Rebuild(10740);
+  *multi_peer = true;
+  progress.Rebuild(10741);
+  PumpJoinProgress(start);
+  *multi_peer = false;
+  progress.Verified();
+  PumpJoinProgress(start + 1s);
+  progress.Chase(10751, 11351, true, last_percent);
+  PumpJoinProgress(start + 2s);
+  progress.Chase(11155, 11351, true, last_percent);
+  PumpJoinProgress(start + 3s);
+  progress.Chase(10751, 11500, true, last_percent);
+  PumpJoinProgress(start + 4s);
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state joining 89\n"
+                     "orca state joining 90\n"
+                     "orca state joining 90\n"
+                     "orca state joining 96\n"
+                     "orca state joining 96\n");
+}
+
+TEST_F(OrcaJoinProgress, StablePairKeepsLegacyLinesAndHasNoHeartbeat)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  progress.Load(multi_peer, 229, 10751);
+  PumpJoinProgress(start);
+  progress.Rebuild(10740);
+  progress.Verified();
+  PumpJoinProgress(start + 1s);
+  progress.Chase(10751, 11351, true, last_percent);
+  progress.Chase(11155, 11351, true, last_percent);
+  PumpJoinProgress(start + 2s);
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state joining 89\n"
+                     "orca state joining 51\n");
+}
+
+TEST_F(OrcaJoinProgress, PromotionDuringStallKeepsHigherPairChaseAndReplacementStopsIt)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  progress.Load(multi_peer, 229, 10751);
+  progress.Verified();
+  progress.Chase(10751, 10759, true, last_percent);
+  *multi_peer = true;
+  progress.PollRoster();
+  PumpJoinProgress(start);
+  PumpJoinProgress(start + 1s);
+  progress.Chase(10752, 11751, true, last_percent);
+  PumpJoinProgress(start + 2s);
+  State("joining 0");
+  PumpJoinProgress(start + 3s);
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state joining 98\n"
+                     "orca state joining 98\n"
+                     "orca state joining 98\n"
+                     "orca state joining 0\n");
+}
+
+TEST_F(OrcaJoinProgress, FailedJoinAndSilentTeardownStopTheHeartbeat)
+{
+  using namespace std::chrono_literals;
+  using namespace Orca::Status;
+  PublishJoinProgress(89);
+  PumpJoinProgress(start);
+  Rollback::OnlineMatch::ReportJoinFailure("host_gone", "Host left");
+  PumpJoinProgress(start + 1s);
+  State("joining 0");
+  PublishJoinProgress(90);
+  PumpJoinProgress(start + 2s);
+  EndJoinProgress();
+  PumpJoinProgress(start + 3s);
+  PumpJoinProgress(start + 4s);
+  EXPECT_EQ(Lines(), "orca state joining 50\n"
+                     "orca state host-left host_gone\n"
+                     "orca state joining 0\n");
+}
 
 TEST(OrcaStatus, ShortcutsRequiresFrontendHandlersAndKeepsChatMeaning)
 {

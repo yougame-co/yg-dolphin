@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "DolphinNoGUI/Platform.h"
+#include "DolphinNoGUI/Win32Resize.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
@@ -548,11 +549,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     break;
 
   case WM_SIZE:
-  {
-    if (g_presenter)
-      g_presenter->ResizeSurface();
-  }
-  break;
+    ResizeWin32Surface(platform, g_presenter);
+    break;
 
   case WM_KEYDOWN:
     // The embedded app owns keyboard focus and relays feedback / host-menu on stdin.

@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -64,6 +65,28 @@ std::optional<int> OnBoundary(Core::System& system,
 // A keyframe at most this old (30 s at 60 fps) still serves a new joiner, who replays the frames
 // since.
 constexpr int KEYFRAME_FRESH_FRAMES = 30 * 60;
+
+// The download accounts for 0–50. Rebuild to the keyframe, then chase the moving host.
+int JoinPercent(int previous, int origin, int keyframe, int frame, int host);
+
+// CPU thread only. Once a third machine arrives, keep the paced display through plug even
+// if it leaves again. The pair's download/chase counter stays independent of rebuild lines.
+class JoinProgress
+{
+public:
+  void Load(std::shared_ptr<const std::atomic<bool>> multi_peer, int origin, int keyframe);
+  void Rebuild(int frame);
+  void Verified();
+  void PollRoster();
+  void Chase(int frame, int host, bool catching_up, int& last_percent);
+
+private:
+  std::shared_ptr<const std::atomic<bool>> m_multi_peer;
+  int m_origin = 0;
+  int m_keyframe = 0;
+  int m_high = 50;
+  bool m_paced = false;
+};
 
 // Wall clock only: no batching timer enters the replay or session packets.
 class FriendsBatch
@@ -742,7 +765,12 @@ int LocalSeatCount();
 std::vector<Orca::Net::Pads> PumpSoloSeatsForTest(Core::System& system,
     const std::vector<int>& co_seats, int frames, bool fresh_tail,
     const std::function<Orca::Net::Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports);
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus = false, int keyframe = -1);
+// The next friend's capture offset in the returned solo log, or -1 if capture failed.
+std::pair<int, std::vector<Orca::Net::Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Orca::Net::Pad(int)>& sample,
+    std::unique_ptr<Orca::Net::KeyframeStore> store);
 Orca::Net::Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room);
 std::optional<Orca::Net::Pad> PumpSeenLocalPadForTest(int lead,
     const std::vector<int>& co_seats, const std::function<Orca::Net::Pad(int)>& sample);

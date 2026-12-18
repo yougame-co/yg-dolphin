@@ -40,6 +40,7 @@
 #include "Core/Orca/Session/DirectLink.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RelayQueue.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Session/YouGameRoom.h"
@@ -4573,6 +4574,90 @@ TEST_F(OrcaRoomRuntime, QuitCancelsATicketRefreshAndAttemptsLeave)
   EXPECT_TRUE(Sent(code, "leave"));
 }
 
+TEST_F(OrcaRoomRuntime, SoloHostQuitAfterDoublesDoesNotWaitForASilentRelay)
+{
+  const std::string code = "quitsolo";
+  auto room = Open(code, R"({"joining":false,"peers":3,"doubles":true,"close_delay":6})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(3) == "Friend3"; }));
+  Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+  ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty() && room->SeatName(3).empty(); }));
+  ASSERT_TRUE(room->Connected());
+
+  // MainNoGUI asks for the leave, then the emulation thread joins the room at shutdown.
+  const auto start = RoomClock::now();
+  room->LeaveNow();
+  room->Leave();
+  const auto elapsed = RoomClock::now() - start;
+  RecordProperty("join_ms", static_cast<int>(elapsed / 1ms));
+  EXPECT_LT(elapsed, 400ms);
+  EXPECT_TRUE(Sent(code, "leave"));
+  EXPECT_EQ(Request("/state/" + code).get("closes").get<double>(), 1);
+}
+
+TEST_F(OrcaRoomRuntime, SoloHostQuitDoesNotWaitForAStalledLeaveUpgrade)
+{
+  const std::string code = "quitdown";
+  auto room = Open(code, R"({"joining":false})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(1) == "Friend"; }));
+  Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+  ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty(); }));
+  Action(code, R"({"upgrade_delay":6})");
+  room->TestDropConnection();
+  ASSERT_TRUE(Wait([&] { return Request("/state/" + code).get("closes").get<double>() == 1; }));
+
+  const auto start = RoomClock::now();
+  room->LeaveNow();
+  room->Leave();
+  const auto elapsed = RoomClock::now() - start;
+  RecordProperty("join_ms", static_cast<int>(elapsed / 1ms));
+  EXPECT_LT(elapsed, 1s);
+  EXPECT_EQ(Connections(code), 2);
+}
+
+TEST_F(OrcaRoomRuntime, HostQuitDeliversLeaveAndNormalCloseAfterDelayedUpgrade)
+{
+  struct Case
+  {
+    std::string code;
+    std::string config;
+    bool occupied;
+    int delay_ms;
+    bool quit = true;
+  };
+  const Case cases[] = {
+      {"quitslow", R"({"joining":false})", false, 350},
+      {"quitcup", R"({"joining":false,"tourney":1})", false, 350},
+      {"quitbusy", R"({"joining":false})", true, 350},
+      // These paths must still allow upgrades beyond the solo process-quit deadline.
+      {"cuplong", R"({"joining":false,"tourney":1})", false, 850},
+      {"busylong", R"({"joining":false})", true, 850},
+      {"leavelong", R"({"joining":false})", false, 850, false},
+  };
+  for (const auto& [code, config, occupied, delay_ms, quit] : cases)
+  {
+    SCOPED_TRACE(code);
+    auto room = Open(code, config, false);
+    ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(1) == "Friend"; }));
+    if (!occupied)
+    {
+      Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+      ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty(); }));
+    }
+    Action(code, fmt::format(R"({{"upgrade_delay":{}}})", delay_ms / 1000.0));
+    room->TestDropConnection();
+    ASSERT_TRUE(Wait([&] { return Request("/state/" + code).get("closes").get<double>() == 1; }));
+
+    if (quit)
+      room->LeaveNow();
+    room->Leave();
+    EXPECT_TRUE(Sent(code, "leave"));
+    const auto closes = Request("/state/" + code).get("close_codes").get<picojson::array>();
+    ASSERT_EQ(closes.size(), 2u);
+    EXPECT_EQ(closes[0].get<double>(), 4001);
+    EXPECT_EQ(closes[1].get<double>(), 1000);
+  }
+}
+
 TEST_F(OrcaRoomRuntime, LeaveNowSendsTheLeaveWithoutWaitingForIt)
 {
   const std::string code = "leavenow1";
@@ -5718,6 +5803,46 @@ ReplayArchive FriendsReplay(int first, int current, int friends = 0)
     frame.ports = ports;
   return replay;
 }
+}
+
+namespace Orca::Test
+{
+void CheckVersusDropIn(const std::vector<Net::Pads>& log, int keyframe);
+}
+
+TEST(OrcaRoom, LocalVersusRestoresP2WhenTheWaitingFriendLeaves)
+{
+  FriendsHeadlessCore core;
+  const ScopedEnv stdio("YOUGAME_STDIO", "1");
+  const ScopedEnv virtual_only("ORCA_VIRTUAL_PAD_ONLY", "1");
+  Orca::UX::StartControllerStreamFromStdio();
+  const Common::ScopeGuard cleanup([] { Orca::UX::StopControllerStream(); });
+  std::string buttons;
+  for (int i = 0; i < 17; ++i)
+    buttons += fmt::format(R"({}{{"value":{},"pressed":{}}})", i ? "," : "", i == 0 ? 1 : 0, i == 0);
+  for (const bool packing : {false, true})
+  {
+    SCOPED_TRACE(packing);
+    Orca::Bridge::Route({fmt::format(
+        R"(yg {{"push":{{"type":"controllers","snapshot":{{"schema":1,"session":"versus",)"
+        R"("sequence":{},"sentAt":1000,"receivedAt":0,"owned":false,"suspended":false,)"
+        R"("ports":[],"pads":[{{"mapping":"standard","index":0,"seat":0,"axes":[0,0,0,0],"buttons":[{}]}},)"
+        R"({{"mapping":"standard","index":1,"seat":1,"axes":[0,0,0,0],"buttons":[{}]}}]}}}}}})",
+        packing ? 2 : 1, buttons, buttons)});
+    auto store = MakeHttpKeyframeStore([](bool, std::string*, std::string*, std::string*) {
+      return false;
+    });
+    const auto [capture, log] = Rollback::OnlineMatch::PumpCanceledJoinForTest(
+        core.system, FriendsReplay(0, 302), packing,
+        [](int) { return EncodePad(Orca::UX::LocalPad(true).value_or(Orca::UX::NeutralPad())); },
+        std::move(store));
+    ASSERT_GE(log.size(), 2u);
+    EXPECT_EQ(log[0][1], UNPLUGGED_PAD);
+    EXPECT_EQ(DecodePad(log[1][1]).button, PAD_BUTTON_A);
+    ASSERT_EQ(capture, 2);
+    ASSERT_EQ(log.size(), 62u);
+    Orca::Test::CheckVersusDropIn(log, capture);
+  }
 }
 
 TEST_F(OrcaRoomRuntime, LaunchJoinHostGoneBeforeCapsEndsAtTheBoundary)
@@ -7762,6 +7887,50 @@ TEST(OrcaRoom, CoRosterAccessorsUseLocalOrdinalOrder)
   EXPECT_EQ(trace[0].local_indices, (std::array<int, MAX_SEATS>{0, -1, 2, 1}));
   EXPECT_EQ(trace[0].groups[2], (std::vector<int>{0, 3, 2}));
   EXPECT_TRUE(trace[0].groups[1].empty());
+}
+
+TEST(OrcaRoom, RebuildTracksMachinesJoiningAndLeavingWithCoSeats)
+{
+  // The host has a second controller on seat 3 throughout the guest's rebuild.
+  picojson::value welcome;
+  ASSERT_TRUE(picojson::parse(welcome, CoRoster("welcome", true, false, true)).empty());
+  welcome.get<picojson::object>()["room"] = picojson::value(picojson::object{
+      {"queue", picojson::value("private")}, {"doubles", picojson::value(true)}});
+  picojson::value grown;
+  const auto pair = CoRoster("lobby", true, false, true);
+  ASSERT_TRUE(picojson::parse(grown, pair).empty());
+  grown.get<picojson::object>()["participants"].get<picojson::array>().emplace_back(
+      picojson::object{{"connectionId", picojson::value("third")}, {"slot", picojson::value(2.0)}});
+
+  std::vector<bool> multi_peer;
+  std::shared_ptr<const std::atomic<bool>> watch;
+  TraceRoomForTest(TraceOptions(), {{RK::Message, 0, welcome.serialize()},
+                                    {RK::Message, 1, grown.serialize()},
+                                    {RK::Message, 2, pair}},
+                   [&](YouGameRoom& room) {
+                     if (!watch)
+                       watch = room.WatchMultiPeerDoubles();
+                     EXPECT_EQ(watch->load(), room.MultiPeerDoubles());
+                     multi_peer.push_back(watch->load());
+                   });
+  EXPECT_EQ(multi_peer, (std::vector<bool>{false, true, false}));
+}
+
+TEST(OrcaRoom, TwoCouchesWithFourPadsRemainTwoMachines)
+{
+  picojson::value welcome;
+  ASSERT_TRUE(picojson::parse(welcome, CoRoster("welcome", true, false, false)).empty());
+  welcome.get<picojson::object>()["room"] = picojson::value(picojson::object{
+      {"queue", picojson::value("private")}, {"doubles", picojson::value(true)}});
+  const auto trace = TraceRoomForTest(
+      TraceOptions(), {{RK::Message, 0, welcome.serialize()},
+                       {RK::Message, 1, CoRoster("lobby", true, true, true)}},
+      [](YouGameRoom& room) {
+        EXPECT_TRUE(room.Doubles());
+        EXPECT_FALSE(room.WatchMultiPeerDoubles()->load());
+      });
+  ASSERT_EQ(trace.size(), 2u);
+  EXPECT_EQ(trace.back().local_indices, (std::array<int, MAX_SEATS>{0, 0, 1, 1}));
 }
 
 TEST(OrcaRoom, CoRosterArrivesAndLeavesAsAGroup)
