@@ -1,0 +1,367 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <deque>
+
+#include "Core/Omc/KitCaps.h"
+#include "MeshFixture.h"
+
+namespace OmcMeshTests
+{
+TEST(OmcMesh, AdvertiseOnlyWithMeshRuntime)
+{
+  constexpr auto off = KitCaps::ForRuntime(false);
+  constexpr auto on = KitCaps::ForRuntime(true);
+  EXPECT_EQ(std::string_view(off.finder), R"(yg {"caps":["join","pads","controls","match"]})");
+  EXPECT_EQ(std::string_view(off.bridge), R"(yg {"caps":["join","match","online"]})");
+  EXPECT_EQ(std::string_view(off.embed), R"(yg {"caps":["view","fullscreen","pads","controls"]})");
+  EXPECT_EQ(std::string_view(on.finder), R"(yg {"caps":["join","pads","controls","match","omc1:0"]})");
+  EXPECT_EQ(std::string_view(on.bridge), R"(yg {"caps":["join","match","online","omc1:0"]})");
+  EXPECT_EQ(std::string_view(on.embed), R"(yg {"caps":["view","fullscreen","pads","controls","omc1:0"]})");
+  static_assert(Omc::kMeshRuntime);
+  constexpr auto selected = on;
+  EXPECT_STREQ(KitCaps::Finder, selected.finder);
+  EXPECT_STREQ(KitCaps::Bridge, selected.bridge);
+  EXPECT_STREQ(KitCaps::Embed, selected.embed);
+}
+
+TEST(OmcMesh, ExplicitCapabilityAndTicket)
+{
+  auto decl = Parse(R"({"pool":"omc-1:pplus","mode":"teams","k":4,"min":3,"maxLocal":2,
+     "localPlayers":1,"teams":[0,1,0,1],"release":"r1","engine":"dolphin-99",
+     "issuerName":"test","keyId":"0102030405060708"})");
+  decl.get<picojson::object>()["issuer"] = Json(std::string(64, '1'));
+  EXPECT_FALSE(MeshPool::Read(decl, "omc-1:pplus"));
+  decl.get<picojson::object>()["caps"] = Parse(R"(["omc1:0"])");
+  const auto pool = MeshPool::Read(decl, "omc-1:pplus");
+  ASSERT_TRUE(pool);
+  EXPECT_FALSE(MeshPool::Read(decl, "omc-0:pplus"));
+  picojson::object request;
+  pool->Request(request);
+  const Json req(request);
+  EXPECT_EQ(req.get("players").to_str(), "4");
+  EXPECT_EQ(req.get("lobby").get("maxLocalPlayers").to_str(), "2");
+  EXPECT_EQ(req.get("lobby").get("minPlayers").to_str(), "3");
+  EXPECT_EQ(req.get("mode").to_str(), "teams");
+  EXPECT_EQ(req.get("lobby").get("omc1"), req.get("omc1"));
+  for (auto caps : {R"(["omc1:00"])", R"(["omc1:0","omc1:0"])", R"(["dolphin-99"])"})
+  {
+    decl.get<picojson::object>()["caps"] = Parse(caps);
+    EXPECT_FALSE(MeshPool::Read(decl, "omc-1:pplus"));
+  }
+}
+
+TEST_F(OmcSignedMesh, PinAuthorityIndependentlyOfSignedTicket)
+{
+  for (const auto field : {"issuerName", "keyId"})
+  {
+    auto missing = decl;
+    missing.get<picojson::object>().erase(field);
+    EXPECT_FALSE(MeshPool::Read(missing, "omc-1:pplus"));
+    EXPECT_FALSE(Check("0123", field));  // Valid signature by the same key, wrong identity.
+  }
+  const auto admission = Check("0123", "");
+  ASSERT_TRUE(admission);
+  Omc::Digest agreement{}, commit{};
+  agreement[0] = 7;
+  omc_sha256(offer.data(), offer.size(), commit.data());
+  pool->authority = {};
+  const auto trust = admission->TrustForReceipt(agreement);
+  EXPECT_EQ(trust.issuer, "test");
+  EXPECT_EQ(Hex(trust.key_id), "0102030405060708");
+  EXPECT_TRUE(std::ranges::equal(trust.key, issuer.id));
+  EXPECT_EQ(trust.commit, commit);
+  EXPECT_EQ(trust.agreement, agreement);
+  EXPECT_TRUE(trust.voucher_keys.empty());
+}
+
+TEST_F(OmcSignedMesh, SignedEvidenceBeforeSetup)
+{
+  const auto good = Check("0123", "");
+  ASSERT_TRUE(good);
+  EXPECT_EQ(good->Lineup().PeerCount(), 4);
+  EXPECT_EQ(good->Config().n_pairs, 3u);
+  EXPECT_EQ(good->Rules().max_local, 2);
+  auto udp = Check("0123", "udp");
+  ASSERT_TRUE(udp);
+  omc_callbacks_v4 transport{};
+  transport.struct_size = sizeof(transport);
+  ASSERT_TRUE(udp->OpenUdp(&transport));
+  transport.done(transport.ctx);
+  EXPECT_FALSE(Check("0123", "duplicate"));
+  EXPECT_FALSE(Check("0123", "missing"));
+  EXPECT_TRUE(Check("0112", ""));
+  EXPECT_FALSE(Check("0111", ""));  // 3+1 exceeds the signed local cap on a remote.
+  for (auto field : {"mode", "k", "min", "maxLocal", "teams", "release", "pool", "room",
+                     "rosterDigest", "rev", "signature", "binding", "expired", "ids"})
+    EXPECT_FALSE(Check("0123", field)) << field;
+}
+
+struct Pipe
+{
+  std::deque<Bytes> packets;
+  Pipe* other = nullptr;
+  omc_link Link()
+  {
+    return {this, [](void* ctx, const void* b, size_t n) {
+              auto p = static_cast<const uint8_t*>(b);
+              static_cast<Pipe*>(ctx)->other->packets.emplace_back(p, p + n);
+            },
+            [](void* ctx, uint8_t* out, uint32_t) -> size_t {
+              auto& q = static_cast<Pipe*>(ctx)->packets;
+              if (q.empty())
+                return 0;
+              auto n = q.front().size();
+              std::copy(q.front().begin(), q.front().end(), out);
+              q.pop_front();
+              return n;
+            }, nullptr};
+  }
+};
+
+// L1-A stand-in. Use a separate authenticated stream on every edge. Only an
+// accepted packet can refresh that source's clock or acknowledge its traffic.
+struct Session
+{
+  struct Stream
+  {
+    uint8_t sent = 0, received = 0, ack = 0;
+    MeshRoom::Time last{};
+  };
+  Stream peers[4];
+
+  static void Tag(uint8_t* packet, uint8_t* out)
+  {
+    uint8_t secret[32]{}, context[27]{}, key[32];
+    const uint8_t a = packet[24], b = packet[25];
+    secret[0] = std::min(a, b);
+    secret[1] = std::max(a, b);
+    std::memcpy(context, "omc1 link", 9);
+    context[25] = a;
+    context[26] = b;
+    omc_hmac_sha256(secret, 32, context, sizeof(context), key);
+    omc_hmac_sha256(key, 32, packet, 26, out);
+  }
+
+  void Send(omc_callbacks_v4& cb, uint8_t from, uint8_t to)
+  {
+    uint8_t packet[34] = {'O', 'M', 'C', '1'};
+    packet[19] = ++peers[to].sent;
+    packet[23] = peers[to].received;
+    packet[24] = from;
+    packet[25] = to;
+    uint8_t tag[32];
+    Tag(packet, tag);
+    std::copy_n(tag, 8, packet + 26);
+    cb.send(cb.ctx, to, packet, sizeof(packet));
+  }
+
+  bool Receive(uint8_t from, uint8_t* packet, MeshRoom::Time now)
+  {
+    uint8_t tag[32];
+    Tag(packet, tag);
+    auto& peer = peers[from];
+    if (std::memcmp(tag, packet + 26, 8) || packet[19] <= peer.received ||
+        packet[23] < peer.ack || packet[23] > peer.sent)
+      return false;
+    peer.received = packet[19];
+    peer.ack = packet[23];
+    peer.last = now;
+    return true;
+  }
+
+  void Update(MeshRoom& room, uint8_t local, uint8_t count, MeshRoom::Time now)
+  {
+    for (uint8_t i = 0; i < count; ++i)
+      if (local != i && now - peers[i].last >= 7s)
+        room.Lost(i);
+  }
+};
+
+struct Node
+{
+  Session session;
+  std::unique_ptr<MeshRoom> room;
+  std::deque<Json> sent;
+  Pipe direct[4];
+  omc_callbacks_v4 cb{};
+  ~Node()
+  {
+    if (cb.done)
+      cb.done(cb.ctx);
+  }
+};
+
+TEST(OmcMesh, Loopback)
+{
+  for (uint8_t n : {3, 4})
+  {
+    for (int relays : {0, 1, 3})
+    {
+      SCOPED_TRACE(n * 10 + relays);
+      Node nodes[4];
+      MeshRoom::Time now{};
+      std::vector<std::string> ids;
+      picojson::array players;
+      for (uint8_t i = 0; i < n; ++i)
+      {
+        ids.push_back(std::to_string(i));
+        players.emplace_back(picojson::object{{"id", Json(ids.back())}});
+      }
+      for (uint8_t i = 0; i < n; ++i)
+      {
+        auto& node = nodes[i];
+        node.room = std::make_unique<MeshRoom>(ids, i, now, [&node](std::string_view text) {
+          node.sent.push_back(Parse(std::string(text)));
+          return 0;
+        });
+        auto frame = Parse(R"({"t":"welcome","room":{"omc":{"fps":150}}})");
+        frame.get<picojson::object>()["players"] = Json(players);
+        frame.get<picojson::object>()["me"] = Json(ids[i]);
+        node.room->Frame(frame, now);
+        for (uint8_t j = 0; j < n; ++j)
+        {
+          if (j == i)
+            continue;
+          node.direct[j].other = &nodes[j].direct[i];
+          const bool up = relays == 0 || (relays == 1 && !(i == 0 && j == 1));
+          node.room->Answer(j, up ? node.direct[j].Link() : omc_link{});
+        }
+      }
+      int count[4]{};
+      auto flush = [&] {
+        for (uint8_t i = 0; i < n; ++i)
+        {
+          nodes[i].room->Tick(now);
+          auto& q = nodes[i].sent;
+          while (!q.empty())
+          {
+            Json f = std::move(q.front());
+            q.pop_front();
+            f.get<picojson::object>()["from"] = Json(ids[i]);
+            if (f.get("t").to_str() == "omc")
+              ++count[i];
+            for (uint8_t j = 0; j < n; ++j)
+              if (i != j && (!f.contains("to") || f.get("to").to_str() == ids[j]))
+                nodes[j].room->Frame(f, now);
+          }
+        }
+      };
+      flush();
+      for (uint8_t i = 0; i < n; ++i)
+        ASSERT_TRUE(nodes[i].room->Start(&nodes[i].cb));
+      for (int tick = 0; tick < 60; ++tick)
+      {
+        now += 16ms;
+        for (uint8_t i = 0; i < n; ++i)
+          for (uint8_t j = 0; j < n; ++j)
+          {
+            if (i == j)
+              continue;
+            nodes[i].session.Send(nodes[i].cb, i, j);
+          }
+        flush();
+        for (uint8_t i = 0; i < n; ++i)
+        {
+          int seen = 0;
+          uint8_t packet[1200], src, path;
+          auto& cb = nodes[i].cb;
+          while (cb.read(cb.ctx, &src, &path, packet, sizeof packet))
+          {
+            ASSERT_LT(src, n);
+            EXPECT_TRUE(nodes[i].session.Receive(src, packet, now));
+            EXPECT_FALSE(nodes[i].session.Receive(src, packet, now));  // duplicate
+            ++packet[19];
+            EXPECT_FALSE(nodes[i].session.Receive(src, packet, now));  // bad tag
+            EXPECT_EQ(packet[24], src);
+            EXPECT_EQ(packet[25], i);
+            EXPECT_EQ(path, relays == 3 || (relays == 1 && src + i == 1) ? OMC_PATH_RELAY :
+                                                                             OMC_PATH_DIRECT);
+            seen |= 1 << src;
+          }
+          if (!tick)
+            EXPECT_EQ(seen, ((1 << n) - 1) ^ (1 << i));
+        }
+      }
+      for (int sent : count)
+        EXPECT_LE(sent, 150);
+      if (n == 4 && relays == 3)
+        EXPECT_GE(count[0], 135);
+      for (uint8_t i = 0; i < n; ++i)
+        for (uint8_t j = 0; j < n; ++j)
+          if (i != j)
+            EXPECT_GT(nodes[i].session.peers[j].ack, 0);
+      // Only 1 <-> 2 goes silent. Other streams continue to deliver valid
+      // packets and ACKs for seven virtual seconds.
+      for (int second = 0; second < 7; ++second)
+      {
+        now += 1s;
+        for (uint8_t i = 0; i < n; ++i)
+          for (uint8_t j = 0; j < n; ++j)
+            if (i != j && !((i == 1 && j == 2) || (i == 2 && j == 1)))
+              nodes[i].session.Send(nodes[i].cb, i, j);
+        flush();
+        for (uint8_t i = 0; i < n; ++i)
+        {
+          auto& cb = nodes[i].cb;
+          uint8_t packet[1200], src, path;
+          while (cb.read(cb.ctx, &src, &path, packet, sizeof(packet)))
+            EXPECT_TRUE(nodes[i].session.Receive(src, packet, now));
+          nodes[i].session.Update(*nodes[i].room, i, n, now);
+        }
+      }
+      EXPECT_FALSE(nodes[0].room->Voided());
+      flush();
+      for (uint8_t i = 0; i < n; ++i)
+        EXPECT_TRUE(nodes[i].room->Voided());
+    }
+  }
+}
+
+TEST(OmcMesh, WrongConnectionAndTargetCannotCompleteHandshake)
+{
+  MeshRoom::Time now{};
+  MeshRoom room({"a", "b", "c"}, 0, now, [](std::string_view) { return 0; });
+  room.Frame(Parse(R"({"t":"welcome","me":"a","room":{"omc":{"fps":150}},
+                     "players":[{"id":"a"},{"id":"b"},{"id":"c"}]})"), now);
+  room.Answer(1, {});
+  room.Answer(2, {});
+  room.Frame(Parse(R"({"t":"msg","from":"x","d":{"to":"a","k":"link","v":"no"}})"), now);
+  room.Frame(Parse(R"({"t":"msg","from":"b","d":{"to":"c","k":"link","v":"no"}})"), now);
+  room.Frame(Parse(R"({"t":"msg","from":"c","d":{"to":"a","k":"link","v":"no"}})"), now);
+  room.Frame(Parse(R"({"t":"msg","from":"b","d":{"to":"a","k":"relay","v":"1"}})"), now);
+  room.Frame(Parse(R"({"t":"msg","from":"c","d":{"to":"a","k":"relay","v":"1"}})"), now);
+  EXPECT_FALSE(room.Ready());
+  room.Frame(Parse(R"({"t":"msg","from":"b","d":{"to":"a","k":"link","v":"no"}})"), now);
+  EXPECT_TRUE(room.Ready());
+  room.Frame(Parse(R"({"t":"leave","players":[{"id":"a"},{"id":"c"}]})"), now);
+  EXPECT_TRUE(room.Voided());
+}
+
+TEST(OmcMesh, ClosedDirectCandidateCannotBecomeAWorkingLink)
+{
+  MeshRoom::Time now{};
+  MeshRoom room({"a", "b", "c"}, 0, now, [](std::string_view) { return 0; });
+  room.Frame(Parse(R"({"t":"welcome","me":"a","players":[{"id":"b"},{"id":"c"}]})"), now);
+  Pipe pipe;
+  room.Answer(1, pipe.Link());
+  room.Closed(1);
+  EXPECT_FALSE(room.Voided());
+  room.Frame(Parse(R"({"t":"msg","from":"b","d":{"to":"a","k":"link","v":"yes"}})"), now);
+  EXPECT_TRUE(room.Voided());
+}
+
+TEST(OmcMesh, MissingPeerHasOwnDeadline)
+{
+  MeshRoom::Time now{};
+  MeshRoom room({"a", "b", "c"}, 0, now, [](std::string_view) { return 0; });
+  room.Frame(Parse(R"({"t":"welcome","me":"a","players":[{"id":"a"},{"id":"b"}]})"), now);
+  Pipe pipe;
+  room.Answer(1, pipe.Link());
+  room.Frame(Parse(R"({"t":"msg","from":"b","d":{"to":"a","k":"link","v":"yes"}})"), now);
+  room.Tick(now + 59s);
+  EXPECT_FALSE(room.Voided());
+  room.Tick(now + 61s);
+  EXPECT_TRUE(room.Voided());
+}
+}  // namespace OmcMeshTests

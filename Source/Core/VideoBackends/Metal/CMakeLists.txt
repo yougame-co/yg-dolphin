@@ -41,3 +41,7 @@ PRIVATE
 )
 
 target_compile_options(videometal PRIVATE -fno-objc-arc)
+
+if(ORCA_DIAG_ENV_OVERRIDE)
+  set_property(SOURCE MTLGfx.mm APPEND PROPERTY COMPILE_DEFINITIONS ORCA_DIAG_ENV_OVERRIDE)
+endif()
