@@ -102,6 +102,9 @@ public:
     // so hotkey logic knows Ctrl, L_Ctrl, and R_Ctrl are the same,
     // and so input detection can return the parent name.
     virtual bool IsChild(const Input*) const { return false; }
+
+    // Empty for non-keyboard controls. Physical key identity, never a display label.
+    virtual std::string GetShortcutKey() const { return {}; }
   };
 
   class RelativeInput : public Input
@@ -181,11 +184,26 @@ private:
   std::vector<Output*> m_outputs;
 };
 
+#ifdef ORCA_BRAWL_ONLINE
+// Brawl Online core API surface, inert until the online port wires it: the keyboard and mouse
+// are never blocked.
+inline void SetKeyboardMouseBlocked(bool)
+{
+}
+inline bool IsKeyboardMouseBlocked()
+{
+  return false;
+}
+#endif
+
 //
 // DeviceQualifier
 //
 // Device qualifier used to match devices.
 // Currently has ( source, id, name ) properties which match a device
+// Orca: the name "*" matches any device of that source and id, so a shipped default mapping can
+// name a gamepad it hasn't seen. Ids count per model, so "SDL/0/*" is the first-listed SDL device
+// that is the first of its model: with two different gamepads connected, either may be picked.
 //
 class DeviceQualifier
 {

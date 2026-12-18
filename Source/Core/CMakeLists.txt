@@ -1,3 +1,21 @@
+# The YG Dolphin version, X.Y.Z (a release passes -DORCA_VERSION, Tools/orca-package-*.sh): the
+# macOS Info.plist and Windows version resource (DolphinNoGUI), and the version a mod.json's
+# engine.minOrca is checked against (Core/Orca/Mod.cpp). Here, before every target that reads it.
+# The omc cross-play line numbers its cuts 0.3.<cut><letter>, letter a=01..z=26 (.36k = 0.3.3611,
+# .37a = 0.3.3701): unique and increasing per cut, above the main line's 0.3.10xx, so the replay
+# build list (one commit per version) can hold every cut. Bump it in each cut's last PR. The
+# packaging scripts and the CI workflows read this line (a cached build tree keeps an old CACHE
+# value, so they pass it with -D).
+set(ORCA_VERSION "0.3.3611" CACHE STRING "The Orca version (Info.plist, version resource, mod.json minOrca)")
+if(NOT ORCA_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  message(FATAL_ERROR "ORCA_VERSION must be X.Y.Z, not ${ORCA_VERSION}")
+endif()
+
+option(ORCA_DIAG_ENV_OVERRIDE "NoGUI startup overrides and presentation diagnostics (test only)" OFF)
+if(ORCA_DIAG_ENV_OVERRIDE AND NOT ENABLE_NOGUI)
+  message(FATAL_ERROR "ORCA_DIAG_ENV_OVERRIDE requires ENABLE_NOGUI")
+endif()
+
 add_subdirectory(AudioCommon)
 add_subdirectory(Common)
 add_subdirectory(Core)
@@ -13,6 +31,10 @@ endif()
 
 if(ENABLE_CLI_TOOL)
   add_subdirectory(DolphinTool)
+endif()
+
+if(ORCA_BUILD_DISC_TOOLS)
+  add_subdirectory(OrcaDiscTool)
 endif()
 
 if(ENABLE_QT)

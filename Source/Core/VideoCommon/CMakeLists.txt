@@ -66,6 +66,9 @@ add_library(videocommon
   FramebufferShaderGen.cpp
   FramebufferShaderGen.h
   FrameDumper.cpp
+  BroadcastFrame.cpp
+  BroadcastFrame.h
+  BroadcastPresentation.h
   FrameDumper.h
   FrameDumpFFMpeg.h
   FreeLookCamera.cpp
@@ -145,6 +148,10 @@ add_library(videocommon
   PostProcessing.cpp
   PostProcessing.h
   Present.cpp
+  PresentLayout.cpp
+  PresentLayout.h
+  PresentPacing.cpp
+  PresentPacing.h
   Present.h
   RenderState.cpp
   RenderState.h
@@ -250,6 +257,18 @@ PRIVATE
   tinygltf
 )
 
+if(ORCA_BRAWL_ONLINE)
+  # The on-screen messages are the Brawl Online core's (brawl_online_ui; OnScreenDisplay.h
+  # forwards to its header), with Orca's additions to them in OrcaOSD.cpp.
+  set_source_files_properties(OnScreenDisplay.cpp PROPERTIES HEADER_FILE_ONLY ON)
+  target_sources(videocommon PRIVATE
+    BrawlOnlinePacing.cpp
+    BrawlOnlinePacing.h
+    OrcaOSD.cpp
+    OrcaOSD.h
+  )
+endif()
+
 if(_M_X86_64)
   target_sources(videocommon PRIVATE
     TextureDecoder_x64.cpp
@@ -292,4 +311,8 @@ endif()
 if(MSVC)
   # Add precompiled header
   target_link_libraries(videocommon PRIVATE use_pch)
+endif()
+
+if(ORCA_DIAG_ENV_OVERRIDE)
+  set_property(SOURCE Fifo.cpp Present.cpp APPEND PROPERTY COMPILE_DEFINITIONS ORCA_DIAG_ENV_OVERRIDE)
 endif()

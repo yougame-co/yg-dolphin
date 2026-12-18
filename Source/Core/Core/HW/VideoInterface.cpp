@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 
+#include "Common/OrcaPresentDiag.h"
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
@@ -871,6 +872,9 @@ void VideoInterfaceManager::OutputField(FieldType field, u64 ticks)
 
 void VideoInterfaceManager::BeginField(FieldType field, u64 ticks)
 {
+#ifdef ORCA_DIAG_ENV_OVERRIDE
+  ++Orca::PresentDiag::fields;
+#endif
   // Outputting the frame at the beginning of scanout reduces latency. This assumes the game isn't
   // going to change the VI registers while a frame is scanning out.
   if (Config::Get(Config::GFX_HACK_EARLY_XFB_OUTPUT))
@@ -891,7 +895,7 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
   // We'll throttle so long as Immediate XFB isn't enabled.
   // That setting intends to minimize input latency and throttling would be counterproductive.
   // The Rush Frame Presentation setting is handled by Throttle itself.
-  const bool is_vblank_data_wanted = !g_ActiveConfig.bImmediateXFB;
+  const bool is_vblank_data_wanted = !m_system.GetCoreTiming().UseImmediateXFB();
   if (is_vblank_data_wanted)
     m_system.GetCoreTiming().Throttle(ticks);
 

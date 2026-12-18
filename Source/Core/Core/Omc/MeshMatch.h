@@ -1,0 +1,40 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <utility>
+
+#include "Core/Omc/Mesh.h"
+#include "Core/Omc/MeshSession.h"
+
+namespace Omc::YouGame
+{
+// One verified attempt. After handoff the finder only signals void_all.
+// The CPU thread owns SETUP, result events and the transport until session creation.
+struct MeshMatch
+{
+  explicit MeshMatch(std::shared_ptr<const Admission> verified)
+      : admission(std::move(verified))
+  {
+  }
+  ~MeshMatch()
+  {
+    if (callbacks.done)
+      callbacks.done(callbacks.ctx);
+  }
+
+  // The finder creates the transport once. Only the CPU thread consumes it.
+  std::unique_ptr<MeshSession> Open(LiveResults live, const char* release, const Digest& fingerprint,
+                                    u64 now, u32 frame_us, u8 prediction, u8 delay);
+
+  const std::shared_ptr<const Admission> admission;
+  std::atomic<bool> void_all{false};
+  omc_callbacks_v4 callbacks{};
+
+private:
+  bool m_taken = false;
+};
+}  // namespace Omc::YouGame
