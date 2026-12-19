@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "AudioCommon/NullSoundStream.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/HttpRequest.h"
 #include "Common/IOFile.h"
 #include "Common/ScopeGuard.h"
 #include "Core/Config/MainSettings.h"
@@ -40,16 +43,21 @@
 
 namespace
 {
-void SetSession(const std::string& value)
+void SetTestEnv(const char* key, const std::string& value)
 {
 #ifdef _WIN32
-  _putenv_s("ORCA_SESSION", value.c_str());
+  _putenv_s(key, value.c_str());
 #else
   if (value.empty())
-    unsetenv("ORCA_SESSION");
+    unsetenv(key);
   else
-    setenv("ORCA_SESSION", value.c_str(), 1);
+    setenv(key, value.c_str(), 1);
 #endif
+}
+
+void SetSession(const std::string& value)
+{
+  SetTestEnv("ORCA_SESSION", value);
 }
 
 // Real GC device state with null graphics and a temporary user root. No disc, IOS, audio device,
@@ -131,6 +139,59 @@ protected:
     Orca::Status::SetAppCaps("join leave host direct");
   }
 
+  // `own_game`: Leave keeps (or restores) this player's own game and Orca plays on; otherwise
+  // it cancels the join and Orca stops as the app's "quit" does. Either way a later quit is clean.
+  void LeaveDuring(Rollback::OnlineMatch::JoinStage stage, const std::string& code,
+                   bool own_game, bool pair = false)
+  {
+    using namespace std::chrono_literals;
+    const auto url = Orca::GetEnv("ORCA_TEST_ROOM_SERVER");
+    if (url.empty())
+      GTEST_SKIP() << "run through Tools/orca/room-fix-tests.py";
+    ASSERT_TRUE(url.starts_with("http://127.0.0.1:"));
+    const auto site = Orca::GetEnv("ORCA_SITE");
+    const auto game = Orca::GetEnv("ORCA_TEST_DEV_GAME");
+    const Common::ScopeGuard cleanup([&] {
+      Orca::Online::Shutdown();
+      SetTestEnv("ORCA_SITE", site);
+      SetTestEnv("ORCA_TEST_DEV_GAME", game);
+    });
+    SetTestEnv("ORCA_SITE", url);
+    SetTestEnv("ORCA_TEST_DEV_GAME", "room-fixture");
+    Orca::Profile profile;
+    profile.game_id = "RSBE01";
+    profile.revision = 2;
+    Boot(profile);
+    Common::HttpRequest http(2s);
+    const std::string roster = pair ? "" : R"("peers":3,"doubles":true,)";
+    ASSERT_TRUE(http.Post(url + "/configure/" + code,
+                          "{" + roster + R"("direct":true,"compatibility":")" +
+                              Orca::Online::CompatibilityKey() + R"("})"));
+    Orca::Online::StartRoom(code, true);
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (!Orca::Online::InRoom() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(5ms);
+    ASSERT_TRUE(Orca::Online::InRoom());
+    const int exit_before = Orca::Status::ExitCode();
+    const auto result = Rollback::OnlineMatch::PumpDropInLeaveForTest(stage);
+    ASSERT_TRUE(result.prepared);
+    EXPECT_TRUE(result.consumed);
+    EXPECT_EQ(result.own_game, own_game);
+    EXPECT_EQ(result.stopped, !own_game);
+    EXPECT_EQ(result.stopping, !own_game);
+    EXPECT_TRUE(result.transfer_cancelled);
+    EXPECT_TRUE(result.cleaned_up);
+    EXPECT_FALSE(Orca::Status::IsStopping());
+    if (exit_before == 0)
+      EXPECT_EQ(Orca::Status::ExitCode(), 0);
+    EXPECT_FALSE(Orca::Online::RoomsLeaving());
+    EXPECT_FALSE(Orca::Online::InRoom());
+    const auto lines = Lines();
+    EXPECT_NE(lines.find("orca state left\n"), std::string::npos);
+    EXPECT_EQ(lines.find("orca state playing"), std::string::npos);
+    EXPECT_EQ(lines.find("orca error"), std::string::npos);
+  }
+
   Core::System& m_system = Core::System::GetInstance();
   Null::VideoBackend m_backend;
   std::string m_dir, m_session;
@@ -138,6 +199,35 @@ protected:
   bool m_wii = false, m_hw = false, m_video = false, m_cpu_thread = false;
 };
 }  // namespace
+
+// A 3-4 machine friends room, unseated guest. Still downloading: nothing was swapped, so Leave
+// cancels the transfer, leaves the room and the player keeps playing their own game.
+TEST_F(OrcaSnapshot, LeaveDuringDownloadKeepsOwnGameThenQuits)
+{
+  LeaveDuring(Rollback::OnlineMatch::JoinStage::Download, "leavedl", true);
+}
+
+// Rebuilding the friend's game: the pre-join snapshot is still held, so Leave restores it.
+TEST_F(OrcaSnapshot, LeaveDuringRebuildRestoresOwnGameThenQuits)
+{
+  LeaveDuring(Rollback::OnlineMatch::JoinStage::Rebuild, "leaverebuild", true);
+}
+
+// Catching up: the player's own game is gone and no plug is scheduled. Leave stops Orca cleanly.
+TEST_F(OrcaSnapshot, LeaveDuringChaseThenQuit)
+{
+  LeaveDuring(Rollback::OnlineMatch::JoinStage::Chase, "leavechase", false);
+}
+
+TEST_F(OrcaSnapshot, LeaveDuringHistoryWaitThenQuit)
+{
+  LeaveDuring(Rollback::OnlineMatch::JoinStage::WaitingForHistory, "leavewait", false);
+}
+
+TEST_F(OrcaSnapshot, TwoPlayerLeaveDuringRebuildStillRestoresLocalGame)
+{
+  LeaveDuring(Rollback::OnlineMatch::JoinStage::Rebuild, "leavepair", true, true);
+}
 
 TEST_F(OrcaSnapshot, GameCubeCaptureRestoreAndKeyframeLoadWithoutIos)
 {

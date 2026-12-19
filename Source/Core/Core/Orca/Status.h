@@ -40,6 +40,11 @@ namespace Orca::Status
 void State(std::string_view state);
 // Prints a state even when it repeats the current one ("left" answers every leave command).
 void Event(std::string_view state);
+// A late joiner's local replay. The CPU only publishes a number. The window thread prints it
+// once a second, including through room notices and waits for a seat.
+void PublishJoinProgress(int percent);
+void EndJoinProgress();
+void PumpJoinProgress(std::chrono::steady_clock::time_point now);
 void Error(std::string_view code, std::string_view sentence);
 // "orca menu <event>": "online casual", "online ranked" (with "local" appended when the app lacks
 // "host", or "kept" when a host keeps its friends because the app can't search that queue:
@@ -182,6 +187,8 @@ void SetErrorListener(void (*listener)(std::string_view code, std::string_view s
 // was not a boot that failed: Finish() then reports no boot error.
 void Stopping();
 bool IsStopping();
+// Unit tests only: a test that made Orca stop itself clears it for the tests after it.
+void ClearStoppingForTests();
 // At exit: reports a boot error if the game never reached a frame, no reason was given and the app
 // didn't stop it, then "ended". Returns ExitCode().
 int Finish();

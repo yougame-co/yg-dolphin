@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <optional>
 #include <string_view>
@@ -43,6 +45,8 @@ std::vector<u8> HelloQueue();
 void RequestJoin(const std::string& code);
 std::optional<std::string> TakeJoinRequest();
 void RequestLeave();
+// A stalled join can check this without locking or consuming a seated player's leave.
+bool LeavePending();
 bool TakeLeaveRequest();
 // The app's "host <code>": host the room the queue matched this game into. Any thread, never
 // blocks; taken at a frame boundary.
@@ -56,6 +60,8 @@ std::string RoomQueue();
 // A cup match whose ticket carries rules: it plays under the locked (casual) online rules.
 bool RoomCupRules();
 bool RoomDoubles();
+bool RoomMultiPeerDoubles(bool friends_only = false);
+std::shared_ptr<const std::atomic<bool>> WatchRoomMultiPeerDoubles();
 // Complete room team assignment; metadata only until frame-synchronized team rules ship.
 std::map<int, int> RoomTeams();
 // A room match is running and its result isn't in yet.
@@ -153,7 +159,10 @@ bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::s
 // Host: unplug a friend and tell them why ("desync", "stalled", "network").
 void DropPeer(int seat, const std::string& reason);
 // Host: whether to hold joins that are waiting for a keyframe (YouGameRoom::HoldJoins).
-void HoldJoins(bool holding, bool fight = false);
+void HoldJoins(bool holding, bool fight = false, bool gathering = false);
+// Host: friends whose game is in the room but hasn't said hello yet (YouGameRoom::JoinersOnTheWay);
+// 0 without a room. Any thread.
+int JoinersOnTheWay();
 // Whether a session error means the games desynced (disagreeing inputs or checksums, or a
 // correction that arrived too late to apply).
 bool IsDesync(const std::string& session_error);

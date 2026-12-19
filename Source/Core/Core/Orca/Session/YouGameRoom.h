@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -246,6 +247,9 @@ public:
   // Whether the room marks the player at `seat` away: their room connection dropped and they aren't back yet
   // (as of the room's last tick). Read only; the classic netplay host drops such a friend once their inputs stop too.
   bool PeerAway(int seat) const;
+  // Host: friends whose game is in the room but hasn't said hello yet (no Arrived), not counting
+  // away ones (as of the room's last tick or arrival). Any thread.
+  int JoinersOnTheWay() const;
   // Whether a recovery input hold is alive for this room id (tests).
   bool InputHoldFor(const std::string& id) const;
   // The latest host-away hold deadline, including a back that raced the session's timeout.
@@ -272,8 +276,9 @@ public:
   // own report matches. Its room ends with that code.
   void DropPeer(int seat, const std::string& reason);
   // Host: whether to hold every join without a keyframe yet (its game is in a single-player mode).
-  // Joiners hear it at once, every second while held, and once when it ends.
-  void HoldJoins(bool holding, bool fight = false);
+  // Joiners hear it at once, every second while held, and once when it ends; with why "fight"
+  // while the host plays a match, "batch" while it only gathers friends arriving together.
+  void HoldJoins(bool holding, bool fight = false, bool gathering = false);
   // A ticket for this room (`fresh`: a newly minted one, after the store refused the last) and the
   // keyframe store's URL (".../api/orca/keyframes/<room>"). Any thread; minting blocks on HTTP.
   bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error);
@@ -318,6 +323,10 @@ public:
   // A cup match whose ticket carries rules (CupSetWins): it plays under the locked online rules.
   bool CupRules() const;
   bool Doubles() const;
+  // More than two machines including this one. Co-seats share their lead's connection.
+  bool MultiPeerDoubles() const;
+  // A download worker subscribes once. The CPU can follow this room's roster without locking.
+  std::shared_ptr<const std::atomic<bool>> WatchMultiPeerDoubles();
   // Complete seat-to-team assignment from the room, otherwise empty. No guest writes.
   std::map<int, int> Teams() const;
   // Friends policy before welcome, or a casual/ranked welcome with room.recovery:true.
