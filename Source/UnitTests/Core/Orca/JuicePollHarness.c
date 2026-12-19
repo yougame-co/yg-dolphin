@@ -38,7 +38,64 @@ static void test_log(juice_log_level_t level, const char* file, int line, const 
 #define conn_poll_tcp_connect orca_test_conn_poll_tcp_connect
 #define conn_poll_unlock orca_test_conn_poll_unlock
 
+#ifdef _WIN32
+static int udp_closes[2];
+static int unexpected_closes;
+static int test_close(socket_t socket)
+{
+  if (socket == 10 || socket == 11)
+    ++udp_closes[socket - 10];
+  else
+    ++unexpected_closes;
+  return 0;
+}
+#define closesocket test_close
+#define udp_sendto_self(sock, data, size) ((void)(sock), (void)(data), (void)(size), 0)
+#endif
+
 #include "conn_poll.c"
+
+#ifdef _WIN32
+int OrcaJuicePollRetire(void)
+{
+  // Stop both links after prepare released the mutex but before WSAPoll has used its list.
+  // Record closes instead of passing deliberately stale descriptors to Winsock.
+  udp_closes[0] = udp_closes[1] = unexpected_closes = 0;
+  registry_impl_t impl = {0};
+  conn_registry_t registry = {0};
+  juice_agent_t agents[2] = {0};
+  juice_agent_t* entries[] = {&agents[0], &agents[1]};
+  registry.impl = &impl;
+  registry.agents = entries;
+  registry.agents_size = 2;
+  mutex_init(&registry.mutex, MUTEX_RECURSIVE);
+  for (int i = 0; i < 2; ++i)
+  {
+    conn_impl_t* conn = calloc(1, sizeof(*conn));
+    conn->registry = &registry;
+    conn->udp_sock = 10 + i;
+    conn->tcp_sock = INVALID_SOCKET;
+    mutex_init(&conn->send_mutex, 0);
+    agents[i].conn_impl = conn;
+  }
+  pfds_record_t snapshot = {0};
+  timestamp_t next;
+  const int count = conn_poll_prepare(&registry, &snapshot, &next);
+  mutex_lock(&registry.mutex);
+  for (int i = 0; i < 2; ++i)
+  {
+    conn_poll_cleanup(entries[i]);
+    entries[i] = NULL;
+  }
+  mutex_unlock(&registry.mutex);
+  const int early = udp_closes[0] + udp_closes[1];
+  const int left = conn_poll_prepare(&registry, &snapshot, &next);
+  free(snapshot.pfds);
+  mutex_destroy(&registry.mutex);
+  return count == 2 && early == 0 && left == 0 && udp_closes[0] == 1 && udp_closes[1] == 1 &&
+         unexpected_closes == 0;
+}
+#endif
 
 static OrcaJuicePollResult result;
 static int remaining_drops;

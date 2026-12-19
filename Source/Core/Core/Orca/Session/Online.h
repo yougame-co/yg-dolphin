@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <optional>
 #include <string_view>
@@ -43,6 +45,8 @@ std::vector<u8> HelloQueue();
 void RequestJoin(const std::string& code);
 std::optional<std::string> TakeJoinRequest();
 void RequestLeave();
+// A stalled join can check this without locking or consuming a seated player's leave.
+bool LeavePending();
 bool TakeLeaveRequest();
 // The app's "host <code>": host the room the queue matched this game into. Any thread, never
 // blocks; taken at a frame boundary.
@@ -56,6 +60,8 @@ std::string RoomQueue();
 // A cup match whose ticket carries rules: it plays under the locked (casual) online rules.
 bool RoomCupRules();
 bool RoomDoubles();
+bool RoomMultiPeerDoubles(bool friends_only = false);
+std::shared_ptr<const std::atomic<bool>> WatchRoomMultiPeerDoubles();
 // Complete room team assignment; metadata only until frame-synchronized team rules ship.
 std::map<int, int> RoomTeams();
 // A room match is running and its result isn't in yet.

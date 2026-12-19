@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -64,6 +65,28 @@ std::optional<int> OnBoundary(Core::System& system,
 // A keyframe at most this old (30 s at 60 fps) still serves a new joiner, who replays the frames
 // since.
 constexpr int KEYFRAME_FRESH_FRAMES = 30 * 60;
+
+// The download accounts for 0–50. Rebuild to the keyframe, then chase the moving host.
+int JoinPercent(int previous, int origin, int keyframe, int frame, int host);
+
+// CPU thread only. Once a third machine arrives, keep the paced display through plug even
+// if it leaves again. The pair's download/chase counter stays independent of rebuild lines.
+class JoinProgress
+{
+public:
+  void Load(std::shared_ptr<const std::atomic<bool>> multi_peer, int origin, int keyframe);
+  void Rebuild(int frame);
+  void Verified();
+  void PollRoster();
+  void Chase(int frame, int host, bool catching_up, int& last_percent);
+
+private:
+  std::shared_ptr<const std::atomic<bool>> m_multi_peer;
+  int m_origin = 0;
+  int m_keyframe = 0;
+  int m_high = 50;
+  bool m_paced = false;
+};
 
 // Wall clock only: no batching timer enters the replay or session packets.
 class FriendsBatch
@@ -175,6 +198,32 @@ struct LaunchJoinBoundaryResult
 };
 // Runs the actual boundary before a launch joiner's origin, against Online's room.
 LaunchJoinBoundaryResult PumpLaunchJoinBoundaryForTest();
+
+enum class JoinStage { Download, Rebuild, Chase, WaitingForHistory };
+struct DropInLeaveResult
+{
+  bool prepared = false;            // the stage was reached
+  bool consumed = false;            // the app's leave was taken
+  bool stopped = false;             // the join was cancelled and Orca stops, nothing restored
+  bool stopping = false;            // Status::Stopping(), as the app's "quit"
+  bool own_game = false;            // kept or restored this player's own game, playing on
+  bool transfer_cancelled = false;  // a keyframe download's worker ended
+  bool cleaned_up = false;          // nothing left after the later quit
+};
+// Leave on a real boundary with Online's loopback room, then quit (End).
+DropInLeaveResult PumpDropInLeaveForTest(JoinStage stage);
+
+struct GuestLeaveResult
+{
+  bool cancels = false;           // Leave would cancel the join and stop Orca
+  bool unplug_requested = false;  // Leave asked the host for a planned unplug
+  bool kept_session = false;      // still in the session until that unplug
+};
+// A guest's app Leave with `session` (given back afterwards), as TakeCommands handles it.
+// `friends_room`: the room is a multi-machine friends room (Online::RoomMultiPeerDoubles(true)).
+// `apply`: run Leave when it doesn't cancel; otherwise only report the decision.
+GuestLeaveResult PumpGuestLeaveForTest(std::unique_ptr<Orca::Net::Session>& session, bool joined,
+                                       bool friends_room, bool apply);
 
 struct ReseatResult
 {
@@ -742,7 +791,12 @@ int LocalSeatCount();
 std::vector<Orca::Net::Pads> PumpSoloSeatsForTest(Core::System& system,
     const std::vector<int>& co_seats, int frames, bool fresh_tail,
     const std::function<Orca::Net::Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports);
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus = false, int keyframe = -1);
+// The next friend's capture offset in the returned solo log, or -1 if capture failed.
+std::pair<int, std::vector<Orca::Net::Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Orca::Net::Pad(int)>& sample,
+    std::unique_ptr<Orca::Net::KeyframeStore> store);
 Orca::Net::Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room);
 std::optional<Orca::Net::Pad> PumpSeenLocalPadForTest(int lead,
     const std::vector<int>& co_seats, const std::function<Orca::Net::Pad(int)>& sample);
