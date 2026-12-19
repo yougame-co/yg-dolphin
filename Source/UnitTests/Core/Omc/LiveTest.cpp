@@ -1,0 +1,817 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <bit>
+#include <span>
+
+#include <gtest/gtest.h>
+
+#include "TeamFixture.h"
+#include "Common/Config/Config.h"
+#include "Core/ConfigManager.h"
+#include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Rollback.h"
+#include "UICommon/UICommon.h"
+#include "omc/brawl_pplus0_addr.h"
+
+// As in StandaloneRecords, supply the implementation here to drive the real CPU hooks with
+// local test transports, without starting a finder or loading a disc.
+#include "Core/Omc/Live.cpp"
+
+namespace Omc
+{
+namespace
+{
+using namespace std::chrono_literals;
+// TeamFixture.h's w5x4b knockouts. In LiveTest, a testing::Test, `Test::` names that class.
+using Omc::Test::W5X4B_GAME_SET;
+using Omc::Test::W5X4B_STOCKS;
+using Omc::Test::W5x4bStocks;
+
+// A 2v2 Project+ Team Battle in guest memory, where the bpp0 L1 reader, Match::ReadL1's
+// four-fighter extension and BrawlMatch's sudden death checks look (brawl_pplus0_addr.h): the
+// melee mode's clock switch, the scene "scMelee" and its rule (+0x74 game set, +0xE0 clock,
+// +0x44 mode, +0xCC result), and four fighter entries, in an order other than the ports'.
+class TeamBattleRam
+{
+public:
+  explicit TeamBattleRam(Core::System& system) : m_g(system)
+  {
+    m_g.Set32(OMC_BPP0_GLOBAL, GLOBAL);
+    m_g.Set32(GLOBAL + 0x08, MODE);
+    m_g.Set8(MODE + OMC_BPP0_MODE_TEAMS, 1);
+    m_g.Set32(MODE + OMC_BPP0_MODE_TIMER, 8);  // a timed match: the L1 reads the clock
+    m_g.Set32(OMC_BPP0_RULE_ROOT, MANAGER);     // BrawlMatch's scene manager too
+    m_g.Set32(MANAGER + 4, SCENE);
+    m_g.Set32(SCENE, NAME);
+    m_g.Write(NAME, "scMelee", 8);
+    m_g.Set32(SCENE + 0x54, RULE);
+    m_g.Set32(RULE + 0x44, RULE_MODE);  // a plain stock match: kind 0, no special mode
+    m_g.Set32(RULE + 0xCC, RESULT);
+    m_g.Set8(RESULT + 2, 1);  // the result ranks teams
+    m_g.Set32(OMC_BPP0_FT_ENTRIES, ENTRIES);
+    m_g.Set32(OMC_BPP0_FT_ENTRIES + 4, 4);
+    constexpr std::array<u8, 4> order{2, 0, 3, 1};
+    for (u8 i = 0; i < 4; ++i)
+    {
+      const u32 entry = ENTRIES + i * OMC_BPP0_FT_ENTRY_SIZE;
+      const u8 port = order[i];
+      m_g.Set32(entry + 0x04, i);  // in use
+      m_g.Set32(entry + 0x28, OWNERS + 4 * port);
+      m_g.Set32(OWNERS + 4 * port, Data(port));
+      m_g.Set32(entry + 0x58, port);
+    }
+  }
+
+  const Guest& G() const { return m_g; }
+
+  // What the game holds once `frame` has run.
+  void Frame(u32 frame, const std::array<u32, 4>& stocks, u32 clock, bool game_set) const
+  {
+    m_g.Set32(OMC_BPP0_GAME_FRAME + 4, frame);
+    m_g.Set32(RULE + 0xE0, clock);
+    m_g.Set8(RULE + 0x74, game_set);
+    for (u8 port = 0; port < 4; ++port)
+      m_g.Set32(Data(port) + 0x34, stocks[port]);
+  }
+  void Damage(u8 port, float percent) const
+  {
+    m_g.Set32(Data(port) + 0x24, std::bit_cast<u32>(percent));
+  }
+  // How many players, and how many teams, the result has in first place.
+  void First(u8 players, u8 teams) const
+  {
+    m_g.Set8(RESULT + 0x0F, players);
+    m_g.Set8(RESULT + 0x10, teams);
+  }
+  // The scene's own game set, which a sudden death takes back.
+  void SceneGameSet(bool shown) const { m_g.Set8(SCENE + 0xD8, shown ? 0x80 : 0); }
+
+private:
+  static constexpr u32 GLOBAL = 0x80E00000, MODE = 0x80E00100, MANAGER = 0x80E00800,
+                       SCENE = 0x80E00900, NAME = 0x80E00A00, RULE = 0x80E00B00,
+                       RULE_MODE = 0x80E00C00, RESULT = 0x80E00D00, ENTRIES = 0x80E01000,
+                       OWNERS = 0x80E02000, DATA = 0x80E02100;
+  static constexpr u32 Data(u8 port) { return DATA + 0x40 * port; }
+  Guest m_g;
+};
+
+// The scenes between matches where the game keeps them and the way out reads them: 0x805A0060 ->
+// the scene manager, its scene at +4 and sequence at +0x10 (each -> its name), its exit code at
+// +0x284 and step at +0x288; a main menu's "built" byte. In Brawl's view of memory, MEM1 at
+// 0x80000000 through the BAT a Wii boot sets (CBoot::SetupBAT), as the CPU thread reads it.
+class MenuRam
+{
+public:
+  explicit MenuRam(Core::System& system) : m_system(system), m_g(system)
+  {
+    auto& ppc = system.GetPPCState();
+    ppc.spr[SPR_DBAT0U] = 0x80001fff;
+    ppc.spr[SPR_DBAT0L] = 0x00000002;
+    system.GetMMU().DBATUpdated();
+    ppc.msr.DR = 1;
+    system.GetPowerPC().MSRUpdated();
+    m_g.Set32(OMC_BPP0_RULE_ROOT, MANAGER);
+    m_g.Set32(MANAGER + 4, SCENE);
+    m_g.Set32(SCENE, SCENE_NAME);
+    m_g.Set32(MANAGER + 0x10, SEQUENCE);
+    m_g.Set32(SEQUENCE, SEQUENCE_NAME);
+  }
+  ~MenuRam()
+  {
+    auto& ppc = m_system.GetPPCState();
+    ppc.spr[SPR_DBAT0U] = 0;
+    ppc.spr[SPR_DBAT0L] = 0;
+    ppc.msr.DR = 0;
+    m_system.GetPowerPC().MSRUpdated();
+    m_system.GetMMU().DBATUpdated();
+  }
+  MenuRam(const MenuRam&) = delete;
+  MenuRam& operator=(const MenuRam&) = delete;
+
+  const Guest& G() const { return m_g; }
+
+  // `scene` of `sequence`, running. A main menu is built, with no keypad open.
+  void Show(std::string_view scene, std::string_view sequence) const
+  {
+    Name(SCENE_NAME, scene);
+    Name(SEQUENCE_NAME, sequence);
+    m_g.Set32(MANAGER + 0x284, 0);
+    m_g.Set32(MANAGER + 0x288, Orca::UX::FriendsMove::STEP_RUNNING);
+    m_g.Set8(SCENE + Orca::UX::FriendsMove::MENU_BUILT, scene == "muMenuMain");
+  }
+  u32 ExitCode() const { return m_g.U32(MANAGER + 0x284); }
+
+private:
+  void Name(u32 address, std::string_view name) const
+  {
+    std::array<char, 32> text{};
+    std::copy(name.begin(), name.end(), text.begin());
+    m_g.Write(address, text.data(), static_cast<u32>(text.size()));
+  }
+
+  static constexpr u32 MANAGER = 0x80E10000, SCENE = 0x80E11000, SCENE_NAME = 0x80E12000,
+                       SEQUENCE = 0x80E12100, SEQUENCE_NAME = 0x80E12200;
+  Core::System& m_system;
+  Guest m_g;
+};
+
+// What Live's menu frames give each port, as the game reads its pads (Rollback::RawInputOverride).
+struct PortPresses
+{
+  std::array<int, 4> presses{};  // A pressed after a let-go (or first)
+  std::array<bool, 4> driven{};  // some frame had a pad from Orca: never the player's own
+};
+
+// The roster a hosted 2v2 binds: one seat a peer, `teams` by port.
+Peers TeamLineup(const std::array<u8, 4>& teams)
+{
+  omc_roster_v4 r{};
+  r.struct_size = sizeof(r);
+  r.n_peers = r.n_ports = 4;
+  r.policy.friends = 1;
+  for (u8 i = 0; i < 4; ++i)
+  {
+    r.ports[i] = {i, i, 0, teams[i]};
+    r.port_mask[i] = static_cast<u8>(1 << i);
+  }
+  return Peers::FromRoster(r, 0).value();
+}
+
+class LiveTest : public testing::Test
+{
+public:
+  static void PrepareHosted()
+  {
+    auto* active = s_live.load();
+    ASSERT_NE(active, nullptr);
+    if (active->m_wait_bridge)
+    {
+      auto& system = Core::System::GetInstance();
+      active->Idle(system, Guest(system), false);
+    }
+    ASSERT_FALSE(active->m_wait_bridge);
+    ASSERT_TRUE(active->m_pool);
+    // The finder and CPU must see the same synthetic card.
+    active->m_reading = std::async(std::launch::deferred, [] {
+      return std::optional<Fingerprint>(Fingerprint{});
+    });
+  }
+
+  static std::string PumpHosted()
+  {
+    auto* active = s_live.load();
+    active->Menu(Core::System::GetInstance(), false);
+    return active->m_retry_room;
+  }
+
+  static void DropFingerprint()
+  {
+    auto* active = s_live.load();
+    ASSERT_NE(active, nullptr);
+    active->m_fingerprint.reset();
+    active->m_reading = std::async(std::launch::deferred, [] {
+      return std::optional<Fingerprint>();
+    });
+  }
+
+protected:
+  Core::System& system = Core::System::GetInstance();
+  const bool was_wii = system.IsWii();
+  std::string dir;
+  std::unique_ptr<Live> live;
+  Live* previous = nullptr;
+  std::string reason;
+
+  void Boot()
+  {
+    system.GetMemory().Init();
+    system.GetCPU().Init(PowerPC::CPUCore::Interpreter);
+    system.GetCoreTiming().Init();
+  }
+
+  void Shutdown()
+  {
+    Match::OnEmulationStop();
+    system.GetCoreTiming().Shutdown();
+    system.GetCPU().Shutdown();
+    system.GetMemory().Shutdown();
+  }
+
+  void SetUp() override
+  {
+    dir = File::CreateTempDir();
+    ASSERT_FALSE(dir.empty());
+    UICommon::SetUserDirectory(dir);
+    Config::Init();
+    SConfig::Init();
+    Core::DeclareAsCPUThread();
+    system.SetIsWii(true);
+    Boot();
+    live = std::make_unique<Live>();
+    previous = s_live.exchange(live.get());
+  }
+
+  void TearDown() override
+  {
+    Shutdown();
+    s_live = previous;
+    live.reset();
+    system.SetIsWii(was_wii);
+    Core::UndeclareAsCPUThread();
+    SConfig::Shutdown();
+    Config::Shutdown();
+    File::DeleteDirRecursively(dir);
+  }
+
+  omc0_config ConfigForPeer(bool host)
+  {
+    omc0_config c{};
+    c.host = host;
+    c.secret = "local fixture";
+    c.secret_len = 13;
+    c.profile = "test@0";
+    c.build = "test";
+    c.name = "fixture";
+    c.input_bytes = OMC_BPP0_PAD_BYTES;
+    c.hash_every = 60;
+    c.frame_us = FRAME_US;
+    c.max_prediction = MAX_PREDICTION;
+    c.ctx = this;
+    c.send = [](void* ctx, const void* data, size_t size) {
+      const auto* p = static_cast<const char*>(data);
+      if (size >= 32 && p[5] == 34)
+        static_cast<LiveTest*>(ctx)->reason.assign(p + 24, size - 32);
+    };
+    return c;
+  }
+
+  void Open()
+  {
+    live->m_host = false;
+    auto c = ConfigForPeer(false);
+    live->m_session.reset(omc0_session_new(&c));
+    ASSERT_TRUE(live->m_session);
+    live->m_udp.reset(omc0_udp_open(0));
+    ASSERT_TRUE(live->m_udp);
+    live->m_offered = true;
+    live->m_restart = false;
+  }
+
+  void RunBatch(bool rollback)
+  {
+    if (!live->m_session)
+      Open();
+    live->m_port = std::make_unique<Rollback::RingPort>(system, MAX_PREDICTION, false);
+    live->BeginCountdown();
+    std::array<u8, 4 * OMC_BPP0_PAD_BYTES> inputs{42};
+    omc0_event advance{};
+    advance.type = OMC0_ADVANCE;
+    advance.inputs = inputs.data();
+    advance.frame = 1;
+    advance.rolling_back = rollback;
+    live->m_events.push_back(advance);
+    if (rollback)
+      live->m_events.push_back(advance);
+    live->OnBoundary(system, Guest(system));
+    ASSERT_TRUE(live->Running());
+    EXPECT_EQ(live->m_ran, 1u);
+    EXPECT_EQ(live->m_pads[0][0], 42);
+    EXPECT_EQ(Rollback::IsResimulating(), rollback);
+    if (rollback)
+    {
+      ASSERT_FALSE(live->m_events.empty());
+      live->m_recovery.next = 1;
+      live->m_recovery.pads.emplace_back();
+      LoadWait::SetWaitedTicks(99);
+    }
+  }
+
+  void CheckReset()
+  {
+    EXPECT_TRUE(live->Waiting());
+    EXPECT_TRUE(live->Offline());
+    EXPECT_FALSE(live->Finished());
+    EXPECT_TRUE(live->m_events.empty());
+    EXPECT_FALSE(live->m_ran);
+    EXPECT_FALSE(live->m_recovery.next);
+    EXPECT_TRUE(live->m_recovery.pads.empty());
+    EXPECT_FALSE(live->m_port);
+    EXPECT_FALSE(Rollback::RingPort::Active());
+    EXPECT_FALSE(Rollback::IsResimulating());
+    EXPECT_FALSE(Rollback::RerunHide::RerunFollows());
+    EXPECT_EQ(LoadWait::WaitedTicks(), 0);
+  }
+
+  void PauseDuringLoad(bool stop)
+  {
+    Open();
+    auto& cpu = system.GetCPU();
+    ASSERT_TRUE(cpu.IsStepping());
+    std::atomic<bool> resume = false;
+    std::thread confirmation([&] {
+      std::this_thread::sleep_for(25ms);
+      if (stop)
+        cpu.Stop();
+      else
+      {
+        resume = true;
+        cpu.SetStepping(false);
+      }
+    });
+    const bool loaded = live->WaitFor(system, [&] { return resume.load(); });
+    if (!loaded)
+      live->GiveUp("interrupted test barrier");
+    confirmation.join();
+    EXPECT_EQ(loaded, !stop);
+    EXPECT_TRUE(reason.empty());
+    EXPECT_FALSE(live->m_closed);
+    EXPECT_TRUE(live->m_session);
+    if (!stop)
+      RunBatch(false);
+    Match::OnEmulationStop();
+    EXPECT_EQ(reason, "quit");
+  }
+
+  void EarlyHost(bool threaded, bool valid)
+  {
+    UdpPtr guest(omc0_udp_open(0));
+    ASSERT_TRUE(guest);
+    int port = 49000;
+    while (!live->m_udp && port < 49100)
+      live->m_udp.reset(omc0_udp_open(static_cast<u16>(++port)));
+    ASSERT_TRUE(live->m_udp);
+    const std::string address = "127.0.0.1:" + std::to_string(port);
+    const char* dest = address.c_str();
+    ASSERT_EQ(omc0_udp_peers(guest.get(), &dest, 1), 0);
+    auto h = ConfigForPeer(true);
+    h.ctx = live.get();
+    h.send = Live::SendPacket;
+    live->m_session.reset(omc0_session_new(&h));
+    ASSERT_TRUE(live->m_session);
+    if (threaded)
+      live->m_arrivals.Start(live->m_udp.get());
+    auto g = ConfigForPeer(false);
+    g.send = omc0_udp_send;
+    g.ctx = guest.get();
+    std::unique_ptr<omc0_session, Deleter<omc0_session_free>> peer(omc0_session_new(&g));
+    ASSERT_TRUE(peer);
+    int n = 0;
+    const u64 now = omc0_now_us();
+    const u8 junk[40]{};
+    omc0_udp_send(guest.get(), junk, sizeof(junk));
+    if (valid)
+      omc0_update(peer.get(), now, &n);
+    // Host has never called update or offered a fingerprint.
+    Match::OnEmulationStop();
+    omc0_udp_poll(guest.get(), peer.get(), 100000);
+    const auto* events = omc0_update(peer.get(), now + 200000, &n);
+    if (!valid)
+      EXPECT_EQ(n, 0);
+    else
+    {
+      ASSERT_EQ(n, 1);
+      EXPECT_EQ(events[0].type, OMC0_LEFT);
+      EXPECT_STREQ(events[0].text, "quit");
+    }
+  }
+
+  // A 2v2 Team Battle as a hosted four-port roster binds it (BindMesh), at a match's start
+  // (Prepare).
+  void TeamBattle(const std::array<u8, 4>& teams)
+  {
+    for (u8 port = 0; port < 4; ++port)
+      live->m_setup.ports[port] = {port, 0, static_cast<u8>(W5X4B_STOCKS), 0, teams[port]};
+    live->m_l1_limit = 4;
+    live->m_game_set.reset();
+    live->m_sudden_death.clear();
+    live->m_overtime.clear();
+    live->m_timers = {};
+    live->m_said_stocks.reset();
+  }
+
+  // As MeshFrameRan, after `frame` ran: Live's own reader, then its end decision.
+  bool Ran(const TeamBattleRam& ram, u32 frame, MatchState* state)
+  {
+    live->ReadL1(ram.G(), state);
+    return live->MeshGameSet(ram.G(), *state, frame);
+  }
+
+  // w5x4b, on Live's reader and end decision (TeamFixture.h's knockouts).
+  void PlayW5x4b(const std::array<u8, 4>& teams)
+  {
+    SCOPED_TRACE(fmt::format("teams {} {} {} {}", teams[0], teams[1], teams[2], teams[3]));
+    TeamBattle(teams);
+    const TeamBattleRam ram(system);
+    ram.First(2, 1);  // read only at a game set: team 0 alone in first place
+    std::array<u8, 4> member{};
+    u8 members = 0;
+    for (u8 port = 0; port < 4; ++port)
+    {
+      if (teams[port] == 1)
+        member[port] = members++;
+    }
+    ASSERT_EQ(members, 2);
+    const auto stocks = [&](u32 frame) {
+      std::array<u32, 4> s{};
+      for (u8 port = 0; port < 4; ++port)
+        s[port] = teams[port] == 0 ? W5X4B_STOCKS : W5x4bStocks(member[port], frame);
+      return s;
+    };
+    const auto team1 = [&](u32 frame) {
+      u32 n = 0;
+      for (u8 port = 0; port < 4; ++port)
+        n += teams[port] == 1 ? stocks(frame)[port] : 0;
+      return n;
+    };
+    MatchState state;
+    const auto run = [&](u32 frame) {
+      // 8:00 at the first input, counting down.
+      ram.Frame(frame, stocks(frame), 8 * 60 * 60 - (frame - 120), frame >= W5X4B_GAME_SET);
+      return Ran(ram, frame, &state);
+    };
+    // Team 1 loses two stocks across its two players (by 150), is at 2 and 2 (by 180), has one
+    // player out while the partner plays on (by 240), and has no stocks left before the game
+    // raises its game set (250 to 252). None of that ends the match.
+    EXPECT_EQ(team1(150), 6u);
+    EXPECT_EQ(team1(180), 4u);
+    EXPECT_EQ(team1(240), 1u);
+    EXPECT_EQ(team1(W5X4B_GAME_SET - 1), 0u);
+    for (u32 frame = 120; frame < W5X4B_GAME_SET; ++frame)
+    {
+      ASSERT_FALSE(run(frame)) << "frame " << frame;
+      ASSERT_EQ(state.count, 4);
+      for (u8 port = 0; port < 4; ++port)
+        ASSERT_EQ(state.Fighter(port).stocks, stocks(frame)[port]) << "port " << int(port);
+    }
+    EXPECT_FALSE(live->m_game_set);
+    // The game's own game set ends it, at its frame: a team result with one team first.
+    ASSERT_TRUE(run(W5X4B_GAME_SET));
+    ASSERT_TRUE(live->m_game_set);
+    EXPECT_EQ(*live->m_game_set, W5X4B_GAME_SET);
+    EXPECT_TRUE(live->m_sudden_death.empty());
+    // A rollback that runs earlier frames again takes it back; the re-run ends it again.
+    EXPECT_FALSE(run(W5X4B_GAME_SET - 2));
+    EXPECT_FALSE(live->m_game_set);
+    EXPECT_FALSE(run(W5X4B_GAME_SET - 1));
+    ASSERT_TRUE(run(W5X4B_GAME_SET));
+    // What each seat then signs (LiveResults::Over): one placement per team.
+    const auto result = MakeResult(TeamLineup(teams), state, W5X4B_GAME_SET, state.Hash(),
+                                   live->DeadOvertimes() >= OVERTIME_LIMIT);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->n_ports, 4);
+    for (const auto& row : std::span(result->ports, 4))
+    {
+      const u8 team = teams[row.owner.port];
+      EXPECT_EQ(row.owner.team_id, team);
+      EXPECT_EQ(row.placement, team == 0 ? 1 : 2) << "port " << int(row.owner.port);
+      EXPECT_EQ(row.stocks, team == 0 ? W5X4B_STOCKS : 0u) << "port " << int(row.owner.port);
+    }
+  }
+
+  // The clock runs out with the teams level (3 + 1 and 2 + 2): the game's game set is a tie's,
+  // with one player but two teams in first place, and its sudden death follows in the same scene.
+  void PlayTeamTie()
+  {
+    TeamBattle({0, 0, 1, 1});
+    const TeamBattleRam ram(system);
+    ram.First(1, 2);
+    MatchState state;
+    u32 frame = 120;
+    const auto run = [&](u32 clock, bool game_set, bool shown) {
+      ram.Frame(frame, {3, 1, 2, 2}, clock, game_set);
+      ram.SceneGameSet(shown);
+      return Ran(ram, frame++, &state);
+    };
+    for (u32 clock = 60; clock > 1; --clock)
+      ASSERT_FALSE(run(clock, false, false));
+    // The tie, the scene's game set for it, then sudden death. The rule's game set stays up.
+    for (const bool shown : {false, true, true, false, false})
+      ASSERT_FALSE(run(1, true, shown)) << "frame " << frame - 1;
+    EXPECT_EQ(live->m_sudden_death.size(), 3u);
+    EXPECT_FALSE(live->m_game_set);
+    // The sudden death's own game set.
+    ASSERT_TRUE(run(1, true, true));
+    ASSERT_TRUE(live->m_game_set);
+    EXPECT_EQ(*live->m_game_set, frame - 1);
+  }
+
+  // Project+'s overtime: each time the clock runs out with the teams level the game gives more
+  // time, and OVERTIME_LIMIT in a row with no stock or damage changing end the match as a draw.
+  void PlayTeamOvertimes()
+  {
+    const std::array<u8, 4> teams{0, 0, 1, 1};
+    TeamBattle(teams);
+    const TeamBattleRam ram(system);
+    MatchState state;
+    u32 frame = 120;
+    // The clock runs out again: 4, 3, 2, 1 frames. Past the first, each 4 is an overtime.
+    const auto clock_runs_out = [&] {
+      for (const u32 clock : {4u, 3u, 2u, 1u})
+      {
+        ram.Frame(frame, {2, 2, 2, 2}, clock, false);
+        if (Ran(ram, frame++, &state))
+          return true;
+      }
+      return false;
+    };
+    ASSERT_FALSE(clock_runs_out());
+    for (size_t n = 1; n < OVERTIME_LIMIT; ++n)
+    {
+      ASSERT_FALSE(clock_runs_out()) << "overtime " << n;
+      ASSERT_EQ(live->DeadOvertimes(), n);
+    }
+    // Before the next, team 1's second player (slot 3, past the frozen two-fighter L1) takes
+    // damage. That restarts the count.
+    ram.Damage(3, 12.f);
+    for (size_t n = 1; n < OVERTIME_LIMIT; ++n)
+    {
+      ASSERT_FALSE(clock_runs_out()) << "overtime " << n << " after the damage";
+      ASSERT_EQ(live->DeadOvertimes(), n);
+    }
+    // The next with nothing changing is the draw, at its own frame.
+    const u32 draw = frame;
+    ASSERT_TRUE(clock_runs_out());
+    EXPECT_EQ(live->DeadOvertimes(), OVERTIME_LIMIT);
+    ASSERT_TRUE(live->m_game_set);
+    EXPECT_EQ(*live->m_game_set, draw);
+    const auto result = MakeResult(TeamLineup(teams), state, draw, state.Hash(), true);
+    ASSERT_TRUE(result);
+    for (const auto& row : std::span(result->ports, 4))
+      EXPECT_EQ(row.placement, 1) << "port " << int(row.owner.port);
+  }
+
+  // `n` of Live's menu frames on what `ram` shows.
+  PortPresses MenuFrames(const MenuRam& ram, int n)
+  {
+    PortPresses out;
+    std::array<bool, 4> held{};
+    for (int frame = 0; frame < n; ++frame)
+    {
+      live->Idle(system, ram.G(), true);
+      for (int port = 0; port < 4; ++port)
+      {
+        const auto pad = Rollback::RawInputOverride(port);
+        out.driven[port] |= pad.has_value();
+        const bool a = pad && (pad->button & PAD_BUTTON_A);
+        out.presses[port] += a && !held[port];
+        held[port] = a;
+      }
+    }
+    return out;
+  }
+
+  // w5x4g: a hosted 2v2 ends, the room goes back to its lobby, its next offer's group connects,
+  // and the way out goes on to the Versus select, where the group's select sets up the next match.
+  void PlayGroupResultsThenNextMatch()
+  {
+    const MenuRam ram(system);
+    // The match that ended (AtStart on the mesh): a 2v2 on all four ports, played online.
+    TeamBattle({0, 0, 1, 1});
+    live->KeepResultsPorts(true);
+    live->m_online = true;
+    ASSERT_EQ(live->m_results, 0b1111);
+    ram.Show("scVsResult", "sqVsMelee");
+
+    // The room's lobby, before its next offer: the others are confirmed as a 1v1's second seat
+    // confirms the other player. P1 is the player's own: Orca presses nothing there.
+    const auto lobby = MenuFrames(ram, 120);
+    EXPECT_EQ(lobby.presses[0], 0);
+    for (int port = 1; port < 4; ++port)
+    {
+      EXPECT_TRUE(lobby.driven[port]) << "port " << port;
+      EXPECT_GE(lobby.presses[port], 2) << "port " << port;
+    }
+
+    // The next offer's group connects (OMC_CONNECTED): the way out takes all four through.
+    live->m_connected = true;
+    live->FoundGroup();
+    ASSERT_TRUE(live->m_found);
+    EXPECT_EQ(live->m_found->results, 0b1111);
+    const auto offer = MenuFrames(ram, 60);
+    for (int port = 0; port < 4; ++port)
+      EXPECT_GE(offer.presses[port], 2) << "port " << port;
+    EXPECT_TRUE(live->m_found);
+    EXPECT_TRUE(SelectExit::Active());
+
+    // All four ready, the game's next select: P1 holds B back to the menu, nobody else moves.
+    ram.Show("scSelctCharacter", "sqVsMelee");
+    live->Idle(system, ram.G(), true);
+    const auto back = Rollback::RawInputOverride(0);
+    ASSERT_TRUE(back);
+    EXPECT_EQ(back->button, PAD_BUTTON_B);
+    for (int port = 1; port < 4; ++port)
+      EXPECT_FALSE(Rollback::RawInputOverride(port)) << "port " << port;
+
+    // The main menu takes the Versus exit, as after a pairing: the select from there is the
+    // group's (TeamSelect), which sets up the next match.
+    ram.Show("muMenuMain", "sqMenuMain");
+    live->Idle(system, ram.G(), true);
+    EXPECT_FALSE(live->m_found);
+    EXPECT_FALSE(SelectExit::Active());
+    EXPECT_EQ(ram.ExitCode(), 1u);  // sqMenuMain's Versus
+    for (int port = 0; port < 4; ++port)
+      EXPECT_FALSE(SelectExit::Pad(port)) << "port " << port;
+
+    // The next match's own start keeps its own fighters: two of four ports played, or an OMC0 1v1.
+    live->m_setup.ports[1].state = live->m_setup.ports[3].state = 3;
+    live->KeepResultsPorts(true);
+    EXPECT_EQ(live->m_results, 0b0101);
+    live->KeepResultsPorts(false);
+    EXPECT_EQ(live->m_results, 0b0011);
+    live->m_connected = false;
+  }
+
+  // An OMC0 pairing's results, as before the group's: the second seat confirms port 1, the way out
+  // port 0, nothing else; port 1's pad is the second seat's own.
+  void PlayPairingResults()
+  {
+    const MenuRam ram(system);
+    ASSERT_EQ(live->m_results, SelectExit::ResultsPorts(false, 0));
+    live->m_online = true;
+    ram.Show("scVsResult", "sqVsMelee");
+    const auto waiting = MenuFrames(ram, 60);
+    EXPECT_EQ(waiting.presses[0], 0);
+    EXPECT_GE(waiting.presses[1], 2);
+    EXPECT_FALSE(waiting.driven[2]);
+    EXPECT_FALSE(waiting.driven[3]);
+
+    // OMC0_CONNECTED.
+    live->m_connected = true;
+    live->m_found.emplace();
+    for (int frame = 0; frame < 60; ++frame)
+    {
+      live->Idle(system, ram.G(), true);
+      ASSERT_TRUE(SelectExit::Pad(0));
+      EXPECT_FALSE(SelectExit::Pad(1));
+      const auto seat = SecondSeat::Pad(1);
+      const auto pad = Rollback::RawInputOverride(1);
+      ASSERT_TRUE(seat && pad);
+      EXPECT_EQ(pad->button, seat->button) << "frame " << frame;
+      EXPECT_FALSE(Rollback::RawInputOverride(2));
+      EXPECT_FALSE(Rollback::RawInputOverride(3));
+    }
+    live->EndEntry();
+    live->m_connected = false;
+  }
+
+  // Each way a mesh match closes, on a hosted Live and on a plain one: whether the CPU itself
+  // then leaves YouGame's room (Idle, once the session is over).
+  void CloseMeshMatches()
+  {
+    for (const auto path : {LivePath::HostedMesh, LivePath::Standard})
+    {
+      const bool hosted = path == LivePath::HostedMesh;
+      Live other(path);
+      other.Close("This match doesn't count: a player disconnected");
+      ASSERT_TRUE(other.m_closed);
+      EXPECT_EQ(other.LeavesRoomAfterMesh(), !hosted);
+      other.CloseSession("mesh ended");
+      other.Close("This match doesn't count: the games drifted apart", Cause::TheyLeft);
+      EXPECT_EQ(other.LeavesRoomAfterMesh(), !hosted);
+      other.CloseSession("mesh ended");
+      other.Close("You left the match", Cause::Quit);
+      ASSERT_TRUE(other.m_closed);
+      EXPECT_TRUE(other.LeavesRoomAfterMesh());
+      // The next session starts with no quit of its own.
+      other.CloseSession("mesh ended");
+      EXPECT_FALSE(other.m_closed);
+      EXPECT_EQ(other.LeavesRoomAfterMesh(), !hosted);
+    }
+  }
+};
+
+using OmcLive = LiveTest;
+
+TEST_F(OmcLive, StopDuringRollbackThenBootAndAdvance)
+{
+  RunBatch(true);
+  Shutdown();
+  CheckReset();
+  Boot();
+  RunBatch(false);
+}
+
+TEST_F(OmcLive, CancelStopResumesLoad)
+{
+  PauseDuringLoad(false);
+}
+
+TEST_F(OmcLive, ConfirmStopDuringLoad)
+{
+  PauseDuringLoad(true);
+}
+
+TEST_F(OmcLive, FingerprintingHostFindsQueuedGuest)
+{
+  EarlyHost(true, true);
+  EarlyHost(false, true);
+  EarlyHost(true, false);
+}
+
+// w5x4b (Orca 0.9.55): a 4-stock 2v2 Team Battle. On Live's own L1 reader and OMC1 end
+// decision, team 1 losing two stocks across its two players, then 2 and 2, then one player out
+// while the partner plays on, and even no stocks left, never finishes the match. Only the
+// game's own game set (rule+0x74) does, at its frame, with one placement per team.
+TEST_F(OmcLive, TeamBattleEndsOnlyAtTheGamesGameSet)
+{
+  PlayW5x4b({0, 0, 1, 1});
+  PlayW5x4b({1, 0, 0, 1});
+}
+
+// A Team Battle tie waits through its sudden death. The result is read as the teams' (two
+// first), not the players' (one first, which would have ended it at the tie).
+TEST_F(OmcLive, TeamBattleTieEndsAfterSuddenDeath)
+{
+  PlayTeamTie();
+}
+
+// The overtime draw counts all four fighters' stocks and damage, not the first two.
+TEST_F(OmcLive, TeamBattleOvertimeDrawCountsAllFourFighters)
+{
+  PlayTeamOvertimes();
+}
+
+// w5x4g (Orca 0.9.58): after a hosted 2v2's result all four stayed in the room and its next offer
+// came, but every machine sat on Brawl's results under "Finish this screen to start the match", P1
+// and P2 ready, P3 and P4 waiting. Between matches each machine's controller drives P1 only, and
+// the 1v1's way out and second seat pressed P1 and P2. On Live's own menu frames: the second seat
+// confirms P2 to P4 in the lobby, the next offer's way out confirms all four, leaves the select
+// with P1 alone and takes the Versus exit.
+TEST_F(OmcLive, AGroupsResultsAreConfirmedForEveryFighterBeforeItsNextMatch)
+{
+  PlayGroupResultsThenNextMatch();
+}
+
+// An OMC0 pairing's results stay the 1v1's, pad for pad.
+TEST_F(OmcLive, APairingsResultsKeepTheSecondSeatsPort)
+{
+  PlayPairingResults();
+}
+
+// 8b9rwcte: in a hosted room a void or a peer gone (OMC_LEFT, OMC_VOID_ALL_V4, the finder's
+// void_all) closes the match, but the room is the finder's to keep or leave (ROOM_SETTLE): this
+// seat often hears a guest's leave before the finder hears rooms' lobby without that guest. Only
+// the player's own quit leaves from the CPU. On any other path every close leaves, as before.
+TEST_F(OmcLive, AHostedVoidLeavesTheRoomToTheFinder)
+{
+  CloseMeshMatches();
+}
+}  // namespace
+
+void Test::PrepareHostedLive()
+{
+  LiveTest::PrepareHosted();
+}
+
+std::string Test::PumpHostedLive()
+{
+  return LiveTest::PumpHosted();
+}
+
+void Test::DropHostedFingerprint()
+{
+  LiveTest::DropFingerprint();
+}
+}  // namespace Omc
