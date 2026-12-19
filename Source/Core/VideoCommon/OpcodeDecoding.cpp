@@ -20,6 +20,9 @@
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 #include "VideoCommon/BPMemory.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "VideoCommon/BrawlOnlinePacing.h"
+#endif
 #include "VideoCommon/CPMemory.h"
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/DataReader.h"
@@ -27,6 +30,7 @@
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VertexLoaderBase.h"
 #include "VideoCommon/VertexLoaderManager.h"
+#include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
 
@@ -129,9 +133,17 @@ public:
     // load vertices
     const u32 size = vertex_size * num_vertices;
 
+    // Orca: on a skipped frame, load nothing; the size is already known.
     const u32 bytes =
-        VertexLoaderManager::RunVertices<is_preprocess>(vat, primitive, num_vertices, vertex_data);
+        (!is_preprocess && VideoCommon_IsSkippingRender()) ?
+            size :
+            VertexLoaderManager::RunVertices<is_preprocess>(vat, primitive, num_vertices,
+                                                            vertex_data);
 
+#ifdef ORCA_BRAWL_ONLINE
+    if constexpr (!is_preprocess)
+      BrawlOnlinePacing::OnGuestDraw();
+#endif
     ASSERT(bytes == size);
 
     // 4 GPU ticks per vertex, 3 CPU ticks per GPU tick
