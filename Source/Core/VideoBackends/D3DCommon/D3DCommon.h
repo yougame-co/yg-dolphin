@@ -24,6 +24,17 @@ void UnloadLibraries();
 // Returns a list of D3D device names.
 std::vector<std::string> GetAdapterNames();
 
+// Orca: the adapter index to create the device on. `configured` unless it is the default (no
+// layer sets Hardware/Adapter, so the player never picked one) and that adapter is a software one
+// (the Microsoft Basic Render Driver, vendor 0x1414, listed first on some Remote Desktop sessions,
+// VMs and driver setups) while a hardware adapter exists: then the first hardware one. Logs the
+// pick once, and "software rendering: expect low fps" when only software adapters exist.
+int PickAdapter(int configured);
+
+// Orca: the user-mode driver version of the adapter at `index` (EnumAdapters' order; the first one
+// when there is none at `index`), as Windows shows it ("32.0.15.6094"); empty when unknown.
+std::string GetAdapterDriverVersion(int index);
+
 // Helper function which creates a DXGI factory.
 Microsoft::WRL::ComPtr<IDXGIFactory> CreateDXGIFactory(bool debug_device);
 

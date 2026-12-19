@@ -36,7 +36,10 @@ GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
   // the remote controllers receive their status there as well
   if (!NetPlay::IsNetPlayRunning())
   {
-    pad_status = GCAdapter::Input(m_device_number);
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    if (!ReadBoPad(&pad_status))
+#endif
+      pad_status = GCAdapter::Input(m_device_number);
   }
 
   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
