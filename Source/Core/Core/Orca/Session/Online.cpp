@@ -350,7 +350,7 @@ namespace
 std::mutex s_request_mutex;
 std::optional<std::string> s_join_request;
 std::optional<std::string> s_host_request;
-bool s_leave_request = false;
+std::atomic<bool> s_leave_request{false};
 std::optional<int> s_chosen_delay;
 std::atomic<bool> s_direct_wanted{true};
 std::atomic<RecordChoice> s_record_choice{RecordChoice::Auto};
@@ -396,6 +396,18 @@ bool RoomDoubles()
 {
   const auto room = Room();
   return room && room->Doubles();
+}
+
+bool RoomMultiPeerDoubles(bool friends_only)
+{
+  const auto room = Room();
+  return room && room->MultiPeerDoubles() && (!friends_only || room->Queue() == "private");
+}
+
+std::shared_ptr<const std::atomic<bool>> WatchRoomMultiPeerDoubles()
+{
+  const auto room = Room();
+  return room ? room->WatchMultiPeerDoubles() : nullptr;
 }
 
 std::map<int, int> RoomTeams()
@@ -490,14 +502,17 @@ void ReportStall()
 
 void RequestLeave()
 {
-  std::lock_guard lock(s_request_mutex);
   s_leave_request = true;
+}
+
+bool LeavePending()
+{
+  return s_leave_request.load();
 }
 
 bool TakeLeaveRequest()
 {
-  std::lock_guard lock(s_request_mutex);
-  return std::exchange(s_leave_request, false);
+  return s_leave_request.exchange(false);
 }
 
 void SetDirectWanted(bool on)

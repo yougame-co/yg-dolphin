@@ -27,6 +27,7 @@
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/UX/Controllers.h"
+#include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/PadKeys.h"
 #include "Core/Orca/UX/TextEntry.h"
 #include "InputCommon/ControlReference/ControlReference.h"
@@ -582,6 +583,7 @@ std::atomic<int> s_local_count{1};
 std::array<std::atomic<bool>, MAX_LOCAL> s_assignment_known{false, false};
 // Each local seat's pad on a screen that holds the keyboard. CPU thread only, like LocalPad.
 std::array<PadKeys, MAX_LOCAL> s_pad_keys;
+thread_local std::optional<GCPadStatus>* s_versus_second = nullptr;
 
 int PackDevice(PadSource source, int index)
 {
@@ -603,8 +605,20 @@ std::optional<LocalChoice> Choose(int ordinal, bool for_frame)
       return std::nullopt;
     if (ordinal < 0 || ordinal >= MAX_LOCAL)
       return std::nullopt;
-    choice = ChooseLocalPads(*cached->snapshot, cached->age_ms,
-                             s_local_count.load(std::memory_order_relaxed))[ordinal];
+    const int count = s_local_count.load(std::memory_order_relaxed);
+    if (s_versus_second && for_frame && ordinal == 0 && count == 1)
+    {
+      // The keyboard is a standard pad whose index can follow P2's. Take both assignments
+      // from one report. With no complete pair, preserve the usual single-controller choice.
+      const auto pair = ChooseLocalPads(*cached->snapshot, cached->age_ms, 2);
+      if (pair[0] && pair[1])
+      {
+        choice = pair[0];
+        *s_versus_second = pair[1]->pad;
+      }
+    }
+    if (!choice)
+      choice = ChooseLocalPads(*cached->snapshot, cached->age_ms, count)[ordinal];
     if (for_frame && ordinal == 0)
       age_line = s_stream->NoteFrame(*cached, choice ? &*choice : nullptr);
   }
@@ -759,6 +773,25 @@ std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame)
   GCPadStatus pad = choice->pad;
   pad.button &= static_cast<u16>(~hidden);
   return pad;
+}
+
+VersusPadScope::VersusPadScope(bool enabled)
+    : m_previous(std::exchange(s_versus_second, enabled ? &m_second : nullptr))
+{
+}
+
+VersusPadScope::~VersusPadScope()
+{
+  s_versus_second = m_previous;
+}
+
+std::optional<GCPadStatus> VersusPadScope::Second(OrbCombo& combo) const
+{
+  if (!m_second)
+    return std::nullopt;
+  if (TextEntry::Capturing() || (!ControlReference::GetInputGate() && !InputCommon::VirtualPadOnly()))
+    return NeutralPad();
+  return FilterCoSeatPad(*m_second, combo, true, true);
 }
 
 std::optional<LocalDevice> LastLocalDevice()

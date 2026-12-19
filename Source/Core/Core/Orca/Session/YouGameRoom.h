@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -318,6 +319,10 @@ public:
   // A cup match whose ticket carries rules (CupSetWins): it plays under the locked online rules.
   bool CupRules() const;
   bool Doubles() const;
+  // More than two machines including this one. Co-seats share their lead's connection.
+  bool MultiPeerDoubles() const;
+  // A download worker subscribes once. The CPU can follow this room's roster without locking.
+  std::shared_ptr<const std::atomic<bool>> WatchMultiPeerDoubles();
   // Complete seat-to-team assignment from the room, otherwise empty. No guest writes.
   std::map<int, int> Teams() const;
   // Friends policy before welcome, or a casual/ranked welcome with room.recovery:true.

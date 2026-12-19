@@ -40,6 +40,7 @@
 #include "Core/Orca/Session/Events.h"
 #include "Core/Core.h"
 #include "Core/Orca/Bridge.h"
+#include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Chat.h"
@@ -2379,6 +2380,176 @@ void Wear(FakeBrawl& m, int port, int slot)
   m.W32(FakeBrawl::Area(port) + 0x1C8, static_cast<u32>(slot));
 }
 }  // namespace
+
+TEST(OrcaUXNameTags, FirstPredictionAfterCatchUpPreservesConfirmedTagInRecording)
+{
+  using namespace Orca::Net;
+  struct Guest final : Orca::Net::Game, Transport
+  {
+    FakeBrawl memory;
+    std::map<int, FakeBrawl> saved;
+    std::vector<Packet> incoming;
+
+    void Send(const Packet&) override {}
+    std::vector<Packet> Receive() override { return std::exchange(incoming, {}); }
+    bool Connected() const override { return true; }
+    bool Save(int frame) override
+    {
+      saved.insert_or_assign(frame, memory);
+      if (saved.size() > 12)
+        saved.erase(saved.begin());
+      return true;
+    }
+    bool Load(int frame) override
+    {
+      if (!saved.contains(frame))
+        return false;
+      memory = saved.at(frame);
+      saved.erase(saved.upper_bound(frame), saved.end());
+      return true;
+    }
+    void SetPads(int frame, const Pads& pads) override
+    {
+      ReplayRecordingScope::RecordPads(frame, pads);
+    }
+    void SetResimulating(bool) override {}
+    void ResetPacing() override {}
+    std::optional<u64> SnapshotChecksum(int frame) override
+    {
+      if (!saved.contains(frame))
+        return std::nullopt;
+      return saved.at(frame).NameId(0);
+    }
+    double SaveMs() const override { return saved.empty() ? 0.0 : 10.0; }
+  } guest;
+
+  Orca::Net::Config config;
+  config.seats = MAX_SEATS;
+  config.local_seat = 2;
+  config.authority_seat = 0;
+  config.start_frame = 360;
+  config.plan.emplace();
+  (*config.plan)[0] = {0, NEVER, 0};
+  config.per_peer_inputs = true;
+  config.max_rollback = config.authority_ack_window = config.widest_rollback = 10;
+  config.confirmed_snapshot_every = 1;
+  config.time_sync = false;
+  Session session(config, guest, guest);
+  session.SetValuesHeld(4);
+
+  Packet host;
+  host.seat = 0;
+  host.sequence = 1;
+  host.current_frame = 502;
+  host.roster.emplace();
+  (*host.roster)[0] = {0, NEVER, 0};
+  (*host.roster)[1] = {340, NEVER, 310};
+  (*host.roster)[2] = {NEVER, NEVER, 480};
+  host.history_seat = 2;
+  host.history_first = 360;
+  host.history.assign(120, Pads{Pad{}, Pad{}, UNPLUGGED_PAD, UNPLUGGED_PAD});
+  host.first_frame = 480;
+  host.pads.resize(25);
+  host.ack[1] = 504;
+  host.history_ack = 501;
+  host.start_gate = std::make_pair(482, NEVER);
+  Packet peer;
+  peer.seat = 1;
+  peer.sequence = 1;
+  peer.current_frame = 481;
+  peer.first_frame = 480;
+  peer.pads.resize(3);
+  peer.history_ack = 480;
+  guest.incoming = {host, peer};
+
+  auto layout = FakeBrawl::CONTROLS;
+  layout[0] = 2;  // L jumps.
+  using Ports = std::vector<Orca::Events::PortInfo>;
+  const Ports ports{{0, "Alice", true, Profile(1, layout)}, {1, "Dana", true}};
+  ReplayArchive archive;
+  archive.first_frame = config.start_frame;
+  const ReplayRecordingScope recording(&archive);
+  const auto hook = [&](int frame, bool rerun) {
+    auto* record = ReplayRecordingScope::Frame(frame);
+    record->ports = std::make_shared<const Ports>(SyncedPorts(ports));
+    const ReplayScope scope(record, rerun);
+    NameTagsFrame(guest.memory, ports, ports, nullptr, {}, 0);
+  };
+  for (int frame = config.start_frame; frame <= 482; ++frame)
+  {
+    if (frame == 480)
+      guest.memory.Join(0);
+    hook(frame, false);  // The online hook runs before the snapshot.
+    const auto step = session.OnBoundary(frame - 1, Pad{});
+    ASSERT_EQ(step.kind, StepKind::Run) << session.Error();
+    ASSERT_EQ(step.frame, frame);
+  }
+  ASSERT_TRUE(session.CatchingUp());
+  ASSERT_EQ(session.ConfirmedFrame(), 482);
+  ASSERT_EQ(session.GetStats().snapshot_every, 4);
+  ASSERT_EQ(guest.saved.at(480).NameId(0), 0);
+  ASSERT_TRUE(archive.At(480)->tag_assignments);
+  ASSERT_EQ(archive.At(480)->tag_assignments->size(), 1u);
+
+  // At 15 frames RTT the host can schedule our seat while still 21 frames ahead.
+  // Prediction starts immediately, before the seat plugs in. Peer 1's pad is late.
+  ++host.sequence;
+  ++host.current_frame;
+  (*host.roster)[2].plug_from = 544;
+  host.start_gate->second = 544;
+  host.history.clear();
+  host.history_seat = -1;
+  guest.incoming = {host};
+  hook(483, false);
+  const auto predicted = session.OnBoundary(482, Pad{});
+  ASSERT_EQ(predicted.kind, StepKind::Run) << session.Error();
+  ASSERT_FALSE(session.CatchingUp());
+  ASSERT_EQ(archive.At(483)->pads[1][0], 0);
+  ++peer.sequence;
+  peer.first_frame = 483;
+  peer.current_frame = 484;
+  peer.pads[0][0] = 1;
+  guest.incoming = {peer};
+  hook(484, false);
+  auto step = session.OnBoundary(483, Pad{});
+  ASSERT_EQ(step.kind, StepKind::Rollback) << session.Error();
+  // If confirmed saves were spaced four frames apart we'd repeat 480's hook on
+  // its own writes. The tag is already worn, so the recorded assignment disappears.
+  EXPECT_EQ(step.frame, 482);
+  hook(step.frame, true);
+  while (session.Resimulating())
+  {
+    hook(step.frame + 1, true);
+    step = session.OnBoundary(step.frame, Pad{});
+    ASSERT_EQ(step.kind, StepKind::Run) << session.Error();
+  }
+  ASSERT_EQ(archive.At(483)->pads[1][0], 1);
+  ASSERT_EQ(guest.memory.NameId(0), 0);
+
+  // A recorder starting now publishes the corrected history under seat labels.
+  ReplayStreamInfo info{"orca2:test", "0123456789abcdef", "RSBE01", 123, archive.first_frame,
+                        2, "abc123", true};
+  for (auto& frame : archive.frames)
+    frame.ports = std::make_shared<const Ports>(RecordingPorts(*frame.ports));
+  const auto bytes = PackReplayStream(info, archive, {{480, 123}});
+  ReplayStreamReader reader;
+  std::string error;
+  ASSERT_TRUE(reader.Feed(bytes.data(), bytes.size(), &error)) << error;
+  ASSERT_TRUE(reader.Complete());
+  const auto& assignments = reader.Archive().At(480)->tag_assignments;
+  ASSERT_TRUE(assignments);
+  EXPECT_EQ(*assignments, (std::vector<TagAssignment>{{0, 0, true, true}}));
+  FakeBrawl played;
+  played.Join(0);
+  for (int i = 480; i <= 484; ++i)
+  {
+    auto frame = *reader.Archive().At(i);
+    const ReplayScope playback(&frame, true, true, false, true);
+    NameTagsFrame(played, *frame.ports, *frame.ports, nullptr, {}, 0);
+  }
+  EXPECT_EQ(played.NameId(0), 0);
+  EXPECT_EQ(TagLayout(played, 0), layout);
+}
 
 TEST(OrcaUXNameTags, APortsOwnControlsGoIntoTheTagItGets)
 {
