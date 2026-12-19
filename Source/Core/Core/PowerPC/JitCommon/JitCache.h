@@ -108,6 +108,10 @@ struct JitBlock : public JitBlockData
   std::vector<std::pair<u32, UGeckoInstruction>> original_buffer;
 
   std::unique_ptr<ProfileData> profile_data;
+
+  // Orca: a hash of the RAM this block was compiled from, for the crash dump's stale-code check
+  // (Orca/PanicDiag.h CodeHash); 0 when it couldn't be taken. Host-only.
+  u64 orca_code_hash = 0;
 };
 
 typedef void (*CompiledCode)();
@@ -186,8 +190,23 @@ public:
   void InvalidateICacheLine(u32 address);
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);
+  // Orca: forgets a block AllocateBlock made whose code generation failed (never finalized: it is
+  // in no lookup table, link list or range map), so no lookup can find its unfinished code.
+  void DiscardUnfinalizedBlock(const JitBlock& block);
 
   u32* GetBlockBitSet() const;
+
+  // Orca: whether a live block was compiled from any word of [physical_address,
+  // physical_address + length). Exact, and cheap for ranges with no code.
+  bool HasCode(u32 physical_address, u32 length) const;
+  // Orca: a count that moves whenever compiled code or a learned fact (JitBase::js's exception
+  // check addresses) is dropped or added by anything but a new compile: a block destroyed, the
+  // cache cleared, a fact learned or forgotten. Process-wide, so a new JIT never repeats a value.
+  // Rollback compares it with the value saved in a snapshot (Rollback.cpp).
+  static u64 CodeGeneration();
+  static void NoteCodeChanged();
+  // Orca: blocks compiled so far, process-wide (YG_SNAPTIME re-run counts).
+  static u64 BlocksCompiled();
 
 protected:
   virtual void DestroyBlock(JitBlock& block);

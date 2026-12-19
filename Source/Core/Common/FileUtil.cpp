@@ -304,20 +304,32 @@ static void FSyncPath(const char* path)
 
 bool RenameSync(const std::string& srcFilename, const std::string& destFilename)
 {
-  if (!Rename(srcFilename, destFilename))
-    return false;
 #ifdef _WIN32
-  int fd = -1;
-  // XXX is this really needed?
-  errno_t err = _wsopen_s(&fd, UTF8ToWString(srcFilename).c_str(), _O_RDONLY, _SH_DENYNO,
-                          _S_IREAD | _S_IWRITE);
-  if (!err && fd >= 0)
+  // As on the other platforms: the file's data reaches the disk before the rename, and the rename
+  // before this returns. Committing the source after the rename, as before, synced nothing, since
+  // the source name no longer exists by then.
+  DEBUG_LOG_FMT(COMMON, "{}: {} --> {}", __func__, srcFilename, destFilename);
+  const std::wstring source = UTF8ToWString(srcFilename);
+  const HANDLE file = CreateFileW(source.c_str(), GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file != INVALID_HANDLE_VALUE)
   {
-    if (_commit(fd) != 0)
-      ERROR_LOG_FMT(COMMON, "{} sync failed on {}: {}", __func__, srcFilename, err);
-    close(fd);
+    if (!FlushFileBuffers(file))
+      ERROR_LOG_FMT(COMMON, "{} sync failed on {}: {}", __func__, srcFilename,
+                    Common::GetLastErrorString());
+    CloseHandle(file);
+  }
+  if (!MoveFileExW(source.c_str(), UTF8ToWString(destFilename).c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+  {
+    ERROR_LOG_FMT(COMMON, "{} failed: {} --> {}: {}", __func__, srcFilename, destFilename,
+                  Common::GetLastErrorString());
+    return false;
   }
 #else
+  if (!Rename(srcFilename, destFilename))
+    return false;
   char* path = strdup(srcFilename.c_str());
   FSyncPath(path);
   FSyncPath(dirname(path));
@@ -879,6 +891,9 @@ static void RebuildUserDirectories(unsigned int dir_index)
     s_user_paths[D_FIRMWARE_IDX] = s_user_paths[D_LOAD_IDX] + FIRMWARE_DIR DIR_SEP;
     s_user_paths[D_WIISYSCONF_IDX] = s_user_paths[D_WIIROOT_IDX] + WII_SYSCONF_DIR DIR_SEP;
     s_user_paths[D_WIISDCARDSYNCFOLDER_IDX] = s_user_paths[D_LOAD_IDX] + WIISDSYNC_DIR DIR_SEP;
+#ifdef ORCA_BRAWL_ONLINE
+    s_user_paths[D_ONLINE_IDX] = s_user_paths[D_USER_IDX] + "Online" DIR_SEP;
+#endif
     s_user_paths[F_DOLPHINCONFIG_IDX] = s_user_paths[D_CONFIG_IDX] + DOLPHIN_CONFIG;
     s_user_paths[F_GCPADCONFIG_IDX] = s_user_paths[D_CONFIG_IDX] + GCPAD_CONFIG;
     s_user_paths[F_WIIPADCONFIG_IDX] = s_user_paths[D_CONFIG_IDX] + WIIPAD_CONFIG;
