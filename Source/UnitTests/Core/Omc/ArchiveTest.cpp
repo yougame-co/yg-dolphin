@@ -1,0 +1,1208 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <picojson.h>
+
+#include "Core/Omc/Archive.h"
+#include "Core/Omc/OMC0/session.h"
+#include "Core/Omc/Signing.h"
+#include "omc/archive.h"
+#include "omc/brawl_pplus0.h"
+#include "omc/hash.h"
+#include "toy.h"
+
+namespace
+{
+using namespace Omc;
+using namespace std::chrono_literals;
+
+std::string Hex(const void* p, size_t n)
+{
+  std::string out;
+  for (size_t i = 0; i < n; ++i)
+  {
+    char two[3];
+    std::snprintf(two, sizeof two, "%02x", static_cast<const u8*>(p)[i]);
+    out += two;
+  }
+  return out;
+}
+
+std::vector<u8> FromHex(std::string_view hex)
+{
+  std::vector<u8> out;
+  for (size_t i = 0; i + 1 < hex.size(); i += 2)
+    out.push_back(static_cast<u8>(std::stoi(std::string(hex.substr(i, 2)), nullptr, 16)));
+  return out;
+}
+
+u64 Now()
+{
+  return static_cast<u64>(std::time(nullptr));
+}
+
+// The kit's test keys: 32 times the same byte (tests/test_identity.c).
+omc_key KeyOf(int n)
+{
+  omc_key k;
+  u8 secret[32];
+  std::memset(secret, n, sizeof secret);
+  omc_key_load(&k, secret);
+  return k;
+}
+
+// ---- the kit's complete receipt vector, played by Orca's OMC0 ----
+
+struct Vector
+{
+  std::string kind, id, match;
+  std::vector<u8> bytes;
+};
+
+std::map<std::string, Vector> Vectors()
+{
+  std::ifstream in(OMC_VECTORS "/receipts.txt");
+  std::map<std::string, Vector> out;
+  std::string line;
+  while (std::getline(in, line))
+  {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::istringstream words(line);
+    std::string name, kind, id, match, hex;
+    words >> name >> kind >> id >> match >> hex;
+    out[name] = {kind, id, match, FromHex(hex)};
+  }
+  return out;
+}
+
+constexpr u32 TOY_LAST = TOY_FIRST + 99;
+constexpr u64 VECTOR_NOW = 1800000000u;
+
+struct ToySide
+{
+  omc0_session* s = nullptr;
+  ToySide* peer = nullptr;
+  int port = 0;
+  u32 bot = 0;
+  u8 in[TOY_BYTES]{};
+  bool playing = false, over = false;
+  std::vector<std::vector<u8>> box;
+  toy t{};
+  std::array<toy, 64> saved{};
+  std::vector<u8> receipt;
+};
+
+void ToySend(void* ctx, const void* p, size_t n)
+{
+  ToySide* const to = static_cast<ToySide*>(ctx)->peer;
+  if (to->box.size() < 64)
+    to->box.emplace_back(static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+}
+
+// test_identity.c's frame(), for the match its "complete" line comes from.
+void ToyFrame(ToySide* d, u64 now)
+{
+  static const u8 setup[8] = {0, 0, 0, 7, 0, 0, 7, 8};
+  for (const auto& packet : d->box)
+    omc0_receive(d->s, packet.data(), packet.size(), now);
+  d->box.clear();
+  if (d->playing)
+  {
+    toy_bot(&d->bot, d->in);
+    omc0_add_input(d->s, d->port, d->in);
+  }
+  int n = 0;
+  for (const omc0_event* e = omc0_update(d->s, now, &n); n--; ++e)
+  {
+    switch (e->type)
+    {
+    case OMC0_CONNECTED:
+      if (!d->port)
+        omc0_setup(d->s, setup, sizeof setup, 1, 2);
+      break;
+    case OMC0_SETUP:
+      if (d->port)
+        break;
+      omc0_barrier(d->s, e->data, e->len);
+      [[fallthrough]];
+    case OMC0_BARRIER:
+      toy_start(&d->t, e->data);
+      omc0_ready(d->s, toy_l1(&d->t));
+      break;
+    case OMC0_START:
+      d->playing = true;
+      break;
+    case OMC0_SAVE:
+      d->saved[e->frame % 64] = d->t;
+      break;
+    case OMC0_LOAD:
+      d->t = d->saved[e->frame % 64];
+      break;
+    case OMC0_ADVANCE:
+      toy_run(&d->t, e->inputs);
+      if (e->frame % TOY_EVERY == 0)
+        omc0_add_hash(d->s, e->frame, toy_l1(&d->t));
+      if (e->frame == TOY_LAST)
+      {
+        omc_result r{};
+        r.final_frame = TOY_LAST;
+        r.final_l1 = toy_l1(&d->t);
+        r.n_ports = 2;
+        r.ports[0].placement = 1;
+        r.ports[1].port = 1;
+        r.ports[1].placement = 2;
+        r.ports[0].stocks = 2;
+        r.ports[0].damage_bits = 0x42280000u;
+        omc0_finish(d->s, &r);
+      }
+      break;
+    case OMC0_RESULT:
+    case OMC0_DESYNC:
+    case OMC0_LEFT:
+    {
+      size_t len = 0;
+      if (const void* p = omc0_session_receipt(d->s, &len))
+        d->receipt.assign(static_cast<const u8*>(p), static_cast<const u8*>(p) + len);
+      d->playing = false;
+      d->over = true;
+      break;
+    }
+    default:
+      break;
+    }
+  }
+}
+
+// ---- a Project+ 1v1 between two Orca sessions ----
+
+constexpr u32 FIRST = OMC_BPP0_START_FRAME, EVERY = 30, LAST = FIRST + 99;
+constexpr const char* ISSUER_HOST = "issuer.test";
+constexpr const char* REPLAYS = "https://issuer.test/api/omc/replays";
+
+// A real brawl-pplus@0 setup record: the profile's rules and the start values builds write.
+std::vector<u8> BppSetup(const char* extra_start = nullptr)
+{
+  const auto s = std::make_unique<omc_bpp0_setup>();
+  s->ports[0].character = 0x02;
+  s->ports[1].character = 0x05;
+  s->ports[2].state = s->ports[3].state = 3;
+  omc_bpp0_rules(s.get());
+  for (const char* name : {"game_frame", "rng.0", "serial", "frame_end_present", "alt_costume.1",
+                           "task_order.13.StLoaderPlayer", "task_order.13.StLoaderPlayer#2",
+                           "task_order.57.ftManager"})
+    EXPECT_EQ(omc_bpp0_add_value(s->start, &s->n_start, name, 7), 0);
+  if (extra_start)
+    EXPECT_EQ(omc_bpp0_add_value(s->start, &s->n_start, extra_start, 1), 0);
+  std::vector<u8> out(OMC_BPP0_MAX_SETUP);
+  out.resize(omc_bpp0_setup_encode(s.get(), out.data(), out.size()));
+  EXPECT_FALSE(out.empty());
+  return out;
+}
+
+// Unpadded base64url, as a Find ticket's claims are written.
+std::string B64Url(std::string_view bytes)
+{
+  static constexpr char CHARS[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  u32 bits = 0;
+  int count = 0;
+  for (const char c : bytes)
+  {
+    bits = bits << 8 | static_cast<u8>(c);
+    count += 8;
+    while (count >= 6)
+    {
+      count -= 6;
+      out += CHARS[(bits >> count) & 63];
+    }
+  }
+  if (count)
+    out += CHARS[(bits << (6 - count)) & 63];
+  return out;
+}
+
+// A seat's declaration as its Find ticket gives it. Both seats of one pool and mode have the same;
+// `pool` differs here only so the tests see host and guest in order.
+Archive::Declaration Seat(const char* pool = "omc-0:pplus")
+{
+  return Archive::SeatDeclaration("project-plus", "unranked", 2, pool);
+}
+
+// Two players with their seats, the matchmaker's ticket both carry, and their 1v1 declarations.
+struct World
+{
+  omc_key issuer{}, player[2]{}, session[2]{};
+  std::array<u8, 8> key_id{};
+  std::vector<u8> ticket;
+  omc_identity id[2]{};
+  std::array<Archive::Declaration, 2> declaration{Seat(), Seat("omc-0:pplus-guest")};
+  std::array<bool, 2> sends_token{true, true};
+  // A HELLO token to send in place of Token(declaration), as another build might.
+  std::array<std::optional<std::vector<u8>>, 2> raw_token;
+  u64 not_after = Now() + 600;  // the ticket's
+
+  // `ticket_mode`: the mode the matchmaker's ticket names (the match plays "1v1").
+  explicit World(const char* ticket_mode = "1v1")
+  {
+    EXPECT_EQ(omc_key_new(&issuer), 0);
+    u8 digest[32];
+    omc_sha256(issuer.id, 32, digest);
+    std::memcpy(key_id.data(), digest, key_id.size());
+    omc_ticket t{};
+    std::snprintf(t.matchmaker, sizeof t.matchmaker, "%s", ISSUER_HOST);
+    std::snprintf(t.profile, sizeof t.profile, "%s", OMC_BPP0_PROFILE);
+    std::snprintf(t.mode, sizeof t.mode, "%s", ticket_mode);
+    std::memcpy(t.key_id, key_id.data(), key_id.size());
+    std::memset(t.id, 0x77, sizeof t.id);
+    t.fingerprint[0] = 1;
+    t.n_seats = 2;
+    t.seats[1].machine = 1;
+    t.not_after = not_after;
+    for (int i = 0; i < 2; ++i)
+    {
+      EXPECT_EQ(omc_key_new(&player[i]), 0);
+      EXPECT_EQ(omc_key_new(&session[i]), 0);
+      std::memcpy(t.seats[i].player, player[i].id, 32);
+    }
+    ticket.resize(1024);
+    ticket.resize(omc_ticket_write(&t, &issuer, ticket.data(), ticket.size()));
+    EXPECT_FALSE(ticket.empty());
+    for (int i = 0; i < 2; ++i)
+    {
+      EXPECT_EQ(omc_identity_new(&id[i], &session[i]), 0);
+      EXPECT_EQ(omc_seat_sign(&id[i].seats[0], &player[i], OMC_BPP0_PROFILE, session[i].id, 0,
+                              Now() + 3600),
+                0);
+      id[i].n_seats = 1;
+      id[i].ticket = ticket.data();
+      id[i].ticket_len = ticket.size();
+    }
+  }
+
+  std::string IssuerJson(bool replays = true, const omc_key* signer = nullptr,
+                         const std::vector<std::string>& withdrawn = {}) const
+  {
+    const omc_key& key = signer ? *signer : issuer;
+    u8 digest[32];
+    omc_sha256(key.id, 32, digest);
+    std::string list;
+    for (const std::string& entry : withdrawn)
+      list += (list.empty() ? "\"" : ",\"") + entry + "\"";
+    std::string json = R"({"results":"https://issuer.test/api/results","keys":[{"id":")" +
+                       Hex(digest, 8) + R"(","key":")" + Hex(key.id, 32) + R"("}],"withdrawn":[)" +
+                       list + R"(],"version":{"major":1,"minor":0},)"
+                       R"("pools":[{"id":0,"major":0,"minMinor":0,"minor":4,"newest":true}])";
+    if (replays)
+      json += std::string(R"(,"replays":")") + REPLAYS + "/\"";
+    return json + "}";
+  }
+};
+
+struct Side
+{
+  omc0_session* s = nullptr;
+  Side* peer = nullptr;
+  int port = 0;
+  bool over = false, desync = false;
+  u64 state = 0;
+  std::array<u64, 64> saved{};
+  std::vector<std::vector<u8>> box;
+  std::vector<u8> receipt;
+  const std::vector<u8>* setup = nullptr;
+};
+
+void SendTo(void* ctx, const void* p, size_t n)
+{
+  Side* const to = static_cast<Side*>(ctx)->peer;
+  to->box.emplace_back(static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+}
+
+u64 L1(u64 state)
+{
+  return omc_xxh3(&state, sizeof state);
+}
+
+void Frame(Side* d, u64 now)
+{
+  for (const auto& packet : d->box)
+    omc0_receive(d->s, packet.data(), packet.size(), now);
+  d->box.clear();
+  const u8 input[4] = {static_cast<u8>(d->port + 1), 0, 0, 0};
+  if (!d->over)
+    omc0_add_input(d->s, d->port, input);
+  int n = 0;
+  for (const omc0_event* e = omc0_update(d->s, now, &n); n--; ++e)
+  {
+    switch (e->type)
+    {
+    case OMC0_CONNECTED:
+      if (d->port == 0)
+        omc0_setup(d->s, d->setup->data(), d->setup->size(), 1, 2);
+      break;
+    case OMC0_SETUP:
+      if (d->port != 0)
+        break;
+      omc0_barrier(d->s, e->data, e->len);
+      [[fallthrough]];
+    case OMC0_BARRIER:
+      d->state = 7;
+      omc0_ready(d->s, L1(d->state));
+      break;
+    case OMC0_SAVE:
+      d->saved[e->frame % 64] = d->state;
+      break;
+    case OMC0_LOAD:
+      d->state = d->saved[e->frame % 64];
+      break;
+    case OMC0_ADVANCE:
+      d->state = d->state * 31 + e->inputs[0] + e->inputs[4] * 7;
+      if (d->desync && e->frame == 170)
+        d->state ^= 1;
+      if (e->frame % EVERY == 0)
+        omc0_add_hash(d->s, e->frame, L1(d->state));
+      if (e->frame == LAST)
+      {
+        omc_result r{};
+        r.final_frame = LAST;
+        r.final_l1 = L1(d->state);
+        r.n_ports = 2;
+        r.ports[0].placement = 1;
+        r.ports[1].port = 1;
+        r.ports[1].placement = 2;
+        omc0_finish(d->s, &r);
+      }
+      break;
+    case OMC0_RESULT:
+    case OMC0_DESYNC:
+    case OMC0_LEFT:
+    {
+      size_t len = 0;
+      if (const void* p = omc0_session_receipt(d->s, &len))
+        d->receipt.assign(static_cast<const u8*>(p), static_cast<const u8*>(p) + len);
+      d->over = true;
+      break;
+    }
+    default:
+      break;
+    }
+  }
+}
+
+// What each side keeps at the match's end, as Live does: its receipt, a copy of its recording and the
+// other player's declaration from their HELLO token.
+struct Played
+{
+  std::array<std::vector<u8>, 2> receipts;
+  std::array<Archive::Record, 2> records;
+  std::array<std::optional<Archive::Declaration>, 2> theirs;
+};
+
+Played Play(const World& w, bool desync = false)
+{
+  static const u8 fp[32] = {1};
+  const std::vector<u8> setup = BppSetup();
+  Side h, g;
+  g.port = 1;
+  h.peer = &g;
+  g.peer = &h;
+  g.desync = desync;
+  h.setup = g.setup = &setup;
+  std::array<std::vector<u8>, 2> tokens;
+  for (int i = 0; i < 2; ++i)
+  {
+    Side* const d = i ? &g : &h;
+    if (w.raw_token[i])
+      tokens[i] = *w.raw_token[i];
+    else if (w.sends_token[i])
+      tokens[i] = Archive::Token(w.declaration[i]);
+    omc0_config c{};
+    c.host = i == 0;
+    c.secret = "archive test";
+    c.secret_len = 12;
+    c.profile = OMC_BPP0_PROFILE;
+    c.build = "test";
+    c.input_bytes = 4;
+    c.first_frame = FIRST;
+    c.hash_every = EVERY;
+    c.frame_us = 16683;
+    c.delay = 1;
+    c.max_prediction = 7;
+    c.send = SendTo;
+    c.ctx = d;
+    c.me = &w.id[i];
+    c.unix_time = Now();
+    c.token = tokens[i].empty() ? nullptr : tokens[i].data();
+    c.token_len = tokens[i].size();
+    d->s = omc0_session_new(&c);
+    EXPECT_NE(d->s, nullptr);
+    omc0_offer_mode(d->s, "1v1", fp);
+  }
+  u64 now = 0;
+  for (int i = 0; i < 400 && !(h.over && g.over); ++i, now += 16683)
+  {
+    Frame(&h, now);
+    Frame(&g, now);
+  }
+  EXPECT_TRUE(h.over && g.over);
+  Played out;
+  for (int i = 0; i < 2; ++i)
+  {
+    Side* const d = i ? &g : &h;
+    out.receipts[i] = d->receipt;
+    out.records[i] = Archive::Snapshot(omc0_session_record(d->s));
+    omc0_peer_info peer{};
+    if (omc0_peer(d->s, &peer) == 0 && peer.token)
+      out.theirs[i] = Archive::FromToken({peer.token, peer.token_len});
+    omc0_session_free(d->s);
+  }
+  return out;
+}
+
+// What Live's PublishReplay freezes for side `i` (0 host, 1 guest) of a public queue's match.
+Archive::Match Frozen(const World& w, const Played& p, int i)
+{
+  Archive::Match m;
+  m.verified = true;
+  m.public_queue = true;
+  m.host = i == 0;
+  m.mine = w.declaration[i];
+  m.theirs = p.theirs[i];
+  m.receipt = p.receipts[i];
+  m.record = Archive::Snapshot(p.records[i].get());
+  m.session = w.session[i];
+  return m;
+}
+
+// The issuer's site: its issuer.json and a replays service as ARCHIVE.md describes it, keeping
+// every call. Votes by signature position (host, guest); 202 until the other's is in.
+struct Site
+{
+  std::string issuer;
+  std::vector<std::string> gets, posts;
+  std::vector<int> statuses;
+  std::vector<std::chrono::milliseconds> waits;
+  std::vector<int> transient;  // answered first, in order, to any POST
+  std::array<std::optional<std::string>, 2> votes;
+  u8 signatures[2][64]{};
+  std::vector<u8> file;
+  int uploads = 0;
+  picojson::value manifest;
+  u64 clock = Now();  // this machine's, Unix seconds
+
+  Archive::Transport Transport()
+  {
+    Archive::Transport t;
+    t.get = [this](const std::string& url) -> std::optional<std::string> {
+      gets.push_back(url);
+      if (issuer.empty())
+        return std::nullopt;
+      return issuer;
+    };
+    t.post = [this](const std::string& url, std::span<const u8> body, std::string* reply) {
+      posts.push_back(url);
+      statuses.push_back(Answer(url, body, reply));
+      return statuses.back();
+    };
+    t.wait = [this](std::chrono::milliseconds d) { waits.push_back(d); };
+    t.now = [this] { return clock; };
+    return t;
+  }
+
+  int Answer(const std::string& url, std::span<const u8> body, std::string* reply)
+  {
+    if (!transient.empty())
+    {
+      const int status = transient.front();
+      transient.erase(transient.begin());
+      return status;
+    }
+    if (body.size() < 4)
+      return 400;
+    const size_t n = size_t{body[0]} << 24 | size_t{body[1]} << 16 | size_t{body[2]} << 8 | body[3];
+    if (n > 4096 || body.size() < 4 + n)
+      return 400;
+    picojson::value v;
+    if (!picojson::parse(v, std::string(body.begin() + 4, body.begin() + 4 + n)).empty() ||
+        !v.is<picojson::object>() || !v.get("signatures").is<picojson::array>() ||
+        v.get("signatures").get<picojson::array>().size() != 2)
+      return 400;
+    manifest = v.get("manifest");
+    const auto& pair = v.get("signatures").get<picojson::array>();
+    if (url == std::string(REPLAYS) + "/votes")
+    {
+      const int side = pair[0].is<std::string>() ? 0 : 1;
+      if (body.size() != 4 + n || !pair[side].is<std::string>() || !pair[1 - side].is<picojson::null>())
+        return 400;
+      votes[side] = pair[side].get<std::string>();
+      if (!votes[1 - side])
+        return 202;
+      *reply = *votes[1 - side];
+      return 200;
+    }
+    if (url == REPLAYS)
+    {
+      for (int i = 0; i < 2; ++i)
+      {
+        if (!pair[i].is<std::string>())
+          return 400;
+        const auto sig = FromHex(pair[i].get<std::string>());
+        if (sig.size() != 64)
+          return 400;
+        std::memcpy(signatures[i], sig.data(), 64);
+      }
+      file.assign(body.begin() + 4 + n, body.end());
+      return ++uploads == 1 ? 201 : 200;
+    }
+    return 404;
+  }
+};
+
+int SafeSetup(void*, const uint8_t* setup, size_t len)
+{
+  return Archive::SafeSetup({setup, len}) ? 1 : 0;
+}
+
+// The policy a watcher checks a downloaded replay against.
+omc_archive Policy(const World& w)
+{
+  omc_archive a{};
+  a.size = sizeof a;
+  std::snprintf(a.profile, sizeof a.profile, "%s", OMC_BPP0_PROFILE);
+  std::snprintf(a.mode, sizeof a.mode, "%s", "1v1");
+  a.minor = 4;
+  a.public_audience = 1;
+  a.share_replay[0] = a.share_replay[1] = 1;
+  for (int i = 0; i < 2; ++i)
+    std::memcpy(a.declarations[i], w.declaration[i].digest.data(), 32);
+  a.safe_setup = SafeSetup;
+  return a;
+}
+}  // namespace
+
+// Step 1, feasibility: Orca's OMC0 makes the kit's own complete receipt, byte for byte, from the
+// kit's synthetic match (vectors/receipts.txt, test_identity.c).
+TEST(OmcArchive, OrcasCompleteReceiptIsTheKitsVector)
+{
+  const auto vectors = Vectors();
+  ASSERT_TRUE(vectors.contains("complete") && vectors.contains("ticket") &&
+              vectors.contains("voucher"));
+  const Vector& want = vectors.at("complete");
+  const std::vector<u8>& ticket = vectors.at("ticket").bytes;
+  const std::vector<u8>& voucher = vectors.at("voucher").bytes;
+  static const u8 fp[32] = {1, 2, 3};
+  static const u8 toy_setup[8] = {0, 0, 0, 7, 0, 0, 7, 8};
+  EXPECT_EQ(toy_check("1v1", toy_setup, 8, nullptr, 0, 3), 0);
+
+  ToySide h, g;
+  g.port = 1;
+  h.bot = 11;
+  g.bot = 12;
+  h.peer = &g;
+  g.peer = &h;
+  omc_identity me[2]{};
+  for (int i = 0; i < 2; ++i)
+  {
+    ToySide* const d = i ? &g : &h;
+    const omc_key player = KeyOf(1 + i), session = KeyOf(3 + i);
+    ASSERT_EQ(omc_identity_new(&me[i], &session), 0);
+    std::memset(me[i].nonce, 0x10 + i, sizeof me[i].nonce);
+    ASSERT_EQ(omc_seat_sign(&me[i].seats[0], &player, TOY_PROFILE, session.id, 0, VECTOR_NOW + 3600), 0);
+    me[i].n_seats = 1;
+    if (i == 0)
+    {
+      me[i].seats[0].voucher[0] = voucher.data();
+      me[i].seats[0].voucher_len[0] = voucher.size();
+      me[i].seats[0].n_vouchers = 1;
+    }
+    me[i].ticket = ticket.data();
+    me[i].ticket_len = ticket.size();
+    omc0_config c{};
+    c.host = i == 0;
+    c.secret = "conformance";
+    c.secret_len = 11;
+    c.profile = TOY_PROFILE;
+    c.build = "test";
+    c.input_bytes = TOY_BYTES;
+    c.first_frame = TOY_FIRST;
+    c.hash_every = TOY_EVERY;
+    c.frame_us = 16683;
+    c.delay = 1;
+    c.max_prediction = 7;
+    c.send = ToySend;
+    c.ctx = d;
+    c.me = &me[i];
+    c.unix_time = VECTOR_NOW;
+    d->s = omc0_session_new(&c);
+    ASSERT_NE(d->s, nullptr);
+    omc0_offer_mode(d->s, "1v1", fp);
+  }
+  u64 now = 0;
+  for (int i = 0; i < 400; ++i, now += 16683)
+  {
+    ToyFrame(&h, now);
+    ToyFrame(&g, now);
+  }
+  omc0_session_free(h.s);
+  omc0_session_free(g.s);
+  ASSERT_TRUE(h.over && g.over);
+  EXPECT_EQ(h.receipt, g.receipt);
+  EXPECT_EQ(h.receipt, want.bytes) << Hex(h.receipt.data(), h.receipt.size());
+  omc_receipt r{};
+  ASSERT_EQ(omc_receipt_read(&r, h.receipt.data(), h.receipt.size()), 0);
+  EXPECT_EQ(r.kind, OMC_COMPLETE);
+  EXPECT_EQ(want.kind, "complete");
+  EXPECT_EQ(Hex(r.id, 32), want.id);
+  EXPECT_EQ(Hex(r.match, 16), want.match);
+}
+
+// Step 1 and the publish: a real Project+ 1v1 between two Orca sessions. Its receipt passes the
+// archive's check (allowed: complete, profile, mode, both declarations, at most 32 KiB) and its
+// recording the projection, and the two peers trade signatures by /votes before one uploads.
+TEST(OmcArchive, PublishesAVerifiedMatchThroughTheVotes)
+{
+  const World w;
+  const Played p = Play(w);
+  for (int i = 0; i < 2; ++i)
+  {
+    omc_receipt r{};
+    ASSERT_EQ(omc_receipt_read(&r, p.receipts[i].data(), p.receipts[i].size()), 0);
+    EXPECT_EQ(r.kind, OMC_COMPLETE);
+    EXPECT_STREQ(r.profile, OMC_BPP0_PROFILE);
+    EXPECT_STREQ(r.mode, "1v1");
+    EXPECT_LE(p.receipts[i].size(), 32768u);
+    ASSERT_NE(r.ticket, nullptr);
+    ASSERT_TRUE(p.theirs[i].has_value());
+    EXPECT_EQ(*p.theirs[i], w.declaration[1 - i]);  // the HELLO token got across
+  }
+  EXPECT_EQ(p.receipts[0], p.receipts[1]);
+
+  Site site;
+  site.issuer = w.IssuerJson();
+  const auto t = site.Transport();
+  const std::string issuer_url = "https://issuer.test/.well-known/omc/issuer.json";
+  const std::string votes = std::string(REPLAYS) + "/votes";
+
+  // The host votes first: the guest's vote isn't in, so it stays pending through its retries.
+  auto report = Archive::Publish(Frozen(w, p, 0), t);
+  EXPECT_EQ(report.outcome, Archive::Outcome::Pending) << report.why;
+  EXPECT_EQ(site.gets, std::vector<std::string>{issuer_url});
+  EXPECT_EQ(site.posts, std::vector<std::string>(3, votes));
+  EXPECT_EQ(site.statuses, std::vector<int>(3, 202));
+  EXPECT_EQ(site.waits, (std::vector<std::chrono::milliseconds>{5s, 20s}));
+  EXPECT_TRUE(site.file.empty());
+  ASSERT_TRUE(site.manifest.is<picojson::object>());
+  const auto& manifest = site.manifest;
+  EXPECT_EQ(manifest.get("audience").to_str(), "public");
+  EXPECT_EQ(manifest.get("minor").get<double>(), 4);
+  EXPECT_EQ(manifest.get("shareReplay").serialize(), "[true,true]");
+  EXPECT_EQ(manifest.get("declarations").serialize(),
+            "[\"" + Hex(w.declaration[0].digest.data(), 32) + "\",\"" +
+                Hex(w.declaration[1].digest.data(), 32) + "\"]");
+
+  // The guest's vote finds the host's: it checks it and uploads the file with both.
+  site.posts.clear();
+  site.statuses.clear();
+  site.waits.clear();
+  report = Archive::Publish(Frozen(w, p, 1), t);
+  EXPECT_EQ(report.outcome, Archive::Outcome::Archived) << report.why;
+  EXPECT_EQ(site.posts, (std::vector<std::string>{votes, REPLAYS}));
+  EXPECT_EQ(site.statuses, (std::vector<int>{200, 201}));
+  EXPECT_TRUE(site.waits.empty());
+  ASSERT_FALSE(site.file.empty());
+
+  // The host again, identical: the same file, a duplicate, and archived for it too.
+  site.posts.clear();
+  site.statuses.clear();
+  const std::vector<u8> first = site.file;
+  report = Archive::Publish(Frozen(w, p, 0), t);
+  EXPECT_EQ(report.outcome, Archive::Outcome::Archived) << report.why;
+  EXPECT_EQ(site.statuses, (std::vector<int>{200, 200}));
+  EXPECT_EQ(site.file, first);
+
+  // What a watcher checks: both signatures, the canonical file and the policy.
+  const omc_archive policy = Policy(w);
+  EXPECT_EQ(omc_archive_verify(&policy, p.receipts[0].data(), p.receipts[0].size(), site.file.data(),
+                               site.file.size(), site.signatures),
+            0);
+  EXPECT_FALSE(Archive::Snapshot(nullptr));
+  const Archive::Record file(omc_record_load(site.file.data(), site.file.size()));
+  ASSERT_TRUE(file);
+  EXPECT_STREQ(omc_record_get(file.get(), "build"), "shared");
+  EXPECT_EQ(omc_record_get(file.get(), "other-build"), nullptr);
+}
+
+// The kit's retries: a 5xx or no answer is tried again after 300 ms, then 1.2 s.
+TEST(OmcArchive, RetriesAsTheKitDoes)
+{
+  const World w;
+  const Played p = Play(w);
+  Site site;
+  site.issuer = w.IssuerJson();
+  site.transient = {503, 0};
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Pending);
+  EXPECT_EQ(site.statuses, (std::vector<int>{503, 0, 202, 202, 202}));
+  EXPECT_EQ(site.waits, (std::vector<std::chrono::milliseconds>{300ms, 1200ms, 5s, 20s}));
+}
+
+// A vote whose receipt the site still doesn't have after the kit's three tries has failed, as the
+// kit reports it: FAILED, no pending rounds and no upload. A 404 that clears in time is retried.
+TEST(OmcArchive, AVoteStill404AfterTheRetriesFails)
+{
+  const World w;
+  const Played p = Play(w);
+  const std::string votes = std::string(REPLAYS) + "/votes";
+  Site site;
+  site.issuer = w.IssuerJson();
+  site.transient = {404, 404, 404};
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Failed) << report.why;
+  EXPECT_EQ(site.posts, std::vector<std::string>(3, votes));
+  EXPECT_EQ(site.statuses, (std::vector<int>{404, 404, 404}));
+  EXPECT_EQ(site.waits, (std::vector<std::chrono::milliseconds>{300ms, 1200ms}));
+  EXPECT_TRUE(site.file.empty());
+  EXPECT_FALSE(site.votes[0].has_value());
+
+  Site late;
+  late.issuer = w.IssuerJson();
+  late.transient = {404, 404};
+  EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), late.Transport()).outcome, Archive::Outcome::Pending);
+  EXPECT_EQ(late.statuses, (std::vector<int>{404, 404, 202, 202, 202}));
+  EXPECT_EQ(late.waits, (std::vector<std::chrono::milliseconds>{300ms, 1200ms, 5s, 20s}));
+}
+
+// The other player's token says its mode keeps replays private: nothing is sent, not even a vote.
+// (This copy's own flag is always 1: the site applies its own listing's shareReplay.)
+TEST(OmcArchive, SkipsWhenTheOtherPlayerOptsOut)
+{
+  World w;
+  w.declaration[1].share = false;
+  const Played p = Play(w);
+  ASSERT_TRUE(p.theirs[0].has_value());
+  EXPECT_FALSE(p.theirs[0]->share);
+  Site site;
+  site.issuer = w.IssuerJson();
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Skipped);
+  EXPECT_EQ(report.why, "the other player's mode keeps its replays private");
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+
+  // A player whose game sends no declaration hasn't said: that is no permission either.
+  World quiet;
+  quiet.sends_token[1] = false;
+  const Played q = Play(quiet);
+  EXPECT_FALSE(q.theirs[0].has_value());
+  EXPECT_EQ(Archive::Publish(Frozen(quiet, q, 0), site.Transport()).outcome,
+            Archive::Outcome::Skipped);
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+}
+
+// A desync's void, a result that never came, or a match no queue made: never archived.
+TEST(OmcArchive, SkipsAVoidAndAPrivateMatch)
+{
+  const World w;
+  const Played void_match = Play(w, true);
+  omc_receipt r{};
+  ASSERT_EQ(omc_receipt_read(&r, void_match.receipts[0].data(), void_match.receipts[0].size()), 0);
+  EXPECT_EQ(r.kind, OMC_VOID);
+  Site site;
+  site.issuer = w.IssuerJson();
+  EXPECT_EQ(Archive::Publish(Frozen(w, void_match, 0), site.Transport()).outcome,
+            Archive::Outcome::Skipped);
+
+  const Played p = Play(w);
+  Archive::Match unverified = Frozen(w, p, 0);
+  unverified.verified = false;
+  EXPECT_EQ(Archive::Publish(unverified, site.Transport()).outcome, Archive::Outcome::Skipped);
+  Archive::Match code = Frozen(w, p, 0);
+  code.public_queue = false;
+  EXPECT_EQ(Archive::Publish(code, site.Transport()).outcome, Archive::Outcome::Skipped);
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+}
+
+// The issuer decides: no replays listed, or a ticket some other key signed, and nothing is posted.
+TEST(OmcArchive, SkipsWithoutTheIssuersReplays)
+{
+  const World w;
+  const Played p = Play(w);
+  Site site;
+  site.issuer = w.IssuerJson(false);
+  EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), site.Transport()).outcome, Archive::Outcome::Skipped);
+  omc_key other{};
+  ASSERT_EQ(omc_key_new(&other), 0);
+  site.issuer = w.IssuerJson(true, &other);
+  EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), site.Transport()).outcome, Archive::Outcome::Skipped);
+  site.issuer.clear();
+  EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), site.Transport()).outcome, Archive::Outcome::Failed);
+  EXPECT_EQ(site.gets.size(), 3u);
+  EXPECT_TRUE(site.posts.empty());
+}
+
+// A ticket past its not_after, beyond 900 s for this machine's clock, is never archived: not even
+// the issuer is asked.
+TEST(OmcArchive, SkipsAnExpiredTicket)
+{
+  const World w;
+  const Played p = Play(w);
+  Site site;
+  site.issuer = w.IssuerJson();
+  site.clock = w.not_after + 901;
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Skipped);
+  EXPECT_EQ(report.why, "the ticket expired");
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+
+  // Within the allowance it goes on, to the votes.
+  for (const u64 now : {w.not_after + 900, w.not_after, w.not_after - 3600})
+  {
+    Site in_time;
+    in_time.issuer = w.IssuerJson();
+    in_time.clock = now;
+    EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), in_time.Transport()).outcome,
+              Archive::Outcome::Pending)
+        << now;
+    EXPECT_EQ(in_time.posts.size(), 3u);
+  }
+}
+
+// The issuer withdrew the key that signed the ticket, by its id or by the key: nothing is posted.
+TEST(OmcArchive, SkipsATicketWhoseKeyIsWithdrawn)
+{
+  const World w;
+  const Played p = Play(w);
+  std::string key = Hex(w.issuer.id, 32);
+  for (char& c : key)
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  for (const std::string& entry : {Hex(w.key_id.data(), 8), key})
+  {
+    Site site;
+    site.issuer = w.IssuerJson(true, nullptr, {"not a key", entry});
+    const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+    EXPECT_EQ(report.outcome, Archive::Outcome::Skipped) << entry;
+    EXPECT_EQ(report.why, "the ticket's key is withdrawn");
+    EXPECT_EQ(site.gets.size(), 1u);
+    EXPECT_TRUE(site.posts.empty());
+  }
+  // Another key withdrawn: this ticket's still counts.
+  omc_key other{};
+  ASSERT_EQ(omc_key_new(&other), 0);
+  Site site;
+  site.issuer = w.IssuerJson(true, nullptr, {Hex(other.id, 32)});
+  EXPECT_EQ(Archive::Publish(Frozen(w, p, 0), site.Transport()).outcome, Archive::Outcome::Pending);
+}
+
+// A Find match's seats each carry rooms' signed ticket from the go (Signing::WithTicket, as
+// YouGameMatch's MatchMe does): libomc binds the identical bytes into both receipts (field 4, by
+// the match part's hash), so the archive has its issuer and goes on to the votes.
+TEST(OmcArchive, TheGoTicketOnBothSeatsBindsBothReceipts)
+{
+  World w;
+  std::array<std::shared_ptr<const omc_identity>, 2> carried;
+  for (int i = 0; i < 2; ++i)
+  {
+    omc_identity bare = w.id[i];
+    bare.ticket = nullptr;
+    bare.ticket_len = 0;
+    carried[i] = Signing::WithTicket(bare, w.ticket);
+    ASSERT_TRUE(carried[i]);
+    w.id[i] = *carried[i];
+  }
+  const Played p = Play(w);
+  std::array<omc_receipt, 2> r{};
+  for (int i = 0; i < 2; ++i)
+  {
+    ASSERT_EQ(omc_receipt_read(&r[i], p.receipts[i].data(), p.receipts[i].size()), 0);
+    EXPECT_EQ(r[i].kind, OMC_COMPLETE);
+    ASSERT_NE(r[i].ticket, nullptr);
+    EXPECT_EQ(std::vector<u8>(static_cast<const u8*>(r[i].ticket),
+                              static_cast<const u8*>(r[i].ticket) + r[i].ticket_len),
+              w.ticket);
+  }
+  EXPECT_EQ(Hex(r[0].match, 16), Hex(r[1].match, 16));
+  EXPECT_EQ(Hex(r[0].id, 32), Hex(r[1].id, 32));
+  EXPECT_EQ(p.receipts[0], p.receipts[1]);
+  for (int i = 0; i < 2; ++i)
+  {
+    Site site;
+    site.issuer = w.IssuerJson();
+    EXPECT_FALSE(Archive::Check(Frozen(w, p, i)));
+    const auto report = Archive::Publish(Frozen(w, p, i), site.Transport());
+    EXPECT_EQ(report.outcome, Archive::Outcome::Pending) << report.why;
+    EXPECT_EQ(site.posts.size(), 3u);
+  }
+}
+
+// Only one seat got the go's ticket (the other's go wasn't its accepted proposal's): the match
+// plays and completes, its receipts name no ticket, and the archive skips it.
+TEST(OmcArchive, AOneSidedTicketPlaysAndSkipsTheArchive)
+{
+  World w;
+  w.id[1].ticket = nullptr;
+  w.id[1].ticket_len = 0;
+  const Played p = Play(w);
+  for (int i = 0; i < 2; ++i)
+  {
+    omc_receipt r{};
+    ASSERT_EQ(omc_receipt_read(&r, p.receipts[i].data(), p.receipts[i].size()), 0);
+    EXPECT_EQ(r.kind, OMC_COMPLETE);
+    EXPECT_EQ(r.ticket, nullptr);
+    Site site;
+    site.issuer = w.IssuerJson();
+    const auto report = Archive::Publish(Frozen(w, p, i), site.Transport());
+    EXPECT_EQ(report.outcome, Archive::Outcome::Skipped);
+    EXPECT_EQ(report.why, "no matchmaker ticket names the issuer");
+    EXPECT_TRUE(site.gets.empty());
+  }
+}
+
+// Rooms signs one mode while the match plays another ("unranked" against "1v1", until rooms signs
+// the gameplay mode): the match completes with the ticket bound, and the archive only skips it.
+TEST(OmcArchive, ATicketOfAnotherModeOnlySkipsTheArchive)
+{
+  const World w("unranked");
+  const Played p = Play(w);
+  omc_receipt r{};
+  ASSERT_EQ(omc_receipt_read(&r, p.receipts[0].data(), p.receipts[0].size()), 0);
+  EXPECT_EQ(r.kind, OMC_COMPLETE);
+  EXPECT_NE(r.ticket, nullptr);
+  EXPECT_STREQ(r.mode, "1v1");
+  Site site;
+  site.issuer = w.IssuerJson();
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Skipped);
+  EXPECT_EQ(report.why, "the ticket's mode is not the match's");
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+}
+
+// A HELLO token with a tag this build doesn't know (a later version) is ignored: the other player
+// declared nothing that can be read, so the match is skipped without a request.
+TEST(OmcArchive, SkipsAPeerTokenOfAnUnknownVersion)
+{
+  World w;
+  std::vector<u8> later{0x02};
+  const auto& d = w.declaration[1];
+  later.insert(later.end(), d.digest.begin(), d.digest.end());
+  later.insert(later.end(), {1, 0, 0, 0, 0});
+  w.raw_token[1] = later;
+  const Played p = Play(w);
+  ASSERT_TRUE(p.theirs[1].has_value());  // the guest read the host's version 1 token
+  EXPECT_FALSE(p.theirs[0].has_value());
+  Site site;
+  site.issuer = w.IssuerJson();
+  const auto report = Archive::Publish(Frozen(w, p, 0), site.Transport());
+  EXPECT_EQ(report.outcome, Archive::Outcome::Skipped);
+  EXPECT_EQ(report.why, "the other player sent no seat declaration");
+  EXPECT_TRUE(site.gets.empty());
+  EXPECT_TRUE(site.posts.empty());
+}
+
+// The rooms seat path's declaration: SHA-256 of ["pool-seat-declaration-1", g, m, k,
+// l.compatibility] as compact JSON. rooms pool-host.ts:112-113 and native rooms.cpp:377-384 aren't in
+// this checkout (Externals/yougame is native v0.1.8), so these vectors come from the spec through an
+// independent serializer: Python's json.dumps(separators=(",", ":"), ensure_ascii=False), UTF-8.
+TEST(OmcArchive, SeatDeclarationVectors)
+{
+  EXPECT_EQ(Archive::SeatDeclarationBytes("project-plus", "unranked", 2, "omc-0:pplus"),
+            R"(["pool-seat-declaration-1","project-plus","unranked",2,"omc-0:pplus"])");
+  const auto plain = Archive::SeatDeclaration("project-plus", "unranked", 2, "omc-0:pplus");
+  EXPECT_EQ(Hex(plain.digest.data(), 32),
+            "faa613770edfa7c278f1d13ef20561a2a22e33797cc8feee286e5052bc0ab8ca");
+  EXPECT_TRUE(plain.share);  // this copy never vetoes
+
+  // Escaped as JSON.stringify does: a quote, a backslash, the short escapes, other control
+  // characters as u00xx; UTF-8 (here an e with an acute accent) as it is.
+  const std::string odd = "omc-0:\xc3\xa9\n\t\b\f\x01";
+  EXPECT_EQ(Archive::SeatDeclarationBytes("a\"b\\c", "unranked", 2, odd),
+            "[\"pool-seat-declaration-1\",\"a\\\"b\\\\c\",\"unranked\",2,\"omc-0:\xc3\xa9"
+            "\\n\\t\\b\\f\\u0001\"]");
+  EXPECT_EQ(Hex(Archive::SeatDeclaration("a\"b\\c", "unranked", 2, odd).digest.data(), 32),
+            "1f08687e9ca756461328529d8098c1793581129fbbb99096fead77eb29da19a0");
+  EXPECT_EQ(Archive::SeatDeclarationBytes("g", "m", 9007199254740991u, ""),
+            R"(["pool-seat-declaration-1","g","m",9007199254740991,""])");
+}
+
+// The declaration from the app's mpTicket answer: the signed claims' g, m, k and l.compatibility.
+TEST(OmcArchive, SeatDeclarationFromTheFindTicket)
+{
+  // {"p":"u-alice","g":"project-plus","m":"unranked","q":"casual","k":2,"exp":2000000000,
+  //  "l":{"version":1,"minPlayers":2,"maxLocalPlayers":1,"compatibility":"omc-0:pplus"}}, encoded by
+  // Python's base64.urlsafe_b64encode, padding dropped; a dummy signature.
+  const std::string ticket =
+      "eyJwIjoidS1hbGljZSIsImciOiJwcm9qZWN0LXBsdXMiLCJtIjoidW5yYW5rZWQiLCJxIjoiY2FzdWFsIiwiayI6Miwi"
+      "ZXhwIjoyMDAwMDAwMDAwLCJsIjp7InZlcnNpb24iOjEsIm1pblBsYXllcnMiOjIsIm1heExvY2FsUGxheWVycyI6MSwi"
+      "Y29tcGF0aWJpbGl0eSI6Im9tYy0wOnBwbHVzIn19.c2lnbmF0dXJl";
+  const auto want = Archive::SeatDeclaration("project-plus", "unranked", 2, "omc-0:pplus");
+  EXPECT_EQ(Archive::FromMpTicket(ticket), want);
+  EXPECT_EQ(Archive::FromMpTicket(R"({"ticket":")" + ticket + R"(","server":"rooms"})"), want);
+  EXPECT_EQ(Archive::FromMpTicket(R"({"result":{"ticket":")" + ticket + R"("}})"), want);
+  EXPECT_EQ(Archive::FromMpTicket(" " + ticket + "\r\n"), want);
+  ASSERT_TRUE(Archive::FromMpTicket(ticket).has_value());
+  EXPECT_TRUE(Archive::FromMpTicket(ticket)->share);
+
+  // The claims as they are: m as the ticket says, k as a number.
+  const auto with = [](const std::string& claims) {
+    return Archive::FromMpTicket(B64Url(claims) + ".c2ln");
+  };
+  const std::string lobby = R"("l":{"compatibility":"omc-0:pplus"})";
+  EXPECT_EQ(with(R"({"g":"project-plus","m":"unranked","k":2,)" + lobby + "}"), want);
+  EXPECT_EQ(with(R"({"g":"project-plus","m":"ranked","k":2,)" + lobby + "}"),
+            Archive::SeatDeclaration("project-plus", "ranked", 2, "omc-0:pplus"));
+  for (const std::string& bad : std::vector<std::string>{
+           R"({"g":"project-plus","m":"unranked","k":2})",
+           R"({"g":"project-plus","m":"unranked","k":2,"l":{}})",
+           R"({"g":"project-plus","m":"unranked","k":2,"l":{"compatibility":7}})",
+           R"({"g":"project-plus","m":"unranked","k":2,"l":"omc-0:pplus"})",
+           R"({"g":"project-plus","m":"unranked","k":"2",)" + lobby + "}",
+           R"({"g":"project-plus","m":"unranked","k":2.5,)" + lobby + "}",
+           R"({"g":"project-plus","m":"unranked","k":0,)" + lobby + "}",
+           R"({"g":"project-plus","m":"unranked","k":-2,)" + lobby + "}",
+           R"({"g":7,"m":"unranked","k":2,)" + lobby + "}",
+           R"({"g":"project-plus","k":2,)" + lobby + "}",
+           "[1]",
+           "{"})
+  {
+    EXPECT_FALSE(with(bad)) << bad;
+  }
+  const size_t dot = ticket.find('.');
+  for (const std::string& bad : std::vector<std::string>{
+           "", "no dot", ticket.substr(0, dot), ticket.substr(dot), ticket + ".x",
+           ticket.substr(0, dot + 1), "+" + ticket, "=" + ticket, R"({"server":"rooms"})",
+           R"({"ticket":7})", R"({"result":{"room":"x"}})"})
+  {
+    EXPECT_FALSE(Archive::FromMpTicket(bad)) << bad;
+  }
+}
+
+TEST(OmcArchive, Tokens)
+{
+  const Archive::Declaration plain = Seat();
+  Archive::Declaration off = Seat();
+  off.share = false;
+
+  // Version 1: 0x01, the digest, then the flag.
+  const auto token = Archive::Token(off);
+  ASSERT_EQ(token.size(), 34u);
+  EXPECT_EQ(token[0], 0x01);
+  EXPECT_EQ(Hex(token.data() + 1, 32), Hex(off.digest.data(), 32));
+  EXPECT_EQ(token[33], 0);
+  EXPECT_EQ(Archive::Token(plain)[33], 1);
+  EXPECT_EQ(Archive::FromToken(token), off);
+  EXPECT_EQ(Archive::FromToken(Archive::Token(plain)), plain);
+  // Another tag, whatever follows it, is a version this build doesn't read.
+  for (const u8 tag : std::array<u8, 5>{0x00, 0x02, 0x7f, 0xff, 'o'})
+  {
+    auto later = token;
+    later[0] = tag;
+    EXPECT_FALSE(Archive::FromToken(later)) << int{tag};
+    later.push_back(0);
+    EXPECT_FALSE(Archive::FromToken(later)) << int{tag};
+  }
+  // The round-1 "omcd" layout is no version.
+  std::vector<u8> omcd{'o', 'm', 'c', 'd'};
+  omcd.insert(omcd.end(), off.digest.begin(), off.digest.end());
+  omcd.push_back(1);
+  EXPECT_FALSE(Archive::FromToken(omcd));
+  // Version 1 of the wrong size or flag.
+  auto bad = token;
+  bad.back() = 2;
+  EXPECT_FALSE(Archive::FromToken(bad));
+  bad = token;
+  bad.push_back(0);
+  EXPECT_FALSE(Archive::FromToken(bad));
+  bad = token;
+  bad.pop_back();
+  EXPECT_FALSE(Archive::FromToken(bad));
+  EXPECT_FALSE(Archive::FromToken(std::vector<u8>{0x01}));
+  EXPECT_FALSE(Archive::FromToken({}));
+}
+
+TEST(OmcArchive, IssuerDocument)
+{
+  // staging's, as published: replays, an OMC0 pool up to 0.4.
+  const auto staging = Archive::ReadIssuer(
+      R"({"results":"https://staging.yougame.co/api/results","keys":[{"id":"4b92603c6e9e9800",)"
+      R"("key":"5d5021a2ae4fcaf24d244604d5db140bae828d3b57af7215b66ce47774ec56cf"}],"withdrawn":[],)"
+      R"("matchmaker":"https://staging.yougame.co/api/omc","version":{"major":1,"minor":0},)"
+      R"("pools":[{"id":0,"major":0,"minMinor":0,"minor":4,"newest":true}],)"
+      R"("replays":"https://staging.yougame.co/api/omc/replays"})");
+  ASSERT_TRUE(staging.has_value());
+  EXPECT_EQ(staging->replays, "https://staging.yougame.co/api/omc/replays");
+  EXPECT_EQ(staging->minor, 4);
+  ASSERT_EQ(staging->keys.size(), 1u);
+  EXPECT_EQ(Hex(staging->keys[0].id.data(), 8), "4b92603c6e9e9800");
+  EXPECT_TRUE(staging->withdrawn.empty());
+
+  // Withdrawn keys by id, or by the key (its id: the first 8 bytes of its SHA-256), either case.
+  const auto withdrawn = Archive::ReadIssuer(
+      R"({"withdrawn":["4B92603C6E9E9800","5d5021a2ae4fcaf24d244604d5db140bae828d3b57af7215b66ce47774ec56cf",)"
+      R"("0011223344556677",7,{"id":"8899aabbccddeeff"},"zz92603c6e9e9800","00112233"]})");
+  ASSERT_TRUE(withdrawn.has_value());
+  ASSERT_EQ(withdrawn->withdrawn.size(), 3u);
+  EXPECT_EQ(Hex(withdrawn->withdrawn[0].data(), 8), "4b92603c6e9e9800");
+  EXPECT_EQ(Hex(withdrawn->withdrawn[1].data(), 8), "4b92603c6e9e9800");
+  EXPECT_EQ(Hex(withdrawn->withdrawn[2].data(), 8), "0011223344556677");
+
+  EXPECT_EQ(Archive::ReadIssuer(R"({"pools":[{"major":0,"minor":2}]})")->minor, 2);
+  EXPECT_EQ(Archive::ReadIssuer(R"({"pools":[{"major":0,"minor":9}]})")->minor, 4);
+  EXPECT_EQ(Archive::ReadIssuer(R"({"pools":[{"major":0,"minor":0}]})")->minor, 0);
+  EXPECT_EQ(Archive::ReadIssuer(R"({"pools":[{"major":0,"minMinor":5,"minor":6}]})")->minor, 0);
+  EXPECT_EQ(Archive::ReadIssuer(R"({"pools":[{"major":1,"minor":3}]})")->minor, 0);
+  EXPECT_EQ(Archive::ReadIssuer(R"({"replays":"http://x.test/r"})")->replays, "");
+  EXPECT_EQ(Archive::ReadIssuer(R"({"replays":"https://x.test/r?a=1"})")->replays, "");
+  EXPECT_EQ(Archive::ReadIssuer("{}")->replays, "");
+  EXPECT_FALSE(Archive::ReadIssuer("not json"));
+
+  EXPECT_EQ(Archive::IssuerUrl("staging.yougame.co"),
+            "https://staging.yougame.co/.well-known/omc/issuer.json");
+  EXPECT_EQ(Archive::IssuerUrl("localhost:8443"), "https://localhost:8443/.well-known/omc/issuer.json");
+  for (const char* bad : {"", "a.test/x", "user@a.test", "a.test:", "a.test:x", "A.test", ".a.test",
+                          "a test", "a.test?x"})
+    EXPECT_EQ(Archive::IssuerUrl(bad), "") << bad;
+}
+
+// The setup a replay publishes holds only the profile's names: never free text.
+TEST(OmcArchive, SetupIsRecognizedOnlyWithTheProfilesNames)
+{
+  const auto setup = BppSetup();
+  EXPECT_TRUE(Archive::SafeSetup(setup));
+  EXPECT_FALSE(Archive::SafeSetup(BppSetup("player_name.Alice")));
+  EXPECT_FALSE(Archive::SafeSetup(BppSetup("task_order.13.a path")));
+  EXPECT_FALSE(Archive::SafeSetup(BppSetup("task_order.x.ftManager")));
+  EXPECT_TRUE(Archive::SafeSetup(BppSetup("task_order.5.aiMgr#3")));
+  auto longer = setup;
+  longer.push_back(0);
+  EXPECT_FALSE(Archive::SafeSetup(longer));
+  EXPECT_FALSE(Archive::SafeSetup({}));
+  // A Code Menu line the profile doesn't have.
+  const auto s = std::make_unique<omc_bpp0_setup>();
+  ASSERT_EQ(omc_bpp0_setup_decode(s.get(), setup.data(), setup.size()), 0);
+  std::snprintf(s->code_menu[0].name, sizeof s->code_menu[0].name, "%s", "Hello from me:  ");
+  std::vector<u8> renamed(OMC_BPP0_MAX_SETUP);
+  renamed.resize(omc_bpp0_setup_encode(s.get(), renamed.data(), renamed.size()));
+  ASSERT_FALSE(renamed.empty());
+  EXPECT_FALSE(Archive::SafeSetup(renamed));
+}
