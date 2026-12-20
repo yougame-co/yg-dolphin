@@ -157,6 +157,9 @@ int main(int argc, char* argv[])
 #endif
 
 #ifdef __linux__
+  // Mesa's GL worker thread (glthread) crashed prod .36k during async shader compiles; see
+  // DolphinNoGUI/MainNoGUI.cpp. A value already in the environment wins.
+  setenv("mesa_glthread", "false", 0);
   // Qt 6.3+ has a bug which causes mouse inputs to not be registered in our XInput2 code.
   // If we define QT_XCB_NO_XI2, Qt's xcb platform plugin no longer initializes its XInput
   // code, which makes mouse inputs work again.

@@ -3,19 +3,23 @@
 
 #include "Core/PowerPC/Jit64Common/EmuCodeBlock.h"
 
+#include <cstring>
 #include <functional>
+#include <iterator>
 
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
 #include "Common/FloatUtils.h"
 #include "Common/Intrinsics.h"
 #include "Common/Swap.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Jit64/Jit.h"
 #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
+#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -623,6 +627,173 @@ void EmuCodeBlock::SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr
   SafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, registersInUse, flags);
 }
 
+void EmuCodeBlock::EmitGatherPipeWrite(int bits, X64Reg value, bool swap)
+{
+  MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
+  if (swap)
+    SwapAndStore(bits, MatR(RSCRATCH2), value);
+  else
+    MOV(bits, MatR(RSCRATCH2), R(value));
+  ADD(64, R(RSCRATCH2), Imm8(bits / 8));
+  MOV(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
+}
+
+// Like MMU::Write<u64>, check for a burst between the two words. A partly filled
+// pipe can burst on the first word, including between two paired singles.
+static void WriteGatherPipe64(GPFifo::GPFifoManager& fifo, u64 value)
+{
+  fifo.Write32(static_cast<u32>(value >> 32));
+  fifo.Write32(static_cast<u32>(value));
+}
+
+// A rollback or invalidation can forget a site. Only reuse a positive lookup while the
+// JIT generation still matches, including across a cache clear or JIT replacement.
+static bool IsProfiledFifoWrite(const Jit64& jit)
+{
+  struct Site
+  {
+    u64 generation;
+    u32 pc;
+  };
+  static thread_local Site recent[256]{};
+  const u32 pc = jit.m_ppc_state.pc;
+  const u64 generation = JitBaseBlockCache::CodeGeneration();
+  auto& site = recent[(pc >> 2) % std::size(recent)];
+  if (site.generation == generation && site.pc == pc)
+    return true;
+  if (!jit.js.fifoWriteAddresses.contains(pc))
+    return false;
+  site = {generation, pc};
+  return true;
+}
+
+template <bool profiled>
+static void FlushGatherPipeBurst(Jit64& jit)
+{
+  jit.m_system.GetGPFifo().UpdateGatherPipe();
+  if (!profiled || !IsProfiledFifoWrite(jit))
+    jit.m_system.GetJitInterface().CompileExceptionCheck(JitInterface::ExceptionType::FIFOWrite);
+}
+
+template <bool profiled>
+static void FinishGatherPipe64(Jit64& jit, u32 old_tail)
+{
+  auto& ppc = jit.m_ppc_state;
+  auto*& ptr = ppc.gather_pipe_ptr;
+  const auto* end = ppc.gather_pipe_base_ptr + GPFifo::GATHER_PIPE_SIZE;
+  if (ptr + 4 < end)
+  {
+    ptr += 8;
+    FlushGatherPipeBurst<profiled>(jit);
+    return;
+  }
+
+  // Word one bursts. Publish only that word, including to savestates which serialize
+  // the entire backing array. Append word two after the callback and spill compaction.
+  ptr += 4;
+  u32 second;
+  std::memcpy(&second, ptr, sizeof(second));
+  std::memcpy(ptr, &old_tail, sizeof(old_tail));
+  FlushGatherPipeBurst<profiled>(jit);
+  std::memcpy(ptr, &second, sizeof(second));
+  ptr += 4;
+  // Earlier deferred integer stores can leave more than one burst pending.
+  if (ptr >= end)
+    FlushGatherPipeBurst<profiled>(jit);
+}
+
+void EmuCodeBlock::WriteFloatToMemory(GatherPipeStore pipe, X64Reg addr, int bits, s32 offset,
+                                      BitSet32 registers_in_use, int flags)
+{
+  if (pipe == GatherPipeStore::None)
+  {
+    SafeWriteRegToReg(RSCRATCH, addr, bits, offset, registers_in_use, flags);
+    return;
+  }
+
+  FixupBranch other_address;
+  if (pipe == GatherPipeStore::Guarded)
+  {
+    CMP(32, R(addr), Imm32(GATHER_PIPE_ADDRESS - offset));
+    other_address = J_CC(CC_NE, Jump::Near);
+  }
+
+  // These stores used to check the pipe immediately. Don't batch them into
+  // fifoBytesSinceCheck or move the interrupt checks for surrounding stores.
+  const int bytes = bits / 8;
+  MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_base_ptr));
+  ADD(64, R(RSCRATCH2), Imm8(GPFifo::GATHER_PIPE_SIZE - bytes));
+  CMP(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
+  const auto burst = J_CC(CC_AE, Jump::Near);
+
+  const bool swapped = flags & SAFE_LOADSTORE_NO_SWAP;
+  EmitGatherPipeWrite(bits, RSCRATCH, !swapped && bits != 8);
+
+  const auto resume = GetCodePtr();
+  SwitchToFarCode();
+  SetJumpTarget(burst);
+  FlushPCBeforeSlowAccess();
+  if (!m_fifo_burst && swapped)
+    BSWAP(bits, RSCRATCH);
+  const BitSet32 live = registers_in_use & m_jit.CallerSavedRegistersInUse();
+  ABI_PushRegistersAndAdjustStack(live, 0);
+  if (m_fifo_burst)
+  {
+    // A constant address alone does not mean this PC has learned its interrupt check.
+    const bool profiled = m_jit.js.fifoWriteAddresses.contains(m_jit.js.compilerPC);
+    if (bits == 64)
+    {
+      MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
+      MOV(32, R(ABI_PARAM1), MDisp(RSCRATCH2, 4));
+      if (swapped)
+        MOV(64, MatR(RSCRATCH2), R(RSCRATCH));
+      else
+        SwapAndStore(64, MatR(RSCRATCH2), RSCRATCH);
+      ABI_CallFunctionPR(profiled ? FinishGatherPipe64<true> : FinishGatherPipe64<false>, &m_jit,
+                         ABI_PARAM1);
+    }
+    else
+    {
+      EmitGatherPipeWrite(bits, RSCRATCH, !swapped && bits != 8);
+      ABI_CallFunctionP(profiled ? FlushGatherPipeBurst<true> : FlushGatherPipeBurst<false>, &m_jit);
+    }
+  }
+  else
+  {
+    auto* fifo = &m_jit.m_system.GetGPFifo();
+    switch (bits)
+    {
+    case 64:
+      ABI_CallFunctionPR(WriteGatherPipe64, fifo, RSCRATCH);
+      break;
+    case 32:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u32 v) { f.Write32(v); }, fifo, RSCRATCH);
+      break;
+    case 16:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u16 v) { f.Write16(v); }, fifo, RSCRATCH);
+      break;
+    case 8:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u8 v) { f.Write8(v); }, fifo, RSCRATCH);
+      break;
+    }
+  }
+  ABI_PopRegistersAndAdjustStack(live, 0);
+  JMP(resume);
+  SwitchToNearCode();
+
+  // Scalar update forms read the effective address back from RSCRATCH2.
+  if (registers_in_use[RSCRATCH2])
+    MOV(32, R(RSCRATCH2), Imm32(GATHER_PIPE_ADDRESS));
+
+  if (pipe == GatherPipeStore::Guarded)
+  {
+    const auto done = J(Jump::Near);
+    SetJumpTarget(other_address);
+    SafeWriteRegToReg(RSCRATCH, addr, bits, offset, registers_in_use, flags);
+    SetJumpTarget(done);
+  }
+}
+
 bool EmuCodeBlock::WriteClobbersRegValue(int accessSize, bool swap)
 {
   return swap && !cpu_info.bMOVBE && accessSize > 8;
@@ -646,12 +817,7 @@ bool EmuCodeBlock::WriteToConstAddress(int accessSize, OpArg arg, u32 address,
     if (!arg.IsSimpleReg(arg_reg))
       MOV(accessSize, R(arg_reg), arg);
 
-    // And store it in the gather pipe
-    MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
-    SwapAndStore(accessSize, MatR(RSCRATCH2), arg_reg);
-    ADD(64, R(RSCRATCH2), Imm8(accessSize >> 3));
-    MOV(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
-
+    EmitGatherPipeWrite(accessSize, arg_reg, true);
     m_jit.js.fifoBytesSinceCheck += accessSize >> 3;
     return false;
   }
