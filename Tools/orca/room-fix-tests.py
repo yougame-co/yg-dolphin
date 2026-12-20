@@ -207,7 +207,9 @@ class Handler(BaseHTTPRequestHandler):
             send(ws, peer_hello(cfg))
             if cfg.get("peers") == 3:
                 for slot in (2, 3):
-                    send(ws, peer_hello(cfg, f"peer{slot}"))
+                    # "silent": peers in the roster whose game hasn't said hello yet.
+                    if f"peer{slot}" not in cfg.get("silent", []):
+                        send(ws, peer_hello(cfg, f"peer{slot}"))
             if attempt > 1 and cfg.get("recovery_packet"):
                 send(ws, cfg["recovery_packet"])
             while True:
@@ -236,7 +238,8 @@ class Handler(BaseHTTPRequestHandler):
                 message = json.loads(payload)
                 with lock:
                     cfg["messages"].append(message)
-                if message.get("d", {}).get("k") == "hello":
+                if message.get("d", {}).get("k") == "hello" and \
+                        message.get("to", "peer") not in cfg.get("silent", []):
                     send(ws, peer_hello(cfg, message.get("to", "peer"), True))
                 if message.get("t") == "ping":
                     send(ws, {"t": "pong", "at": message["at"]})
@@ -269,6 +272,8 @@ def main():
         # Explicit, minimal test environment; no inherited app credentials or live-test opt-ins.
         test_env = {"PATH": os.environ.get("PATH", "") if os.name == "nt" else
                     "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "TMPDIR": temp,
+                    # Windows temp folders (File::CreateTempDir) read TEMP/TMP, not TMPDIR.
+                    "TEMP": temp, "TMP": temp,
                     "ORCA_TEST_ROOM_SERVER": f"http://127.0.0.1:{room_server.server_port}",
                     "ORCA_TEST_KEYFRAME_SERVER": f"http://127.0.0.1:{keyframes.server_port}",
                     "ORCA_NO_LOCAL_INPUT": "1", "SDL_JOYSTICK_HIDAPI": "0",

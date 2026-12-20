@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <chrono>
+#include <span>
 #include <functional>
 #include <map>
 #include <memory>
@@ -16,9 +19,8 @@
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Rollback/Rollback.h"
 
-// Network drop-in transfers are bounded controller-input replays with typed UI events. Each
-// machine restores its own local boot snapshot and executes the replay before joining live play.
-// NAND helpers below serve local snapshots only; no NAND or Dolphin state is accepted from peers.
+// Every drop-in has a bounded controller replay. A private P+ room can additionally offer
+// a voted checkpoint. NAND helpers are local only, including for checkpoint loads.
 namespace Orca::Net
 {
 // One file or folder of the session NAND, by its '/'-separated path under the NAND root.
@@ -127,6 +129,12 @@ public:
   // Every frame decoded so far, from Info()->first_frame.
   ReplayArchive& Archive() { return m_archive; }
   const std::map<int, u64>& Checksums() const { return m_checksums; }
+  // A gap before the first sample (including a late join) is unverified.
+  // This representation survives existing chunk writers and resumed streams.
+  int UnverifiedBefore() const
+  {
+    return m_checksums.empty() ? m_archive.EndFrame() : m_checksums.begin()->first;
+  }
   // The newest live frame a chunk named (ReplayChunk::live), or -1.
   int LiveFrame() const { return m_live; }
   u64 BytesRead() const { return m_bytes; }
@@ -155,6 +163,40 @@ private:
   bool m_failed = false;
 };
 
+constexpr size_t MAX_STATE_RAW = 160u << 20;
+constexpr size_t MAX_STATE_PACKED = 48u << 20;
+constexpr size_t MAX_STATE_WIRE = MAX_STATE_PACKED + 12 + 16;
+enum class JoinReason
+{
+  Pin, Filesystem, Agreement, Expired, Format, Upload, Offered, Download, Refused, Retry, Recovered,
+  Verified, Stale
+};
+inline std::string_view JoinReasonName(JoinReason reason)
+{
+  static constexpr std::string_view names[] = {
+      "pin", "filesystem", "agreement", "expired", "format", "upload", "offered",
+      "download", "refused", "retry", "recovered", "verified", "stale"};
+  const auto i = static_cast<size_t>(reason);
+  return i < std::size(names) ? names[i] : "unknown";
+}
+inline bool RetryJoin(bool from_state, bool retried, bool ended)
+{
+  return from_state && !retried && !ended;
+}
+inline bool PinAllowed(double elapsed_ms, size_t size)
+{
+  return elapsed_ms < 1.0 && size && size <= (8u << 20);
+}
+bool SameOrigin(const Rollback::MachineImage& pinned, const Rollback::MachineImage& origin);
+std::string StateBuild();
+u64 OriginCommitment(const std::vector<NandEntry>& entries, const Rollback::MachineImage& origin);
+bool PrepareJoinState(Rollback::MachineImage& image, const Rollback::MachineImage& origin,
+                      const Rollback::MachineImage& current);
+bool ValidJoinEvents(std::span<const u8> bytes,
+                     const std::function<bool(const std::string&)>& registered = {});
+std::vector<u8> PackJoinState(const Rollback::MachineImage& image);
+std::optional<Rollback::MachineImage> UnpackJoinState(const std::vector<u8>& packed);
+
 // AES-256-GCM over a packed keyframe, so YouGame's store only holds ciphertext. The key is random
 // per keyframe and reaches the joiner only in the room's `kf` message (KeyframeInfo::key, 64 hex).
 // Body: IV (12) | ciphertext | tag (16); the frame number is authenticated too.
@@ -166,6 +208,44 @@ bool DecryptKeyframe(int frame, const std::string& key_hex, std::vector<u8>* blo
 // key, and unpacking at its frame. False, with `error` saying which, on any mismatch.
 bool OpenKeyframe(const KeyframeInfo& info, std::vector<u8> blob, int* frame, ReplayArchive* replay,
                   std::string* error);
+
+// One absolute budget on the optional worker only, across ticket refresh,
+// backoff and every HTTP attempt. The mandatory replay keeps its own lifetime.
+class StateTransfer
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  StateTransfer(Clock::time_point start, std::function<bool()> current,
+                std::function<Clock::time_point()> now = Clock::now)
+      : m_deadline(start + std::chrono::seconds(4)), m_current(std::move(current)),
+        m_now(std::move(now)), m_previous(s_active)
+  {
+    s_active = this;
+  }
+  StateTransfer(const StateTransfer&) = delete;
+  ~StateTransfer() { s_active = m_previous; }
+  static bool Stop()
+  {
+    return s_active && (s_active->m_now() >= s_active->m_deadline || !s_active->m_current());
+  }
+  static std::optional<Clock::time_point> Deadline()
+  {
+    if (s_active)
+      return s_active->m_deadline;
+    return std::nullopt;
+  }
+  static long RemainingMs()
+  {
+    return s_active ? static_cast<long>(std::max<s64>(1, std::chrono::duration_cast<
+        std::chrono::milliseconds>(s_active->m_deadline - s_active->m_now()).count())) : 0;
+  }
+private:
+  Clock::time_point m_deadline;
+  std::function<bool()> m_current;
+  std::function<Clock::time_point()> m_now;
+  StateTransfer* m_previous;
+  static inline thread_local StateTransfer* s_active = nullptr;
+};
 
 // Where keyframes travel: the host puts one, the joiner gets it, and it's deleted once loaded. Put
 // and Get block, so call them on their own thread; the progress callback can return false to abort.

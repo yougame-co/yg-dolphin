@@ -161,7 +161,7 @@ struct Packet
   // + 1 more frames of the others' delay would have prevented them. A running total per k, like
   // `stalls` (nullopt: not reported).
   std::optional<std::array<int, SPARED_FRAMES>> spared;
-  // The sender's smoothed lead over the slowest other player, in tenths of a frame (nullopt:
+  // The sender's smoothed lead over the recipient (slowest peer for broadcast), in tenths (nullopt:
   // nothing received yet). Both leads include the same transit time, so time sync halves their
   // difference and transit cancels out.
   std::optional<int> advantage;
@@ -211,6 +211,8 @@ public:
   // Packets received since the last call, in arrival order.
   virtual std::vector<Packet> Receive() = 0;
   virtual bool Connected() const = 0;
+  // While downloading or rebuilding, no Session consumes game packets or advances the ack.
+  void ReplayHeartbeat(int seat, int frame, bool per_peer_inputs);
 };
 
 struct Config
@@ -240,8 +242,11 @@ struct Config
   // TIME_SYNC_LEAD (Session.cpp), this player moves its next window's frames by half of it
   // (Game::StretchPacing): longer when ahead, shorter when behind. Needs time_sync.
   bool fine_time_sync = false;
-  // Deepest rollback allowed; beyond it the session stalls until inputs arrive.
+  // Deepest prediction allowed; beyond it the session stalls until inputs arrive.
   int max_rollback = 7;
+  // Optional snapshot capacity for a guest waiting only for the host to acknowledge another
+  // guest's already received inputs. A departure can still change that unconfirmed prefix.
+  int authority_ack_window = 0;
   // The widest max_rollback any player in the session can have (0: this player's). The host plugs
   // and unplugs controllers at frames no player can have run yet, so it counts with this one.
   int widest_rollback = 0;
@@ -369,7 +374,7 @@ public:
   // to adaptive starts over from what the link needs.
   void SetFixedDelay(std::optional<int> frames);
   std::optional<int> FixedDelay() const { return m_fixed_delay; }
-  // The rollback window (Config::max_rollback). It may grow mid-match (the link turned out slower
+  // The prediction window (Config::max_rollback). It may grow mid-match (the link turned out slower
   // than the delay covers), never shrink: frames already run past the old limit stay reachable.
   // Local only, like the delay: the game must keep snapshots for the larger window.
   int MaxRollback() const { return m_config.max_rollback; }
@@ -532,14 +537,22 @@ private:
   std::optional<int> LatencyDelay(double margin_ms) const;
   int RoundTripFrames(int seat) const;
   double FramesFromMs(double ms) const;
+  bool UseAddressedInputs() const;
+  void ResetPeerTiming(int seat);
   void TrackAdvantage();
-  int KnownThrough(int seat) const;
+  int KnownThrough(int seat, bool require_ack = true) const;
   int DepartedThrough(int seat) const;
   const Pad* DepartedPad(int seat, int frame) const;
   void AddDeparted(Packet* packet, int recipient) const;
   bool InPlay(int seat) const;
   int SettleFrom() const;
   int StallLimit() const;
+  bool NeedsInput() const;
+  bool NeedsInput(int seat, int limit) const;
+  int SnapshotWindow() const
+  {
+    return std::max(m_config.max_rollback, m_config.authority_ack_window);
+  }
   void AdvanceReceived(int seat);
   void ApplyRoster(const std::array<SeatPlan, MAX_SEATS>& roster);
   void ReceiveHistory(const Packet& packet);
@@ -587,6 +600,8 @@ private:
   std::map<int, Pads> m_used;
   // Highest of our own frames each seat has acknowledged.
   std::array<int, MAX_SEATS> m_acked{-1, -1, -1, -1};
+  // Next live input to send while a new machine is draining its backlog.
+  std::array<int, MAX_SEATS> m_catchup_next{};
   std::array<int, MAX_SEATS> m_remote_frame{0, 0, 0, 0};
 
   std::map<int, u64> m_local_checksums;
@@ -680,7 +695,7 @@ private:
   std::array<std::optional<int>, MAX_SEATS> m_peer_rtt;
 
   // Time sync per peer, in frames: our latest lead over it, that lead smoothed, and its own
-  // smoothed lead over its slowest peer as reported. The balance (ours - theirs) / 2 is averaged
+  // smoothed lead over us as reported. The balance (ours - theirs) / 2 is averaged
   // over a window.
   std::array<std::optional<double>, MAX_SEATS> m_advantage;
   // Input lateness per seat (UpdateLateness): this window's sum and samples, late and on-time
@@ -696,6 +711,7 @@ private:
   double m_balance_sum = 0;
   int m_balance_samples = 0;
   int m_sync_start = 0;
+  int m_last_sync_wait = 0;
   bool m_wait_pending = false;
   bool m_waiting = false;
 
@@ -703,6 +719,7 @@ private:
   // checksum frame taken (a duplicate packet carries the same one).
   int m_send_sequence = 0;
   std::array<int, MAX_SEATS> m_peer_sequence{0, 0, 0, 0};
+  std::array<bool, MAX_SEATS> m_replaying{};
   std::array<int, MAX_SEATS> m_peer_checksum_frame{-1, -1, -1, -1};
 
   // Drop-in.

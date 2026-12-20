@@ -10,6 +10,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 
@@ -23,6 +24,7 @@
 
 #include "Common/FPURoundMode.h"
 #include "Common/Logging/Log.h"
+#include "Common/ScopeGuard.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/Memmap.h"
@@ -268,6 +270,10 @@ void SnapshotRing::Forget(Slot* slot)
     Cow::Drop(slot->cow_id);
   slot->cow_id = 0;
   slot->frame = -1;
+  if (slot->devices.use_count() > 1)
+    slot->devices = std::make_shared<DeviceSnapshot>();
+  slot->devices->video.reset();
+  slot->imported_video.clear();
 }
 
 bool SnapshotRing::UseCow(Core::System& system, bool* armed_now)
@@ -339,7 +345,7 @@ void SnapshotRing::Reset(Core::System& system)
     nand->JournalStop();
 }
 
-bool SnapshotRing::Save(Core::System& system, s64 frame)
+bool SnapshotRing::Save(Core::System& system, s64 frame, bool portable)
 {
   // Re-saving a frame after a rewind reuses its slot; otherwise take the next one.
   Slot* slot = Find(frame);
@@ -353,7 +359,7 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   bool armed_now;
   const bool cow = UseCow(system, &armed_now);
   const auto buffers = [slot] {
-    return std::tuple{slot->state.data(), slot->mem1.capacity(), slot->mem2.capacity()};
+    return std::tuple{slot->devices->state.data(), slot->mem1.capacity(), slot->mem2.capacity()};
   };
   const auto buffers_before = buffers();
 
@@ -363,7 +369,12 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     SnapshotScope scope;
     VideoCommon_SetStreamSnapshotSlot(slot);
     slot->stream = VideoCommon_IsStreamSnapshot();
-    slot->state_size = State::SaveToBufferForRollback(system, slot->state);
+    if (portable && slot->stream)
+      slot->devices->video = std::make_shared<VideoPin>();
+    VideoCommon_SetJoinCapture(slot->devices->video, nullptr);
+    slot->devices->state_size = State::SaveToBufferForRollback(
+        system, slot->devices->state, slot->devices->video ? &slot->devices->layout : nullptr);
+    VideoCommon_SetJoinCapture({}, nullptr);
     VideoCommon_SetStreamSnapshotSlot(nullptr);
   }
   const auto t1 = std::chrono::steady_clock::now();
@@ -392,7 +403,7 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     if (Diag::SnapTime())
       Diag::AddSnapshotSave(ms(t0, t1), ms(t1, t2), ms(t2, std::chrono::steady_clock::now()));
   }
-  slot->l1_cache.assign(memory.GetL1Cache(), memory.GetL1Cache() + memory.GetL1CacheSize());
+  slot->devices->l1_cache.assign(memory.GetL1Cache(), memory.GetL1Cache() + memory.GetL1CacheSize());
   slot->frame = frame;
   slot->jit_generation = JitInterface::CodeGeneration();
 
@@ -412,6 +423,42 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   return armed_now || buffers() != buffers_before;
 }
 
+u64 SnapshotRing::BeginExport(s64 frame, MachineImage* image) const
+{
+  const Slot* slot = Find(frame);
+  if (!slot || !slot->cow_id || !slot->devices->state_size || slot->devices->state_size > (63u << 20))
+    return 0;
+  // Only the authority exports device state. Other machines read RAM to vote.
+  if (image)
+  {
+    if (!slot->stream || !slot->devices->video || slot->devices->state_size > (8u << 20))
+      return 0;
+    image->pin = slot->devices;
+    image->layout = slot->devices->layout;
+  }
+  return slot->cow_id;
+}
+
+bool MachineImage::Materialize()
+{
+  if (!pin || !pin->video || !layout.safe || !layout.synthetic)
+    return false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+  auto gpu = pin->video->Load();
+  while (!gpu && std::chrono::steady_clock::now() < until)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    gpu = pin->video->Load();
+  }
+  if (!gpu)
+    return false;
+  video = *gpu;
+  state.assign(pin->state.data(), pin->state.data() + pin->state_size);
+  l1_cache = pin->l1_cache;
+  pin.reset();
+  return true;
+}
+
 bool SnapshotRing::Load(Core::System& system, s64 frame)
 {
   return LoadSlot(system, frame, false);
@@ -420,7 +467,7 @@ bool SnapshotRing::Load(Core::System& system, s64 frame)
 bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
 {
   Slot* slot = Find(frame);
-  if (!slot || slot->state_size == 0)
+  if (!slot || slot->devices->state_size == 0)
   {
     ERROR_LOG_FMT(CORE, "Rollback: no snapshot for frame {}", frame);
     return false;
@@ -450,7 +497,7 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
                 changed_blocks.push_back(block);
             },
             [&] {
-              std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
+              std::memcpy(memory.GetL1Cache(), slot->devices->l1_cache.data(), slot->devices->l1_cache.size());
             }))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
@@ -469,7 +516,7 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
       RestoreRam(memory.GetEXRAM(), slot->mem2, MEM2_VIRTUAL & PHYSICAL_MASK, &code,
                  &changed_blocks);
     }
-    std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
+    std::memcpy(memory.GetL1Cache(), slot->devices->l1_cache.data(), slot->devices->l1_cache.size());
   }
   CodeKept kept;
   if (code.KeepAll())
@@ -499,13 +546,19 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   bool ok;
   {
     SnapshotScope scope;
-    VideoCommon_SetSnapshotRedisplays(redisplay);
+    const bool network = !slot->imported_video.empty();
+    VideoCommon_SetSnapshotRedisplays(redisplay && !network);
+    VideoCommon_SetJoinCapture({}, network ? &slot->imported_video : nullptr);
     // A keyframe or machine image is a full state even in next-gen dual core.
     VideoCommon_SetStreamSnapshotSlot(slot->stream ? slot : nullptr);
+    const Common::ScopeGuard clear_video_flags([] {
+      VideoCommon_SetJoinCapture({}, nullptr);
+      VideoCommon_SetStreamSnapshotSlot(nullptr);
+      VideoCommon_SetSnapshotRedisplays(false);
+    });
     ok = State::LoadFromBufferForRollback(
-        system, std::span<u8>(slot->state.data(), slot->state_size));
-    VideoCommon_SetStreamSnapshotSlot(nullptr);
-    VideoCommon_SetSnapshotRedisplays(false);
+        system, std::span<u8>(slot->devices->state.data(), slot->devices->state_size),
+        network ? &slot->devices->layout : nullptr);
   }
   if (!ok)
   {
@@ -545,7 +598,7 @@ bool SnapshotRing::Capture(Core::System& system, MachineImage* image, bool stop_
   std::size_t state_size;
   {
     SnapshotScope scope;
-    state_size = State::SaveToBufferForRollback(system, state);
+    state_size = State::SaveToBufferForRollback(system, state, &image->layout);
   }
   if (state_size == 0)
     return false;
@@ -575,6 +628,8 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
     ERROR_LOG_FMT(CORE, "Rollback: a keyframe for frame {} doesn't fit this machine", frame);
     return false;
   }
+  if (image.network && (!image.prepared || image.video.empty() || !Orca::SessionActive()))
+    return false;
   Slot* slot = Find(frame);
   if (!slot)
   {
@@ -583,16 +638,22 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
   }
   // Store as a full-copy slot (cow_id 0), so LoadSlot restores mem1/mem2 directly.
   Forget(slot);
-  slot->state.reset(image.state.size());
-  std::memcpy(slot->state.data(), image.state.data(), image.state.size());
-  slot->state_size = image.state.size();
+  slot->devices->state.reset(image.state.size());
+  std::memcpy(slot->devices->state.data(), image.state.data(), image.state.size());
+  slot->devices->state_size = image.state.size();
   slot->mem1 = std::move(image.mem1);
   slot->mem2 = std::move(image.mem2);
-  slot->l1_cache = std::move(image.l1_cache);
+  slot->devices->l1_cache = std::move(image.l1_cache);
   slot->frame = frame;
   slot->nand_journal_mark = 0;
-  // Capture writes a full state.
-  slot->stream = false;
+  slot->stream = image.network;
+  if (image.network)
+  {
+    if (image.video.empty())
+      return false;
+    slot->imported_video = std::move(image.video);
+    slot->devices->layout = std::move(image.layout);
+  }
   slot->jit_generation = 0;  // not this machine's own past: never keep code on its first load
   // A joining machine has nothing on screen yet, so show the keyframe's frame.
   return LoadSlot(system, frame, true);
@@ -601,7 +662,7 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
 std::optional<u64> SnapshotRing::RamChecksum(s64 frame, std::vector<u16>* blocks) const
 {
   const Slot* slot = Find(frame);
-  if (!slot || slot->state_size == 0)
+  if (!slot || slot->devices->state_size == 0)
     return std::nullopt;
   // Copy-on-write snapshots keep no full copy: rebuild RAM from live RAM plus the undo logs.
   if (slot->cow_id != 0)
@@ -629,7 +690,7 @@ std::optional<u64> SnapshotRing::RamChecksumAsync(s64 frame, std::vector<u16>* b
     // Abandoned, or another frame's: start over for this one.
   }
   const Slot* slot = Find(frame);
-  if (!slot || slot->state_size == 0)
+  if (!slot || slot->devices->state_size == 0)
     return std::nullopt;
   if (slot->cow_id == 0 || !Cow::StartChecksum(slot->cow_id))
     return RamChecksum(frame, blocks);
@@ -641,7 +702,7 @@ std::optional<u64> SnapshotRing::RamChecksumAsync(s64 frame, std::vector<u16>* b
 std::span<const u8> SnapshotRing::LastState() const
 {
   const Slot& slot = m_slots[m_last];
-  return {slot.state.data(), slot.state_size};
+  return {slot.devices->state.data(), slot.devices->state_size};
 }
 
 std::optional<GCPadStatus> InputOverride(int port)

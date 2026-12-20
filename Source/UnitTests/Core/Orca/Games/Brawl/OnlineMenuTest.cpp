@@ -2219,6 +2219,26 @@ TEST(OrcaOnlineMenuDropIn, ReadsTheNameKeypadFromTheMenusTasks)
   EXPECT_EQ(m.writes, 0);
 }
 
+TEST(OrcaOnlineMenuFresh, LocalVersusExcludesOnlinePicksAndOtherSequences)
+{
+  for (const auto scene : {"scSelctCharacter", "scSelctStage", "scMelee", "scVsResult"})
+  {
+    FakeMemory m = Scene(scene, 0);
+    m.Write32(0x80900010, 0x80930000);
+    m.Write32(0x80930000, 0x80940000);
+    m.Write32(0x80930018, 0xCCCCCCCC);
+    m.Text(0x80940000, "sqTraining");
+    EXPECT_FALSE(FreshMove::Read(m).local_versus);
+    m.Text(0x80940000, "sqVsMelee");
+    EXPECT_TRUE(FreshMove::Read(m).local_versus);
+    for (u32 pick : {24u, 25u, 26u, 27u, 30u, 31u, 32u, 33u})
+    {
+      m.Write32(0x80930018, pick);
+      EXPECT_FALSE(FreshMove::Read(m).local_versus) << pick;
+    }
+  }
+}
+
 TEST(OrcaOnlineMenuFresh, ReadsTheBuiltMainMenuAndTheCharacterSelect)
 {
   using FreshMove::Read;

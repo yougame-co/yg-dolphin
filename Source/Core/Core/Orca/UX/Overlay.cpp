@@ -20,6 +20,8 @@
 
 #include "Common/HookableEvent.h"
 #include "Core/Core.h"
+#include "Core/Orca/Status.h"
+#include "Core/System.h"
 #include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/OrbCombo.h"
@@ -1480,17 +1482,9 @@ void RepresentDuringStall(int stalled_ms)
 
 void RepresentDuringJoinWait()
 {
-  static double s_last = 0;
-  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
-    return;
-  const double now = NowMs();
-  if (now - s_last < 250)
-    return;
-  s_last = now;
-  AsyncRequests::GetInstance()->PushEvent([] {
-    if (g_presenter)
-      g_presenter->RepresentWaiting();
-  });
+  if (g_presenter && HostVisible() && VideoCommon::Presenter::IsSurfaceVisible() &&
+      !Orca::Status::IsStopping() && Core::IsRunningOrStarting(Core::System::GetInstance()))
+    g_presenter->RepresentWaiting();
 }
 
 void InitOverlay()

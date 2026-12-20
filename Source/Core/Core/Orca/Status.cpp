@@ -18,6 +18,7 @@
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/BootMemory.h"
 #include "Core/Orca/Branding.h"
+#include "Core/Orca/Bridge.h"
 #include "Core/Orca/Bundle.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Music.h"
@@ -31,6 +32,7 @@ namespace
 {
 std::mutex s_mutex;
 std::string s_state;
+std::atomic<int> s_join_percent{-1};
 bool s_errored = false;
 std::atomic<bool> s_started{false};
 std::atomic<bool> s_online_withdrawn{false};
@@ -84,6 +86,16 @@ void Print(const std::string& line)
   std::fflush(out);
 }
 
+void PrintState(std::string_view state, bool repeat = true)
+{
+  if (state == "playing" || state == "left" || state == "left lobby" || state == "joining 0")
+    EndJoinProgress();
+  if (!repeat && s_state == state)
+    return;
+  s_state = state;
+  Print(fmt::format("orca state {}\n", state));
+}
+
 // One line per status: a sentence can't break the protocol.
 std::string OneLine(std::string_view text)
 {
@@ -102,10 +114,7 @@ void State(std::string_view state)
   if (!SessionActive())
     return;
   std::lock_guard lock(s_mutex);
-  if (s_state == state)
-    return;
-  s_state = state;
-  Print(fmt::format("orca state {}\n", state));
+  PrintState(state, false);
 }
 
 void Event(std::string_view state)
@@ -113,8 +122,41 @@ void Event(std::string_view state)
   if (!SessionActive())
     return;
   std::lock_guard lock(s_mutex);
-  s_state = state;
-  Print(fmt::format("orca state {}\n", state));
+  PrintState(state);
+}
+
+void PublishJoinProgress(int percent)
+{
+  s_join_percent.store(percent, std::memory_order_relaxed);
+}
+
+void EndJoinProgress()
+{
+  s_join_percent.store(-1, std::memory_order_relaxed);
+}
+
+void PumpJoinProgress(std::chrono::steady_clock::time_point now)
+{
+  // Only the window thread polls this timer. Don't take the output lock on every pass.
+  static std::optional<Bridge::Heartbeat> heartbeat;
+  if (s_join_percent.load(std::memory_order_relaxed) < 0)
+  {
+    heartbeat.reset();
+    return;
+  }
+  // The download just reported its last percentage. Start the next second at load.
+  if (!heartbeat)
+  {
+    heartbeat.emplace().Due(now);
+    return;
+  }
+  if (!heartbeat->Due(now) || !SessionActive())
+    return;
+  // Recheck under the same lock as State and Event. Never print after "playing" or "left".
+  std::lock_guard lock(s_mutex);
+  const int percent = s_join_percent.load(std::memory_order_relaxed);
+  if (percent >= 0 && !IsStopping())
+    PrintState(fmt::format("joining {}", percent));
 }
 
 void Menu(std::string_view event)
@@ -335,6 +377,7 @@ void Error(std::string_view code, std::string_view sentence)
   std::lock_guard lock(s_mutex);
   if (s_errored)
     return;
+  EndJoinProgress();
   s_errored = true;
   const std::string branded = OneLine(BrandWords(sentence));
   Print(fmt::format("orca error {} {}\n", code, branded));
@@ -378,12 +421,18 @@ void SetFirstFrameListener(void (*listener)())
 
 void Stopping()
 {
+  EndJoinProgress();
   s_stopping.store(true, std::memory_order_relaxed);
 }
 
 bool IsStopping()
 {
   return s_stopping.load(std::memory_order_relaxed);
+}
+
+void ClearStoppingForTests()
+{
+  s_stopping.store(false, std::memory_order_relaxed);
 }
 
 int Finish()
