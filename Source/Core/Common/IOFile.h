@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -20,10 +21,16 @@ enum class SeekOrigin
   End,
 };
 
+// How other opens of the file may share it while it's open. Windows only: elsewhere every open
+// is shared. Default (_tfopen_s) shares nothing once the file is opened for writing.
 enum class SharedAccess
 {
   Default,
+  // Others may read it.
   Read,
+  // Others may read and write it (another process appending to the same file). A reader of a file
+  // that something else has open for writing needs this too: its own sharing must allow the write.
+  ReadWrite,
 };
 
 // simple wrapper for cstdlib file functions to
@@ -106,6 +113,9 @@ public:
   bool Seek(s64 offset, SeekOrigin origin);
   u64 Tell() const;
   u64 GetSize() const;
+  // Queries the current opened regular file without seeking or flushing buffered writes.
+  // Unlike GetSize(), unflushed writes are not included. Closed/nonregular files and errors fail.
+  std::optional<u64> GetSizeOnDisk() const;
   bool Resize(u64 size);
   bool Flush();
 
