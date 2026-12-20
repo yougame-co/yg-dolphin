@@ -16,6 +16,9 @@
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Movie.h"
 #include "Core/System.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoUi.h"
+#endif
 
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/AbstractPipeline.h"
@@ -61,6 +64,10 @@ bool OnScreenUI::Initialize(u32 width, u32 height, float scale)
 
   // Don't create an ini file. TODO: Do we want this in the future?
   ImGui::GetIO().IniFilename = nullptr;
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the Brawl Online core's UI hooks and its text boxes' clipboard.
+  Orca::BoMode::InstallUiHooks();
+#endif
   SetScale(scale);
 
   PortableVertexDeclaration vdecl = {};
@@ -79,21 +86,27 @@ bool OnScreenUI::Initialize(u32 width, u32 height, float scale)
   ImGuiIO& io = ImGui::GetIO();
   m_imgui_textures.clear();
 
-  // User supplied font
-  std::string file = File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf";
-
-  bool font_exists = File::Exists(file);
-  if (!font_exists)
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the core's fonts (the same OSD font first, then its chat font).
+  if (!Orca::BoMode::AddUiFonts(io.Fonts, File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf"))
+#endif
   {
-    // Default supplied font
-    file = File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP + "OSD_Font.ttf";
-    font_exists = File::Exists(file);
-  }
+    // User supplied font
+    std::string file = File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf";
 
-  if (font_exists)
-  {
-    io.Fonts->Clear();
-    io.Fonts->AddFontFromFileTTF(file.c_str());
+    bool font_exists = File::Exists(file);
+    if (!font_exists)
+    {
+      // Default supplied font
+      file = File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP + "OSD_Font.ttf";
+      font_exists = File::Exists(file);
+    }
+
+    if (font_exists)
+    {
+      io.Fonts->Clear();
+      io.Fonts->AddFontFromFileTTF(file.c_str());
+    }
   }
 
   // Setup new font management behavior
@@ -112,6 +125,9 @@ bool OnScreenUI::Initialize(u32 width, u32 height, float scale)
 OnScreenUI::~OnScreenUI()
 {
   std::unique_lock<std::mutex> imgui_lock(m_imgui_mutex);
+#ifdef ORCA_BRAWL_ONLINE
+  Orca::BoMode::ShutdownUi();
+#endif
 
   ImGui::EndFrame();
   ImPlot::DestroyContext();
@@ -322,6 +338,11 @@ void OnScreenUI::DrawDebugText()
   if (Config::Get(Config::NETPLAY_GOLF_MODE_OVERLAY) && g_netplay_golf_ui)
     g_netplay_golf_ui->Display();
 
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the core's input display, chat window and replay overlay.
+  Orca::BoMode::DrawUi(m_backbuffer_scale);
+#endif
+
   if (g_ActiveConfig.bOverlayProjStats)
     g_stats.DisplayProj();
 
@@ -420,7 +441,13 @@ void OnScreenUI::Finalize()
   auto& perf_metrics = Core::System::GetInstance().GetPerfMetrics();
   perf_metrics.DrawImGuiStats(m_backbuffer_scale);
   DrawDebugText();
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the messages under the folded chat bar when it takes the top-left corner.
+  OSD::DrawMessages(Orca::BoMode::MessagesTop());
+#else
   OSD::DrawMessages();
+#endif
+  OSD::DrawHostOverlay();
   DrawChallengesAndLeaderboards();
   ImGui::Render();
 
@@ -535,10 +562,16 @@ void OnScreenUI::SetScale(float backbuffer_scale)
   // ScaleAllSizes scales in-place, so calling it twice will double-apply the scale
   // Reset the style first so that the scale is applied to the base style, not an already-scaled one
   ImGuiStyle& style = ImGui::GetStyle();
-  style = {};
-  style.FontScaleMain = backbuffer_scale;
-  style.WindowRounding = 7.0f;
-  style.ScaleAllSizes(backbuffer_scale);
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the core's style.
+  if (!Orca::BoMode::SetUiStyle(style, backbuffer_scale))
+#endif
+  {
+    style = {};
+    style.FontScaleMain = backbuffer_scale;
+    style.WindowRounding = 7.0f;
+    style.ScaleAllSizes(backbuffer_scale);
+  }
 
   m_backbuffer_scale = backbuffer_scale;
 }
