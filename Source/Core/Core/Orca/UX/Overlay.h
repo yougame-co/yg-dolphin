@@ -221,8 +221,7 @@ private:
   bool m_off = false;
 };
 void RepresentDuringStall(int stalled_ms);
-// Called from a launch join's wait on the CPU thread, before the joiner's game shows: redraws the
-// window black with the joiner's status line, 4 times a second. No redraws while hidden.
+// Video thread. Recheck visibility and shutdown when the queued request actually runs.
 void RepresentDuringJoinWait();
 // The app hid or showed the game. No stall redraws while hidden.
 void SetHostVisible(bool visible);

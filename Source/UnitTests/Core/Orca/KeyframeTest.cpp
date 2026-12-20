@@ -37,6 +37,8 @@
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/SafeJson.h"
+#include "Common/ChunkFile.h"
+#include "Core/IOS/IOSC.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Session/YouGameRoom.h"
@@ -2306,4 +2308,372 @@ TEST(OrcaReplaySeekPoints, MenusSkipUntilTheFirstFight)
   EXPECT_FALSE(StillSkippingMenus(std::nullopt, 100, 100));
   EXPECT_TRUE(StillSkippingMenus(false, 100 + MENU_SKIP_MAX_FRAMES - 1, 100));
   EXPECT_FALSE(StillSkippingMenus(false, 100 + MENU_SKIP_MAX_FRAMES, 100));
+}
+
+namespace
+{
+std::vector<u8> PendingEvent(std::string_view name)
+{
+  std::vector<u8> data(32);
+  data[0] = 1;
+  data[28] = static_cast<u8>(name.size());
+  data.insert(data.end(), name.begin(), name.end());
+  return data;
+}
+
+// A tiny device fixture, including the real synthetic IOSC serializer. Keep
+// all sentinel bytes local to this test's disposable in-memory profile.
+Rollback::MachineImage JoinFixture()
+{
+  Rollback::MachineImage image;
+  image.layout.disc = "RSBE01/RSBE01-2-0";
+  image.nand = 123;
+  image.video = {1};
+  const auto add = [&](Common::JoinField field, const std::vector<u8>& bytes) {
+    image.layout.spans[image.layout.count++] = {
+        field, static_cast<u32>(image.state.size()), static_cast<u32>(bytes.size())};
+    image.state.insert(image.state.end(), bytes.begin(), bytes.end());
+  };
+  for (int i = 0; i < 30; ++i)
+    add(Common::JoinField::Selector, {static_cast<u8>(i)});
+  for (int i = 0; i < 11; ++i)
+    add(Common::JoinField::Local, {0});
+  for (int i = 0; i < 3; ++i)
+    add(Common::JoinField::Handles, {0});
+  add(Common::JoinField::Inactive, {0});
+  add(Common::JoinField::Events, PendingEvent("VICallback"));
+  add(Common::JoinField::Gather, {31, 0, 0, 0});
+  IOS::HLE::IOSC synthetic(IOS::HLE::IOSC::ConsoleType::Retail, false);
+  const size_t start = image.state.size();
+  image.state.resize(65536);
+  u8* ptr = image.state.data();
+  PointerWrap writer(&ptr, image.state.size(), PointerWrap::Mode::Write);
+  writer.TrackJoin(&image.layout);
+  auto prefix = image.state;
+  writer.DoArray(prefix.data(), static_cast<u32>(start));
+  synthetic.DoState(writer);
+  image.state.resize(writer.Position());
+  return image;
+}
+}
+
+TEST(OrcaKeyframe, JoinStateCountsBoundedBeforeResizeAndNestedWork)
+{
+  for (u32 count : {0xffffffffu, 0x40000001u, 1024u})
+  {
+    std::array<u8, 8> raw{};
+    std::memcpy(raw.data(), &count, 4);
+    const auto refuse = [&]<class T>(T& value) {
+      u8* ptr = raw.data();
+      PointerWrap p(&ptr, raw.size(), PointerWrap::Mode::Read);
+      p.NetworkRead();
+      p.Do(value);
+      EXPECT_FALSE(p.IsReadMode());
+      EXPECT_TRUE(value.empty());
+    };
+    std::vector<u64> words;
+    std::string name;
+    std::map<u32, std::vector<u8>> entries;
+    std::deque<u64> queue;
+    std::set<int> keys;
+    refuse(words);
+    refuse(name);
+    refuse(entries);
+    refuse(queue);
+    refuse(keys);
+  }
+  std::vector<u8> raw(5u << 20);
+  const u32 count = 2200000;
+  std::memcpy(raw.data(), &count, 4);
+  std::memcpy(raw.data() + 4 + count, &count, 4);
+  u8* ptr = raw.data();
+  PointerWrap p(&ptr, raw.size(), PointerWrap::Mode::Read);
+  p.NetworkRead();
+  std::vector<u8> a, b;
+  p.Do(a);
+  ASSERT_TRUE(p.IsReadMode());
+  p.Do(b);
+  EXPECT_FALSE(p.IsReadMode());
+  EXPECT_TRUE(b.empty());
+}
+
+TEST(OrcaKeyframe, JoinStateTopologyBeforeLoadAndNoDiscSwap)
+{
+  const auto origin = JoinFixture();
+  ASSERT_TRUE(origin.layout.synthetic);
+  auto candidate = origin;
+  candidate.network = true;
+  candidate.header = StateBuild() + candidate.layout.disc;
+  for (u32 i = 0; i < candidate.layout.count; ++i)
+  {
+    const auto& s = candidate.layout.spans[i];
+    if (s.field == Common::JoinField::Local)
+      std::fill_n(candidate.state.begin() + s.offset, s.size, 0);
+  }
+  auto valid = candidate;
+  ASSERT_TRUE(PrepareJoinState(valid, origin, origin));
+  EXPECT_EQ(valid.state, origin.state);
+  for (u32 i = 0; i < candidate.layout.count; ++i)
+  {
+    auto corrupt = candidate;
+    const auto& s = corrupt.layout.spans[i];
+    corrupt.state[s.offset] = 255;
+    EXPECT_FALSE(PrepareJoinState(corrupt, origin, origin)) << i;
+  }
+  auto other = origin;
+  other.layout.disc.back() = '1';
+  EXPECT_FALSE(PrepareJoinState(candidate, origin, other));
+  candidate.header += "/incompatible";
+  EXPECT_FALSE(PrepareJoinState(candidate, origin, origin));
+  bool present = true;
+  u8 absent = 0;
+  u8* ptr = &absent;
+  PointerWrap p(&ptr, 1, PointerWrap::Mode::Read);
+  p.NetworkRead();
+  p.DoSelector(present, true);
+  EXPECT_TRUE(present);
+  EXPECT_FALSE(p.IsReadMode());
+}
+
+TEST(OrcaKeyframe, JoinStatePendingEventsAndLengths)
+{
+  EXPECT_TRUE(ValidJoinEvents(PendingEvent("VICallback")));
+  for (auto name : {"ChangeEXIDevice", "ChangeSIDevice", "EjectDisc", "AutoChangeDisc",
+                    "InsertDisc", "FinishReadDVDThread", "GBPmGBAUpdate", "Unknown"})
+    EXPECT_FALSE(ValidJoinEvents(PendingEvent(name)));
+  auto bad = PendingEvent("VICallback");
+  bad[29] = 255;
+  EXPECT_FALSE(ValidJoinEvents(bad));
+  bad[29] = 0;
+  bad[1] = 1;
+  EXPECT_FALSE(ValidJoinEvents(bad));
+}
+
+TEST(OrcaKeyframe, JoinStateNandMutationAndHandleChangesInvalidate)
+{
+  auto origin = JoinFixture();
+  std::vector<NandEntry> entries{{"tmp/data", false, {1, 2}}};
+  origin.nand = OriginCommitment(entries, origin);
+  ASSERT_NE(origin.nand, 0u);
+  entries[0].data[0]++;
+  EXPECT_NE(OriginCommitment(entries, origin), origin.nand);
+  auto snap = std::make_shared<Rollback::DeviceSnapshot>();
+  snap->state_size = origin.state.size();
+  snap->state.reset(snap->state_size);
+  std::copy(origin.state.begin(), origin.state.end(), snap->state.data());
+  auto pinned = origin;
+  pinned.pin = snap;
+  EXPECT_TRUE(SameOrigin(pinned, origin));
+  ++pinned.layout.mutations;
+  EXPECT_FALSE(SameOrigin(pinned, origin));
+  --pinned.layout.mutations;
+  const auto handles = std::ranges::find(origin.layout.spans, Common::JoinField::Handles,
+                                         &Common::JoinSpan::field);
+  ASSERT_NE(handles, origin.layout.spans.end());
+  snap->state.data()[handles->offset]++;
+  EXPECT_FALSE(SameOrigin(pinned, origin));
+}
+
+TEST(OrcaKeyframe, JoinStateSlowPutAndGetStopAtOneDeadlineIncludingTickets)
+{
+  using namespace std::chrono_literals;
+  for (bool upload : {false, true})
+  {
+    auto now = StateTransfer::Clock::time_point{};
+    bool valid = true;
+    unsigned requests = 0;
+    auto store = MakeHttpKeyframeStore([&](bool, std::string*, std::string*, std::string*) {
+      ++requests;
+      now += 4s;
+      return true;
+    });
+    const auto info = Sealed(600);
+    std::string error;
+    {
+      StateTransfer budget(now, [&] { return valid; }, [&] { return now; });
+      EXPECT_EQ(StateTransfer::RemainingMs(), 4000);
+      if (upload)
+        EXPECT_FALSE(store->Put(info, std::vector<u8>(info.size), &error));
+      else
+        EXPECT_FALSE(store->Get(info, [](u64, u64) { return true; }, &error));
+      EXPECT_EQ(requests, 1u);
+      EXPECT_TRUE(StateTransfer::Stop());
+    }
+    EXPECT_FALSE(StateTransfer::Stop());
+    StateTransfer next(now, [&] { return valid; }, [&] { return now; });
+    now += 3999ms;
+    EXPECT_EQ(StateTransfer::RemainingMs(), 1);
+    valid = false;
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateRetryOnlyOnceWhileUnseatedAndRoomAlive)
+{
+  EXPECT_TRUE(RetryJoin(true, false, false));
+  EXPECT_FALSE(RetryJoin(true, false, true));
+  EXPECT_FALSE(RetryJoin(true, true, false));
+  EXPECT_FALSE(RetryJoin(false, false, false));
+  EXPECT_TRUE(PinAllowed(0.9, 1024));
+  EXPECT_FALSE(PinAllowed(1.0, 1024));
+  EXPECT_FALSE(PinAllowed(0.1, (8u << 20) + 1));
+}
+
+TEST(OrcaKeyframe, JoinStateBoundedDiagnostics)
+{
+  std::set<std::string_view> codes;
+  for (int i = 0; i <= static_cast<int>(JoinReason::Stale); ++i)
+  {
+    const auto code = JoinReasonName(static_cast<JoinReason>(i));
+    EXPECT_TRUE(codes.insert(code).second);
+    EXPECT_LE(code.size(), 16u);
+    EXPECT_EQ(code.find_first_not_of("abcdefghijklmnopqrstuvwxyz"), std::string_view::npos);
+  }
+  EXPECT_EQ(JoinReasonName(static_cast<JoinReason>(255)), "unknown");
+}
+
+TEST(OrcaReplayStream, JoinStateVerifiedBoundarySurvivesRecordWatchAndRepack)
+{
+  auto replay = Replay(180, 500);
+  replay.VerifiedJoin(600, 12345);
+  auto bytes = PackReplayStream(StreamInfo(), replay, replay.checksums);
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    ReplayStreamReader reader;
+    std::string error;
+    ASSERT_TRUE(reader.Feed(bytes.data(), bytes.size(), &error)) << error;
+    ASSERT_TRUE(reader.Complete());
+    ASSERT_EQ(reader.Checksums().size(), 1u);
+    EXPECT_EQ(reader.Checksums().at(600), 12345u);
+    EXPECT_EQ(reader.UnverifiedBefore(), 600);
+    bytes = PackReplayStream(*reader.Info(), reader.Archive(), reader.Checksums());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateStrictSingleFrameAndLocalVersion)
+{
+  ASSERT_FALSE(StateBuild().empty());
+  auto image = JoinFixture();
+  image.mem1.resize(32u << 20);
+  image.mem2.resize(64u << 20);
+  image.l1_cache.resize(256u << 10);
+  image.mem2.back() = 42;
+  const auto& identity = image.layout.spans[image.layout.count - 1];
+  const std::string sentinel = "synthetic-disposable-private-identity";
+  ASSERT_GE(identity.size, sentinel.size());
+  std::copy(sentinel.begin(), sentinel.end(), image.state.begin() + identity.offset);
+  const auto buffer = std::ranges::find(image.layout.spans, Common::JoinField::Inactive,
+                                        &Common::JoinSpan::field);
+  ASSERT_NE(buffer, image.layout.spans.end());
+  image.state[buffer->offset] = 0xab;
+  image.layout.synthetic = false;
+  EXPECT_TRUE(PackJoinState(image).empty());
+  image.layout.synthetic = true;
+  auto packed = PackJoinState(image);
+  ASSERT_FALSE(packed.empty());
+  {
+    const auto result = UnpackJoinState(packed);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(std::search(result->state.begin(), result->state.end(), sentinel.begin(),
+                          sentinel.end()), result->state.end());
+    EXPECT_TRUE(std::all_of(result->state.begin() + identity.offset, result->state.end(),
+                            [](u8 b) { return b == 0; }));
+    EXPECT_EQ(result->state[buffer->offset], 0);
+    EXPECT_EQ(result->mem2.back(), 42);
+  }
+  image = {};
+  {
+    auto raw = Raw(packed);
+    raw[StateBuild().size() - 1] ^= 1;
+    EXPECT_FALSE(UnpackJoinState(Compressed(raw)));
+  }
+  {
+    auto two = packed;
+    two.insert(two.end(), packed.begin(), packed.end());
+    EXPECT_FALSE(UnpackJoinState(two));
+  }
+  packed.push_back(0);
+  EXPECT_FALSE(UnpackJoinState(packed));
+  packed.pop_back();
+  packed.pop_back();
+  EXPECT_FALSE(UnpackJoinState(packed));
+  packed.front() ^= 1;
+  EXPECT_FALSE(UnpackJoinState(packed));
+  EXPECT_FALSE(UnpackJoinState(std::vector<u8>(MAX_STATE_PACKED + 1)));
+  EXPECT_FALSE(UnpackJoinState(Compressed(std::vector<u8>(MAX_STATE_RAW + 1))));
+}
+
+TEST(OrcaKeyframe, JoinStateBadOfferLeavesFallbackReplay)
+{
+  std::vector<u8> replay;
+  auto info = Sealed(360, &replay);
+  info.inline_blob = replay;
+  auto state = std::make_shared<KeyframeInfo>(Sealed(300));
+  state->attempt = std::string(48, 'a');
+  info.checkpoint = state;
+  auto msg = KeyframeOfferToJson(info);
+  auto offer = OverTheWire(msg);
+  ASSERT_TRUE(offer && offer->checkpoint);
+  EXPECT_EQ(offer->checkpoint->id, state->id);
+  for (const bool version : {false, true})
+  {
+    msg = KeyframeOfferToJson(info);
+    if (version)
+      msg["sv"] = picojson::value("another-build");
+    else
+      msg["sn"] = picojson::value(static_cast<double>(MAX_STATE_WIRE + 1));
+    offer = OverTheWire(msg);
+    ASSERT_TRUE(offer);
+    EXPECT_FALSE(offer->checkpoint);
+    ReplayArchive history;
+    std::string error;
+    int frame = 0;
+    ASSERT_TRUE(OpenKeyframe(*offer, offer->inline_blob, &frame, &history, &error));
+    EXPECT_EQ(frame, 360);
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateSlowTransferAbortsWithoutCancellingReplayStore)
+{
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  using namespace std::chrono_literals;
+  auto now = StateTransfer::Clock::time_point{};
+  auto store = MakeHttpKeyframeStore([&](bool, std::string* t, std::string* url, std::string*) {
+    *url = std::string(server) + "/api/orca/keyframes/state-transfer";
+    *t = "good";
+    return true;
+  });
+  std::vector<u8> payload(2u << 20, 17);
+  const auto hash = KeyframeHash(payload);
+  KeyframeInfo info{600, "replay-600-" + hash.substr(0, 8), payload.size(), hash, ""};
+  std::string error;
+  {
+    // Each successive curl progress callback spends another half second.
+    StateTransfer slow(now, [] { return true; }, [&] {
+      now += 500ms;
+      return now;
+    });
+    EXPECT_FALSE(store->Put(info, payload, &error));
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+  // A partial upload can leave a partial file in the intentionally simple
+  // fixture. Use a second id for an independent successful transfer.
+  info.id.replace(7, 3, "660");
+  info.frame = 660;
+  ASSERT_TRUE(store->Put(info, payload, &error)) << error;
+  {
+    StateTransfer slow(now, [] { return true; }, [&] { return now; });
+    EXPECT_FALSE(store->Get(info, [&](u64, u64) {
+      now += 4s;
+      return !StateTransfer::Stop();
+    }, &error));
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+  const auto fallback = store->Get(info, [](u64, u64) { return true; }, &error);
+  ASSERT_TRUE(fallback);
+  EXPECT_EQ(*fallback, payload);
+  store->Delete(info.id);
+  store->Delete("replay-600-" + hash.substr(0, 8));
 }

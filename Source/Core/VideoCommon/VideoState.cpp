@@ -13,6 +13,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/System.h"
 #include "VideoCommon/AbstractGfx.h"
+#include "VideoCommon/AsyncRequests.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/BPStructs.h"
 #include "VideoCommon/BoundingBox.h"
@@ -58,10 +59,18 @@ constexpr std::size_t MAX_STREAM_CAPTURES = 64;
 struct StreamCapture
 {
   u64 id = 0;
-  std::vector<u8> data;
+  std::shared_ptr<std::vector<u8>> data;
   std::size_t size = 0;
 };
 static std::unordered_map<const void*, StreamCapture> s_captures;
+static std::shared_ptr<VideoPin> s_pin;
+static std::vector<u8>* s_import;
+
+void VideoCommon_SetJoinCapture(std::shared_ptr<VideoPin> pin, std::vector<u8>* restore)
+{
+  s_pin = std::move(pin);
+  s_import = restore;
+}
 
 // Video thread, while a capture or restore runs: it is a rollback snapshot, and whether its load
 // redisplays the last frame.
@@ -242,27 +251,34 @@ static void DoVideoThreadState(PointerWrap& p)
     g_gfx->Flush();
 }
 
-static void CaptureVideoThreadState(const void* slot, u64 id)
+static void CaptureVideoThreadState(const void* slot, u64 id, const std::shared_ptr<VideoPin>& pin)
 {
   if (s_captures.size() >= MAX_STREAM_CAPTURES && !s_captures.contains(slot))
     s_captures.clear();
   StreamCapture& capture = s_captures[slot];
   capture.id = 0;
+  if (!capture.data || capture.data.use_count() > 1)
+    capture.data = std::make_shared<std::vector<u8>>();
   s_stream_state = {.active = true};
   // A first capture (or one that grew) measures, then writes again.
   for (int attempt = 0; attempt < 2; ++attempt)
   {
-    u8* ptr = capture.data.data();
-    PointerWrap p(&ptr, capture.data.size(), PointerWrap::Mode::Write);
+    u8* ptr = capture.data->data();
+    PointerWrap p(&ptr, capture.data->size(), PointerWrap::Mode::Write);
     DoVideoThreadState(p);
-    const std::size_t size = p.GetOffsetFromPreviousPosition(capture.data.data());
+    const std::size_t size = p.GetOffsetFromPreviousPosition(capture.data->data());
     if (p.IsWriteMode())
     {
       capture.size = size;
       capture.id = id;
+      if (pin && size && size <= (8u << 20))
+      {
+        capture.data->resize(size);
+        pin->Store(capture.data);
+      }
       break;
     }
-    capture.data.resize(size);
+    capture.data->resize(size);
   }
   s_stream_state = {};
   if (capture.id != id)
@@ -310,7 +326,7 @@ static void RestoreVideoThreadState(const void* slot, u64 id, bool redisplays)
   }
   StreamCapture& capture = it->second;
   s_stream_state = {.active = true, .redisplays = redisplays};
-  u8* ptr = capture.data.data();
+  u8* ptr = capture.data->data();
   PointerWrap p(&ptr, capture.size, PointerWrap::Mode::Read);
   DoVideoThreadState(p);
   s_stream_state = {};
@@ -352,12 +368,33 @@ static void DoStreamSnapshot(PointerWrap& p)
     const u64 id = it != s_slot_capture.end() ? it->second : 0;
     const bool redisplays = VideoCommon_LoadRedisplays();
     const bool skip = s_skip_render_requested;
-    fifo.QueueAtStreamPosition([slot, id, redisplays, skip, cp_state = g_preprocess_cp_state] {
-      RestoreVideoThreadState(slot, id, redisplays);
-      MatchPreprocessCPState(cp_state, "load");
-      s_skip_render.store(skip, std::memory_order_relaxed);
-      s_drain_skip.store(false, std::memory_order_relaxed);
-    });
+    if (s_import)
+    {
+      // The joining GPU was drained above. Validate and apply synchronously
+      // while it is idle, before allowing any guest commands to run.
+      bool ok = false;
+      AsyncRequests::GetInstance()->PushBlockingEvent([&] {
+        s_stream_state = {.active = true};
+        u8* ptr = s_import->data();
+        PointerWrap reader(&ptr, s_import->size(), PointerWrap::Mode::Read);
+        reader.NetworkRead();
+        DoVideoThreadState(reader);
+        ok = reader.Complete();
+        s_stream_state = {};
+        s_drain_skip.store(false, std::memory_order_relaxed);
+      });
+      if (!ok)
+        return p.SetMeasureMode();
+    }
+    else
+    {
+      fifo.QueueAtStreamPosition([slot, id, redisplays, skip, cp_state = g_preprocess_cp_state] {
+        RestoreVideoThreadState(slot, id, redisplays);
+        MatchPreprocessCPState(cp_state, "load");
+        s_skip_render.store(skip, std::memory_order_relaxed);
+        s_drain_skip.store(false, std::memory_order_relaxed);
+      });
+    }
   }
   else if (loading)
   {
@@ -380,9 +417,9 @@ static void DoStreamSnapshot(PointerWrap& p)
     if (s_slot_capture.size() >= MAX_STREAM_CAPTURES && !s_slot_capture.contains(slot))
       s_slot_capture.clear();
     s_slot_capture[slot] = id;
-    fifo.QueueAtStreamPosition([slot, id, cp_state = g_preprocess_cp_state] {
+    fifo.QueueAtStreamPosition([slot, id, pin = s_pin, cp_state = g_preprocess_cp_state] {
       MatchPreprocessCPState(cp_state, "save");
-      CaptureVideoThreadState(slot, id);
+      CaptureVideoThreadState(slot, id, pin);
     });
   }
 }

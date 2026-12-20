@@ -211,7 +211,7 @@ void SerialInterfaceManager::DoState(PointerWrap& p)
 
     const std::unique_ptr<ISIDevice>& device = m_channel[i].device;
     SIDevices type = device->GetDeviceType();
-    p.Do(type);
+    p.DoSelector(type, type == SIDEVICE_GC_CONTROLLER || type == SIDEVICE_NONE);
 
     if (type != device->GetDeviceType())
     {
