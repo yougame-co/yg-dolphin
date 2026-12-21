@@ -9,6 +9,7 @@
 #include "Common/StringUtil.h"
 
 #include "Core/ConfigManager.h"
+#include "Core/Orca/BootPhase.h"
 
 #include "VideoBackends/D3D12/Common.h"
 #include "VideoBackends/D3D12/D3D12BoundingBox.h"
@@ -47,6 +48,7 @@ void VideoBackend::InitBackendInfo(const WindowSystemInfo& wsi)
 
 void VideoBackend::FillBackendInfo()
 {
+  const int adapter = D3DCommon::PickAdapter(g_Config.iAdapter);
   g_backend_info.api_type = APIType::D3D;
   g_backend_info.bUsesLowerLeftOrigin = false;
   g_backend_info.bSupportsExclusiveFullscreen = true;
@@ -80,7 +82,13 @@ void VideoBackend::FillBackendInfo()
   g_backend_info.bSupportsDepthReadback = true;
   g_backend_info.bSupportsPartialDepthCopies = false;
   g_backend_info.Adapters = D3DCommon::GetAdapterNames();
-  g_backend_info.AAModes = DXContext::GetAAModes(g_Config.iAdapter);
+  // Orca: name the adapter in use (Perf's info line would otherwise name adapter 0).
+  g_backend_info.AdapterName =
+      adapter >= 0 && adapter < static_cast<int>(g_backend_info.Adapters.size()) ?
+          g_backend_info.Adapters[adapter] :
+          std::string();
+  g_backend_info.DriverVersion = D3DCommon::GetAdapterDriverVersion(adapter);
+  g_backend_info.AAModes = DXContext::GetAAModes(adapter);
   g_backend_info.bSupportsShaderBinaries = true;
   g_backend_info.bSupportsPipelineCacheData = true;
   g_backend_info.bSupportsCoarseDerivatives = true;
@@ -106,11 +114,18 @@ void VideoBackend::FillBackendInfo()
 
 bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
 {
-  if (!DXContext::Create(g_Config.iAdapter, g_Config.bEnableValidationLayer))
+  // Orca: a hardware adapter picked over a software one can still fail to make a device (Remote
+  // Desktop, VMs): fall back to the configured one rather than fail the boot.
+  const int adapter = D3DCommon::PickAdapter(g_Config.iAdapter);
+  if (!DXContext::Create(adapter, g_Config.bEnableValidationLayer) &&
+      (adapter == g_Config.iAdapter ||
+       !DXContext::Create(g_Config.iAdapter, g_Config.bEnableValidationLayer)))
   {
     PanicAlertFmtT("Failed to create D3D12 context");
     return false;
   }
+
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoDevice);
 
   FillBackendInfo();
   UpdateActiveConfig();
@@ -131,6 +146,9 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
     ShutdownShared();
     return false;
   }
+
+  if (swap_chain)
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoSwapchain);
 
   // Create main wrapper instances.
   auto gfx = std::make_unique<DX12::Gfx>(std::move(swap_chain), wsi.render_surface_scale);
