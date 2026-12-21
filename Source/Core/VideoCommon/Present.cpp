@@ -3,18 +3,34 @@
 
 #include "VideoCommon/Present.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <optional>
+#include <utility>
+
 #include "Common/ChunkFile.h"
+#include "Common/PictureGap.h"
+#include "Core/BroadcastSink.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/VideoInterface.h"
 #include "Core/Host.h"
+#include "Core/Orca/FrameLog.h"
+#include "Core/Orca/GpuDiagnostics.h"
+#include "Core/Orca/Perf.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 
 #include "Present.h"
 #include "VideoCommon/AbstractGfx.h"
+#include "VideoCommon/BroadcastPresentation.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/OnScreenUI.h"
@@ -22,7 +38,13 @@
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
+#include "VideoCommon/VideoState.h"
 #include "VideoCommon/Widescreen.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoUi.h"
+#include "VideoCommon/BrawlOnlinePacing.h"
+#include "VideoCommon/Fifo.h"
+#endif
 
 std::unique_ptr<VideoCommon::Presenter> g_presenter;
 
@@ -129,8 +151,39 @@ bool Presenter::Initialize()
       return false;
 
     // Draw a blank frame (and complete OnScreenUI initialization)
-    g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+    const bool bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+    // Test only (ORCA_TEST_FRAMELOG): every present call, this blank one too.
+    if (Orca::FrameLog::On())
+      Orca::FrameLog::NotePresent(bound, false);
     g_gfx->PresentBackbuffer();
+  }
+  else if (const char* size = std::getenv("ORCA_TEST_PRESENT");
+           size && g_gfx->SupportsUtilityDrawing())
+  {
+    // Orca tests: a headless run presents into its own image, OSD included, so screenshots show
+    // what a window would. Sizes down to 1x1 are allowed to test very thin windows.
+    int width = 0, height = 0;
+    if (std::sscanf(size, "%dx%d", &width, &height) != 2 || width < 1 || height < 1 ||
+        width > 7680 || height > 4320)
+    {
+      PanicAlertFmt("ORCA_TEST_PRESENT must be WxH");
+      return false;
+    }
+    SetBackbuffer({static_cast<u32>(width), static_cast<u32>(height), 1.0f,
+                   AbstractTextureFormat::RGBA8});
+    m_test_target = g_gfx->CreateTexture(
+        TextureConfig(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+                      AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray),
+        "Orca test present");
+    m_test_framebuffer =
+        m_test_target ? g_gfx->CreateFramebuffer(m_test_target.get(), nullptr) : nullptr;
+    m_post_processor = std::make_unique<VideoCommon::PostProcessing>();
+    m_onscreen_ui = std::make_unique<OnScreenUI>();
+    if (!m_test_framebuffer || !m_post_processor->Initialize(m_backbuffer_format) ||
+        !m_onscreen_ui->Initialize(m_backbuffer_width, m_backbuffer_height, m_backbuffer_scale))
+    {
+      return false;
+    }
   }
 
   return true;
@@ -168,6 +221,7 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
 void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
                        TimePoint presentation_time)
 {
+  PresentPending(true);
   bool is_duplicate = FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
 
   PresentInfo present_info{
@@ -212,16 +266,36 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
 
   video_events.before_present_event.Trigger(present_info);
 
-  if (!is_duplicate || !g_ActiveConfig.bSkipPresentingDuplicateXFBs)
+  const bool window_requested = !is_duplicate || !g_ActiveConfig.bSkipPresentingDuplicateXFBs;
+  Present(&present_info, window_requested);
+  if (window_requested)
   {
-    Present(&present_info);
     ProcessFrameDumping(ticks);
 
     video_events.after_present_event.Trigger(present_info);
   }
 }
 
-void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height)
+void Presenter::PresentPending(bool now)
+{
+  // Drawing to the window and the last, precise part of the wait happen in Present.
+  constexpr std::chrono::milliseconds LEAD{3};
+  if (!m_pending_present || (!now && Clock::now() + LEAD < m_pending_present->time))
+    return;
+  // This may run between two draws of the next frame.
+  if (g_vertex_manager)
+    g_vertex_manager->Flush();
+  PendingPresent pending = std::move(*m_pending_present);
+  m_pending_present.reset();
+  m_pending_present_time = pending.time;
+  Present(&pending.info);
+  m_pending_present_time.reset();
+  ProcessFrameDumping(pending.ticks);
+  GetVideoEvents().after_present_event.Trigger(pending.info);
+}
+
+void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+                              bool redisplay)
 {
   if (m_immediate_swap_happened_this_field.exchange(true, std::memory_order_relaxed) &&
       Config::Get(Config::GFX_HACK_CAP_IMMEDIATE_XFB))
@@ -231,13 +305,56 @@ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_
 
   const u64 ticks = m_next_swap_estimated_ticks;
 
-  FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
+  // Orca: when the throttle schedules that field now. The estimate's own host time was taken at
+  // the field before it, and a rollback's re-run (whose fields run unthrottled) or a stall's pacing
+  // reset may have come since. Single core only: the CPU thread owns the throttle. Not for a
+  // redisplay: a loaded state's ticks belong to another timeline than the throttle's.
+  TimePoint due = m_next_swap_estimated_time;
+  if (!redisplay && Core::IsCPUThread())
+  {
+    auto& timing = Core::System::GetInstance().GetCoreTiming();
+#ifdef ORCA_BRAWL_ONLINE
+    if (!timing.InPacedSession())
+#endif
+      due = timing.GetTargetHostTime(static_cast<s64>(ticks));
+  }
 
+  // A pending present shows the XFB this replaces.
+  PresentPending(true);
+  FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
+  PresentImmediate(fb_width, fb_height, ticks, due, redisplay);
+}
+
+#ifdef ORCA_BRAWL_ONLINE
+void Presenter::ImmediateSwapEntry(RcTcacheEntry entry, const MathUtil::Rectangle<int>& rect,
+                                   u32 fb_width, u32 fb_height)
+{
+  if (m_immediate_swap_happened_this_field.exchange(true, std::memory_order_relaxed) &&
+      Config::Get(Config::GFX_HACK_CAP_IMMEDIATE_XFB))
+  {
+    return;
+  }
+  PresentPending(true);
+  ReleaseXFBContentLock();
+  m_xfb_entry = std::move(entry);
+  m_xfb_rect = rect;
+  ClearLastXfbId();
+  m_xfb_entry->AcquireContentLock();
+  // Orca publishes the completed token at the next FIFO stream action, after BPWritten.
+  // The picture is already separate from the EFB, so only the swap needs to wait for it.
+  PresentImmediate(fb_width, fb_height, m_next_swap_estimated_ticks, m_next_swap_estimated_time,
+                   false, Core::System::GetInstance().GetFifo().WaitsForSyncPoints());
+}
+#endif
+
+void Presenter::PresentImmediate(u32 fb_width, u32 fb_height, u64 ticks, TimePoint due,
+                                 bool redisplay, bool after_sync)
+{
   PresentInfo present_info{
       .frame_count = m_frame_count++,
       .present_count = m_present_count++,
       .emulated_timestamp = ticks,
-      .intended_present_time = m_next_swap_estimated_time,
+      .intended_present_time = due,
       .reason = PresentInfo::PresentReason::Immediate,
       .frame_buffer_width = fb_width,
       .frame_buffer_height = fb_height,
@@ -246,6 +363,14 @@ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_
   auto& video_events = GetVideoEvents();
 
   video_events.before_present_event.Trigger(present_info);
+
+  if (after_sync ||
+      (m_defers_presents.load(std::memory_order_relaxed) && !redisplay && !Core::IsCPUThread()))
+  {
+    const TimePoint time = GetUpdatedPresentationTime(due);
+    m_pending_present = PendingPresent{std::move(present_info), time, ticks};
+    return;
+  }
 
   Present(&present_info);
   ProcessFrameDumping(ticks);
@@ -261,6 +386,12 @@ void Presenter::SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time)
 
 void Presenter::ProcessFrameDumping(u64 ticks) const
 {
+  if (g_frame_dumper->IsFrameDumping() && m_xfb_entry && m_test_target)
+  {
+    g_frame_dumper->DumpCurrentFrame(m_test_target.get(), m_test_target->GetRect(),
+                                     m_test_target->GetRect(), ticks, m_frame_count);
+    return;
+  }
   if (g_frame_dumper->IsFrameDumping() && m_xfb_entry)
   {
     MathUtil::Rectangle<int> target_rect;
@@ -279,7 +410,13 @@ void Presenter::ProcessFrameDumping(u64 ticks) const
     case FrameDumpResolutionType::XFBAspectRatioCorrectedResolution:
     {
       target_rect = m_xfb_rect;
+#ifdef ORCA_BRAWL_ONLINE
+      // BO mode: Stretch to Window is a shape of the picture when the plugin draws for the
+      // window's.
+      const bool allow_stretch = Orca::BoMode::GameDrawsForWindow();
+#else
       const bool allow_stretch = false;
+#endif
       auto [float_width, float_height] =
           ScaleToDisplayAspectRatio(m_xfb_rect.GetWidth(), m_xfb_rect.GetHeight(), allow_stretch);
       const float draw_aspect_ratio = CalculateDrawAspectRatio(allow_stretch);
@@ -490,8 +627,11 @@ float Presenter::CalculateDrawAspectRatio(bool allow_stretch) const
   // If stretch is enabled, we prefer the aspect ratio of the window.
   if (aspect_mode == AspectMode::Stretch)
   {
+    // Orca: use the layout box (the window, unless an embed `view` sets another box).
     resulting_aspect_ratio =
-        (static_cast<float>(m_backbuffer_width) / static_cast<float>(m_backbuffer_height));
+        m_layout_box.w > 0 && m_layout_box.h > 0 ?
+            m_layout_box.w / m_layout_box.h :
+            (static_cast<float>(m_backbuffer_width) / static_cast<float>(m_backbuffer_height));
   }
   else
   {
@@ -592,6 +732,73 @@ void Presenter::ChangeSurface(void* new_surface_handle)
   std::lock_guard<std::mutex> lock(m_swap_mutex);
   m_new_surface_handle = new_surface_handle;
   m_surface_changed.Set();
+}
+
+static std::atomic<bool> s_surface_visible{true};
+
+void Presenter::SetSurfaceVisible(bool visible)
+{
+  s_surface_visible.store(visible, std::memory_order_relaxed);
+}
+
+bool Presenter::IsSurfaceVisible()
+{
+  return s_surface_visible.load(std::memory_order_relaxed);
+}
+
+static std::atomic<int> s_surface_refresh_rate{0};
+
+void Presenter::SetSurfaceRefreshRate(int hz)
+{
+  s_surface_refresh_rate.store(hz, std::memory_order_relaxed);
+}
+
+int Presenter::SurfaceRefreshRate()
+{
+  return s_surface_refresh_rate.load(std::memory_order_relaxed);
+}
+
+// Orca: the newest embed layout hint. The backbuffer catches up with a window resize a present or
+// two later; until then the presenter keeps using the previous hint (see ChooseLayout).
+static std::mutex s_layout_lock;
+static std::optional<LayoutHint> s_layout_latest;
+
+void Presenter::SetLayoutHint(std::optional<LayoutHint> hint)
+{
+  std::lock_guard lock(s_layout_lock);
+  s_layout_latest = hint;
+}
+
+// Orca tests: requested size as width << 32 | height, or 0 when none is pending.
+static std::atomic<u64> s_test_present_size{0};
+
+void Presenter::RequestTestPresentSize(int width, int height)
+{
+  width = std::clamp(width, 1, 7680);
+  height = std::clamp(height, 1, 4320);
+  s_test_present_size.store(static_cast<u64>(width) << 32 | static_cast<u32>(height),
+                            std::memory_order_relaxed);
+}
+
+void Presenter::ApplyTestPresentSize()
+{
+  const u64 size = s_test_present_size.exchange(0, std::memory_order_relaxed);
+  if (!size || !m_test_target)
+    return;
+  const u32 width = static_cast<u32>(size >> 32), height = static_cast<u32>(size);
+  if (width == m_test_target->GetWidth() && height == m_test_target->GetHeight())
+    return;
+  // Safe to replace: presents end with the EFB framebuffer bound, not this one.
+  auto target = g_gfx->CreateTexture(
+      TextureConfig(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+                    AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray),
+      "Orca test present");
+  auto framebuffer = target ? g_gfx->CreateFramebuffer(target.get(), nullptr) : nullptr;
+  if (!framebuffer)
+    return;
+  m_test_framebuffer = std::move(framebuffer);
+  m_test_target = std::move(target);
+  SetBackbuffer(static_cast<int>(width), static_cast<int>(height));
 }
 
 void Presenter::ResizeSurface()
@@ -707,12 +914,31 @@ std::tuple<float, float> Presenter::ApplyStandardAspectCrop(float width, float h
 
 void Presenter::UpdateDrawRectangle()
 {
+  // Orca: pick the box to lay the picture out in (the window, unless an embed `view` sets one; see
+  // PresentLayout.h). The code below fits the picture to this box as Dolphin fits it to the window.
+  {
+    std::optional<LayoutHint> latest;
+    {
+      std::lock_guard lock(s_layout_lock);
+      latest = s_layout_latest;
+    }
+    LayoutChoice layout =
+        ChooseLayout(latest, m_layout_applied, m_backbuffer_width, m_backbuffer_height);
+    m_layout_box = layout.box;
+    m_layout_applied = std::move(layout.hint);
+  }
   const float draw_aspect_ratio = CalculateDrawAspectRatio();
 
   // Update aspect ratio hack values
   // Won't take effect until next frame
   // Don't know if there is a better place for this code so there isn't a 1 frame delay
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: not while the plugin draws for the screen's shape itself, which the hack would widen a
+  // second time.
+  if (g_ActiveConfig.bWidescreenHack && !Orca::BoMode::GameDrawsForScreen())
+#else
   if (g_ActiveConfig.bWidescreenHack)
+#endif
   {
     const auto& vi = Core::System::GetInstance().GetVideoInterface();
     float source_aspect_ratio = vi.GetAspectRatio();
@@ -742,9 +968,9 @@ void Presenter::UpdateDrawRectangle()
     g_Config.fAspectRatioHackH = 1;
   }
 
-  // The rendering window size
-  const float win_width = static_cast<float>(m_backbuffer_width);
-  const float win_height = static_cast<float>(m_backbuffer_height);
+  // The rendering window size (Orca: the layout box)
+  const float win_width = m_layout_box.w;
+  const float win_height = m_layout_box.h;
   const float win_aspect_ratio = win_width / win_height;
 
   // FIXME: this breaks at very low widget sizes
@@ -809,10 +1035,8 @@ void Presenter::UpdateDrawRectangle()
     int_draw_height = rect.GetHeight();
   }
 
-  m_target_rectangle.left = static_cast<int>(std::round(win_width / 2.0 - int_draw_width / 2.0));
-  m_target_rectangle.top = static_cast<int>(std::round(win_height / 2.0 - int_draw_height / 2.0));
-  m_target_rectangle.right = m_target_rectangle.left + int_draw_width;
-  m_target_rectangle.bottom = m_target_rectangle.top + int_draw_height;
+  // Orca: centre in the box; it may run past the backbuffer, and Present() crops it.
+  m_target_rectangle = PlaceInBox(m_layout_box, int_draw_width, int_draw_height);
 }
 
 std::tuple<float, float> Presenter::ScaleToDisplayAspectRatio(const int width, const int height,
@@ -903,12 +1127,101 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
   }
 }
 
-void Presenter::Present(PresentInfo* present_info)
+void Presenter::RepresentLast()
 {
+  // Present() flushes any pending vertex batch, so only redraw when nothing is pending. Otherwise
+  // this host-timed redraw would change when emulated GPU work is submitted.
+  if (m_xfb_entry && g_vertex_manager->IsFlushed())
+  {
+    Present();
+    // Orca tests: a screenshot requested during a stall captures this redraw, overlay included.
+    // Never adds an extra frame to a real frame dump.
+    if (m_test_target && !Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES) &&
+        g_frame_dumper->IsFrameDumping())
+    {
+      ProcessFrameDumping(m_last_xfb_ticks);
+    }
+  }
+}
+
+void Presenter::RepresentWaiting()
+{
+  if (!m_onscreen_ui || !g_vertex_manager->IsFlushed())
+    return;
+  // Never the last frame: a launch joiner's own boot runs unseen.
+  RcTcacheEntry last = std::exchange(m_xfb_entry, nullptr);
+  Present();
+  m_xfb_entry = std::move(last);
+}
+
+// A picture is on the screen: for the frame-time statistics, and for the run's log of the times the
+// same one stayed too long (Common/PictureGap.h).
+static void NotePicture(const PresentInfo& info, bool headless = false)
+{
+  Orca::Perf::Presented(headless);
+#ifdef ORCA_GAP_TIMING
+  // What this run really uses, beside its gaps: settings given to it can be overridden on the way.
+  static std::once_flag s_settings;
+  std::call_once(s_settings, [headless] {
+    std::fprintf(stderr,
+                 "orca gap settings: backend=%s shaders=%d wait-for-shaders=%d compilers=%u/%u "
+                 "backend-threads=%d dual-core=%d headless=%d\n",
+                 Config::Get(Config::MAIN_GFX_BACKEND).c_str(),
+                 static_cast<int>(g_ActiveConfig.iShaderCompilationMode),
+                 g_ActiveConfig.bWaitForShadersBeforeStarting, g_ActiveConfig.GetShaderCompilerThreads(),
+                 g_ActiveConfig.GetShaderPrecompilerThreads(), g_ActiveConfig.bBackendMultithreading,
+                 Core::System::GetInstance().IsDualCoreMode(), headless);
+    std::fflush(stderr);
+  });
+  if (info.reason != PresentInfo::PresentReason::VideoInterfaceDuplicate)
+    Common::PictureGap::Presented();
+#endif
+}
+
+void Presenter::Present(PresentInfo* present_info, bool window_requested)
+{
+  // Pass timing (Rollback::Diag): presents on the CPU thread are its work; elsewhere the video
+  // thread's.
+  const Rollback::Diag::PassScope pass_time(Core::IsCPUThread() ?
+                                                Rollback::Diag::PassWork::CpuPresent :
+                                                Rollback::Diag::PassWork::VideoPresent);
+  // One atomic check when disabled, before any crop/aspect math or surface queries.
+  if (Broadcast::Active())
+  {
+    // Query the live surface size: a surface created at 0x0 must recover when it grows,
+    // even though BindBackbuffer has not yet updated the presenter's cached dimensions.
+    const auto surface = g_gfx->GetSurfaceInfo();
+    const auto output = ChooseBroadcastPresentation(true, m_xfb_entry != nullptr,
+                                                    IsSurfaceVisible(), surface.width,
+                                                    surface.height, window_requested);
+    if (output.capture)
+    {
+      // Capture and submit before acquiring a window image. A hidden/minimized window or a
+      // failed swapchain must never prevent offscreen readbacks from reaching their fences.
+      g_vertex_manager->Flush();
+      g_frame_dumper->BroadcastCurrentFrame(m_xfb_entry->texture.get(),
+                                           AdjustForCustomCrop(m_xfb_rect),
+                                           CalculateDrawAspectRatio(false));
+      g_gfx->Flush();
+    }
+    if (output.skip_window)
+      return;
+  }
+  else if (!window_requested)
+  {
+    return;
+  }
+#ifdef _WIN32
+  Orca::GpuDiagnostics::LogMemory();
+#endif
   m_present_count++;
 
-  if (g_gfx->IsHeadless() || (!m_onscreen_ui && !m_xfb_entry))
+  if ((g_gfx->IsHeadless() && !m_test_framebuffer) || (!m_onscreen_ui && !m_xfb_entry))
+  {
+    if (g_gfx->IsHeadless() && m_xfb_entry && present_info)
+      NotePicture(*present_info, true);
     return;
+  }
 
   if (!g_gfx->SupportsUtilityDrawing())
   {
@@ -917,7 +1230,12 @@ void Presenter::Present(PresentInfo* present_info)
     if (m_xfb_entry)
     {
       const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+      // Test only (ORCA_TEST_FRAMELOG): when the present call is made.
+      if (Orca::FrameLog::On())
+        Orca::FrameLog::NotePresent(true, present_info != nullptr);
       g_gfx->ShowImage(m_xfb_entry->texture.get(), rect);
+      if (present_info)
+        NotePicture(*present_info);
 
       // Update the window size based on the frame that was just rendered.
       // Due to depending on guest state, we need to call this every frame.
@@ -931,13 +1249,30 @@ void Presenter::Present(PresentInfo* present_info)
   // with the loader, and it has not been unmapped yet. Force a pipeline flush to avoid this.
   g_vertex_manager->Flush();
 
+  if (m_test_target)
+    ApplyTestPresentSize();
   UpdateDrawRectangle();
 
   g_gfx->BeginUtilityDrawing();
-  const bool backbuffer_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+  if (m_test_framebuffer)
+    g_gfx->SetAndClearFramebuffer(m_test_framebuffer.get(), {{0.0f, 0.0f, 0.0f, 1.0f}});
+  // Orca: time spent blocked on the graphics card (waiting for a back buffer, presenting) counts
+  // toward this machine's speed as its GPU share (Orca/Perf.h). In a session this is the CPU
+  // thread.
+  const bool time_gpu = Core::IsCPUThread();
+  auto gpu_start = Clock::now();
+  const bool backbuffer_bound = [this] {
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Swap);
+    return m_test_framebuffer || g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+  }();
+  if (time_gpu)
+    Orca::Perf::AddPresent(Clock::now() - gpu_start);
 
-  // Render the XFB to the screen.
-  if (backbuffer_bound && m_xfb_entry)
+  // Render the XFB to the screen (Orca: only if some of the picture is on it).
+  const bool draw_xfb = backbuffer_bound && m_xfb_entry &&
+                        PictureInBackbuffer(GetTargetRectangle(), m_backbuffer_width,
+                                            m_backbuffer_height);
+  if (draw_xfb)
   {
     // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
     MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
@@ -960,7 +1295,10 @@ void Presenter::Present(PresentInfo* present_info)
 
     if (present_info != nullptr)
     {
-      const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
+      const auto present_time =
+          m_pending_present_time ?
+              *m_pending_present_time :
+              GetUpdatedPresentationTime(present_info->intended_present_time);
 
       Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
 
@@ -969,7 +1307,33 @@ void Presenter::Present(PresentInfo* present_info)
       present_info->present_time_accuracy = PresentInfo::PresentTimeAccuracy::PresentInProgress;
     }
 
-    g_gfx->PresentBackbuffer();
+    if (!m_test_framebuffer)
+    {
+      // Test only (ORCA_TEST_FRAMELOG): when the present call is made.
+      if (Orca::FrameLog::On())
+      {
+        Orca::FrameLog::NotePresent(backbuffer_bound,
+                                    backbuffer_bound && m_xfb_entry && present_info);
+      }
+      gpu_start = Clock::now();
+      {
+        const Common::PictureGap::Scope gap(Common::PictureGap::Work::Swap);
+        g_gfx->PresentBackbuffer();
+      }
+      if (time_gpu)
+        Orca::Perf::AddPresent(Clock::now() - gpu_start);
+      if (backbuffer_bound && m_xfb_entry && present_info)
+        NotePicture(*present_info);
+    }
+    else
+    {
+      // Orca tests (ORCA_TEST_PRESENT): nothing is presented, so the frame's GPU work is submitted
+      // here instead. Metal otherwise keeps every frame's command buffers open and runs out of GPU
+      // memory after a few thousand frames ("Failed to allocate IOGPUDeviceShmem").
+      g_gfx->Flush();
+      if (draw_xfb && present_info)
+        NotePicture(*present_info, true);
+    }
   }
 
   if (m_xfb_entry)
@@ -988,6 +1352,10 @@ void Presenter::Present(PresentInfo* present_info)
 
 TimePoint Presenter::GetUpdatedPresentationTime(TimePoint intended_presentation_time)
 {
+#ifdef ORCA_BRAWL_ONLINE
+  if (Core::System::GetInstance().GetCoreTiming().InPacedSession())
+    return BrawlOnlinePacing::PresentationTime(intended_presentation_time);
+#endif
   const auto now = Clock::now();
   const auto arrival_offset = std::min(now - intended_presentation_time, DT{});
 
@@ -1001,6 +1369,18 @@ TimePoint Presenter::GetUpdatedPresentationTime(TimePoint intended_presentation_
       return now;
 
     return intended_presentation_time;
+  }
+
+  // Orca: Immediate XFB frames follow a quantile of recent arrivals instead (PresentPacing.h). The
+  // rule below moves half the way to any late frame at once, so with the copy early in the frame
+  // each rollback's re-run dragged the presents after it.
+  if (g_ActiveConfig.bImmediateXFB)
+  {
+    m_presentation_time_offset = std::chrono::duration_cast<DT>(m_present_pacer.Next(
+        std::chrono::duration_cast<PresentPacer::Duration>(now - intended_presentation_time)));
+    // A copy is never due more than a field or so ahead: never hold the CPU thread longer than two.
+    return std::min(intended_presentation_time + m_presentation_time_offset,
+                    now + std::chrono::milliseconds(34));
   }
 
   // Adjust slowly backward in time but quickly forward in time.
@@ -1040,6 +1420,24 @@ void Presenter::SetMousePress(u32 button_mask)
 
 void Presenter::DoState(PointerWrap& p)
 {
+  // Orca: a load that doesn't redisplay (a rollback's) shows nothing, so what was last presented
+  // and what is pending stay the host's. Restoring these would name the loaded frame's XFB while
+  // the screen still shows, or is about to show, the newer one: with an early rollback between a
+  // copy and its paced present, that present then reported the frame before it. The bytes are
+  // read all the same, so the format doesn't change, and none of this reaches emulation.
+  if (p.IsReadMode() && !VideoCommon_LoadRedisplays())
+  {
+    u64 frame_count = 0, last_xfb_ticks = 0;
+    u32 last_xfb_addr = 0, last_xfb_width = 0, last_xfb_stride = 0, last_xfb_height = 0;
+    p.Do(frame_count);
+    p.Do(last_xfb_ticks);
+    p.Do(last_xfb_addr);
+    p.Do(last_xfb_width);
+    p.Do(last_xfb_stride);
+    p.Do(last_xfb_height);
+    return;
+  }
+
   p.Do(m_frame_count);
   p.Do(m_last_xfb_ticks);
   p.Do(m_last_xfb_addr);
@@ -1047,8 +1445,9 @@ void Presenter::DoState(PointerWrap& p)
   p.Do(m_last_xfb_stride);
   p.Do(m_last_xfb_height);
 
-  // If we're loading and there is a last XFB, re-display it.
-  if (p.IsReadMode() && m_last_xfb_stride != 0)
+  // If we're loading and there is a last XFB, re-display it. (Orca: not on a rollback load; the
+  // re-run frames present the corrected frame themselves.)
+  if (p.IsReadMode() && m_last_xfb_stride != 0 && VideoCommon_LoadRedisplays())
   {
     // This technically counts as the end of the frame
     GetVideoEvents().after_frame_event.Trigger(Core::System::GetInstance());
@@ -1058,7 +1457,7 @@ void Presenter::DoState(PointerWrap& p)
 
     m_immediate_swap_happened_this_field.store(false, std::memory_order_relaxed);
 
-    ImmediateSwap(m_last_xfb_addr, m_last_xfb_width, m_last_xfb_stride, m_last_xfb_height);
+    ImmediateSwap(m_last_xfb_addr, m_last_xfb_width, m_last_xfb_stride, m_last_xfb_height, true);
   }
 }
 

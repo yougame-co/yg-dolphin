@@ -263,6 +263,27 @@ public:
   bool IsOptimizableGatherPipeWrite(u32 address) const;
 
   TranslateResult JitCache_TranslateAddress(u32 address);
+  // Orca (Core/Orca/JitWarm.cpp): where an instruction fetch from this effective address reads, when
+  // an instruction BAT maps it (or translation is off), found with no side effect; nullopt
+  // otherwise, where finding out would walk the page table and update the TLB.
+  std::optional<u32> InstructionBATTranslate(u32 address) const;
+
+  // A speculative BO compile must not fill the guest I-cache, update its replacement order,
+  // or walk page tables (including for branches followed or linked by the JIT). CPU thread only.
+  class JitWarmReads
+  {
+  public:
+    explicit JitWarmReads(MMU& mmu) : m_mmu(mmu) { m_mmu.m_warm_reads = this; }
+    ~JitWarmReads() { m_mmu.m_warm_reads = nullptr; }
+    JitWarmReads(const JitWarmReads&) = delete;
+    JitWarmReads& operator=(const JitWarmReads&) = delete;
+    bool Valid() const { return m_valid; }
+
+  private:
+    friend class MMU;
+    MMU& m_mmu;
+    bool m_valid = true;
+  };
 
   std::optional<u32> GetTranslatedAddress(u32 address);
 
@@ -354,6 +375,7 @@ private:
   Memory::MemoryManager& m_memory;
   PowerPC::PowerPCManager& m_power_pc;
   PowerPC::PowerPCState& m_ppc_state;
+  JitWarmReads* m_warm_reads = nullptr;
 
   // STATE_TO_SAVE
   std::vector<u8> m_page_table;
