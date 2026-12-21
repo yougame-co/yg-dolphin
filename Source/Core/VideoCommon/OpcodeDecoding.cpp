@@ -20,6 +20,9 @@
 #include "Core/HW/Memmap.h"
 #include "Core/System.h"
 #include "VideoCommon/BPMemory.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "VideoCommon/BrawlOnlinePacing.h"
+#endif
 #include "VideoCommon/CPMemory.h"
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/DataReader.h"
@@ -27,6 +30,7 @@
 #include "VideoCommon/Statistics.h"
 #include "VideoCommon/VertexLoaderBase.h"
 #include "VideoCommon/VertexLoaderManager.h"
+#include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
 
@@ -106,6 +110,8 @@ public:
 
     if constexpr (is_preprocess)
     {
+      if (m_track_reads)
+        m_track_reads->NotePreprocessedBP(command, value);
       LoadBPRegPreprocess(command, value, m_cycles);
     }
     else
@@ -129,9 +135,28 @@ public:
     // load vertices
     const u32 size = vertex_size * num_vertices;
 
-    const u32 bytes =
-        VertexLoaderManager::RunVertices<is_preprocess>(vat, primitive, num_vertices, vertex_data);
+    if constexpr (is_preprocess)
+    {
+      // GetVertexSize already refreshed this loader. Count only complete primitives, including
+      // those inside a copied display list. A partial one may straddle many gather chunks.
+      if (m_track_reads && num_vertices != 0)
+      {
+        const auto* loader = VertexLoaderManager::g_preprocess_vertex_loaders[vat];
+        m_track_reads->NotePreprocessedDraw(loader->m_num_indexed_reads != 0);
+      }
+    }
 
+    // Orca: on a skipped frame, load nothing; the size is already known.
+    const u32 bytes =
+        (!is_preprocess && VideoCommon_IsSkippingRender()) ?
+            size :
+            VertexLoaderManager::RunVertices<is_preprocess>(vat, primitive, num_vertices,
+                                                            vertex_data);
+
+#ifdef ORCA_BRAWL_ONLINE
+    if constexpr (!is_preprocess)
+      BrawlOnlinePacing::OnGuestDraw();
+#endif
     ASSERT(bytes == size);
 
     // 4 GPU ticks per vertex, 3 CPU ticks per GPU tick
@@ -252,15 +277,18 @@ public:
     return loader->m_vertex_size;
   }
 
+  Fifo::FifoManager* m_track_reads = nullptr;
   u32 m_cycles = 0;
   bool m_in_display_list = false;
 };
 
 template <bool is_preprocess>
-u8* RunFifo(DataReader src, u32* cycles)
+u8* RunFifo(DataReader src, u32* cycles, Fifo::FifoManager* track_reads)
 {
   using CallbackT = RunCallback<is_preprocess>;
   auto callback = CallbackT{};
+  if constexpr (is_preprocess)
+    callback.m_track_reads = track_reads;
   u32 size = Run(src.GetPointer(), static_cast<u32>(src.size()), callback);
 
   if (cycles != nullptr)
@@ -270,7 +298,7 @@ u8* RunFifo(DataReader src, u32* cycles)
   return src.GetPointer();
 }
 
-template u8* RunFifo<true>(DataReader src, u32* cycles);
-template u8* RunFifo<false>(DataReader src, u32* cycles);
+template u8* RunFifo<true>(DataReader src, u32* cycles, Fifo::FifoManager* track_reads);
+template u8* RunFifo<false>(DataReader src, u32* cycles, Fifo::FifoManager* track_reads);
 
 }  // namespace OpcodeDecoder

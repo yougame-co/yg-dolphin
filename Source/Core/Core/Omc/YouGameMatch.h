@@ -1,0 +1,175 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Finds an opponent through YouGame and hands the match over as a join code. Hosted pools use
+// the online library's stdio relay. Other copies use the app or the library when no app is running.
+// It knows nothing about how the match is played. Player 0's copy is asked for a join code
+// (CodeNeeded), the code reaches the other copy through the YouGame room, and both get Matched.
+//
+// The same protocol as the YouGame patches for Dolphin's Qt frontend (YouGameMatch there), so copies of
+// different builds meet. It has a thread of its own; every function here is for any thread.
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+#include "Core/Omc/Archive.h"
+#include "Core/Omc/YouGameLink.h"
+#include "omc/identity.h"
+
+struct yg_host;
+
+namespace Omc
+{
+struct HostedRoom;
+struct RoomSwitch;
+}
+
+namespace Omc::YouGame
+{
+struct MeshMatch;
+struct News
+{
+  enum class Kind
+  {
+    Status,      // text: what is going on
+    Failed,      // text: why there is no match; room: the friend's room it failed in, or empty
+    CodeNeeded,  // call SetJoinCode
+    Matched,     // text: the join code
+  };
+  Kind kind;
+  std::string text = {};
+  int player = 0;  // Matched: 0 made the code, 1 joins with it
+  // Matched: carries the packets. No match starts when it can't open.
+  YouGameLinkCalls link = {};
+  // Matched: signs the match's result for this player. Null: nobody's, and the match plays the same.
+  std::shared_ptr<const omc_identity> me = {};
+  // Matched: Find a match found it. One that never starts goes back into the same queue (Requeue).
+  bool queued = false;
+  // Matched: YouGame's room for the match, or empty. Names the match's record (Omc/Records.h).
+  std::string room = {};
+  // Matched: the matchmaker's replay-equivalence group for this match (the go's equiv tags, sorted and
+  // comma-joined, for omc_config.equiv), or empty: only equal fingerprints meet.
+  std::string equiv = {};
+  // A v4 handoff never opens a legacy join code.
+  std::shared_ptr<MeshMatch> mesh = {};
+  // Matched (1v1): this player's seat declaration, from the claims of the mpTicket the match was found
+  // with, for the replay archive (Archive::FromMpTicket). Null: the ticket has none.
+  std::optional<Archive::Declaration> declaration = {};
+};
+
+// The build's yougame-native.json, next to the program, declares the mode this copy searches with
+// ("unranked" in an omc-0 pool), or $OMC_POOL names that pool. Either arms the online menu,
+// closed at boot and opened by Escape or Z and Start (crossplay.28).
+// With Orca's bridge only an explicit valid OMC_POOL can opt in. A replay or local pack stays
+// offline.
+bool ArmedByBuild();
+// The native finder uses the app's broker over the overlay bridge. Orca must not queue
+// or run the drop-in session.
+bool HostedPool();
+bool CanSwitchRooms();
+// CPU thread at an idle boundary. Leave first, then wait for the guest and the old room to drain.
+void SwitchRoom(std::shared_ptr<RoomSwitch> request);
+// The queues a hosted pool's search asks for: casual (`ranked` false) where HostedPool; ranked
+// never yet, as every ticket asks for the pool's "unranked" mode. Orca's Online -> Ranked stays
+// local in such a pool (UX/MenuEvents.cpp), and the page's `embed queue ranked` finds no queue
+// there (UX/PagePick.h). Any thread.
+bool PoolSearches(bool ranked);
+// A search asked for (FindMatch, Requeue) that the finder hasn't reported on yet, or one it reports
+// searching or paired (as `orca state searching|matched` says in a hosted finder): a Find a match
+// would leave it. Any thread; false before Start.
+bool Searching();
+// The overlay asked to leave. Consumed on the game thread, including during a match.
+bool TakeOverlayLeave();
+// Once. Does nothing without the library, unless the YouGame app started this copy.
+// Tests can supply an in-process host in place of loading the native library.
+// An injected host can also simulate a mesh build with a synthetic card fingerprint.
+void Start(const yg_host* online_for_tests = nullptr, std::string_view mesh_test_fingerprint = {});
+// Queue a test action on the finder thread to order calls within a single tick.
+void PostForTests(void (*call)());
+void RepeatHelloForTests();
+void AdvanceRoomTimeForTests(std::chrono::steady_clock::duration elapsed);
+bool HasPendingMeshForTests();
+HostedRoom CommittedRoomForTests();
+int DiscardedRoomCallsForTests();
+// How many times Leave was called, a finder started or not.
+int LeaveCallsForTests();
+// The check named by the last "OMC1 room failed" line, or empty if none failed.
+std::string LastRoomFailureForTests();
+bool Started();
+bool StartedByApp();
+// Signed in to YouGame from this copy itself, with no app running.
+bool CanSignOut();
+// The player's YouGame name, or empty: not signed in, or not known yet.
+std::string PlayerName();
+// The signed-in standalone player used an account seat or a test guest eligible to record.
+bool CanRecord();
+// Hands the closed record's serialized bytes to the finder for hashing and notification.
+void RecordSaved(std::string name, std::shared_ptr<u8> bytes, size_t size);
+void SignOut();
+void FindMatch();
+// Empty: no match could be set up.
+void SetJoinCode(std::string code);
+// Leaves the search or the room. Nothing about it is news after this. `why` is logged.
+void Leave(std::string_view why);
+// A match Find a match found ended before its first checkpoint: back into the same queue, with what
+// the player sees left as it is. Nothing to do when the queue has already taken this search back.
+void Requeue();
+// A match in a friend's room (News::Failed's room) failed to start: join that room again.
+void RetryRoom(std::string room);
+// The other player left a match in the app's friend lobby, still open: after Leave(MATCH_OVER), this
+// copy takes a seat in that room again (a fresh ticket) and waits there for the next friend, whom the
+// room pairs it with, as for any join. The app needs to push nothing; its own join for the room, if
+// one comes, is the same room and changes nothing. No Status news: the lobby's panel stays.
+void WaitInRoom(std::string room);
+// The match's session connected: from now on it is a match, and never didnt-start.
+void Connected();
+// The match's signed result, for YouGame's public results log.
+void SendResult(std::span<const u8> receipt);
+// For a match YouGame didn't find (a join code, or another matchmaker's): asks for this player's seat
+// ahead, so it is there when the match opens. Does nothing without the app or the library.
+void PrepareSeat();
+// That seat, for one match: waits a few seconds at most from PrepareSeat for an answer on its way. Null:
+// none came, and the match signs with this computer's guest key.
+std::shared_ptr<const omc_identity> MatchSeat();
+std::vector<News> Take();
+// Tells the app a match is on (true, as it starts) or over (false, back at the select screens),
+// for the page's "Match live", the lobby's row and the replay follower (cap "match"). Any thread;
+// nothing without the app. Says each only once in a row.
+void SayMatch(bool on);
+// CPU thread, after the last send and before releasing the app's links.
+// `farewell`: the app quits after this (Live's AppQuit, after Leave). A room's leave still held for
+// its report goes now, and the flush also waits for the app's answers to every netSend and netClose
+// left, on any connection: an app that sees the process end first drops the rooms (a bare 1006).
+void FlushLeave(std::chrono::steady_clock::time_point deadline, bool farewell = false);
+// Validated matchVoid and match-off lines, including newlines, in that order.
+void SayVoid(std::string_view lines);
+// Any thread, after an attempt's void or receipt went to SayVoid or SendResult. Marks
+// `attempt` through the finder's queue, so the room close it holds follows that report.
+// `counted`: a receipt went to SendResult; false for a void (two in a row stop this seat's
+// offers in a hosted room).
+void Reported(std::shared_ptr<std::atomic<bool>> attempt, bool counted = false);
+// How long the finder holds a room for its attempt's report (normally 2 s).
+void SetReportWaitForTests(std::chrono::steady_clock::duration wait);
+// The card fingerprint (64 hex) the finder uses in place of reading the card; empty: the card's.
+void SetCardFingerprintForTests(std::string hex);
+// Leave(MATCH_OVER): the game is done with a match that ended. A join for the same lobby that came
+// in while it ended (its other player gone) is taken up then.
+inline constexpr std::string_view MATCH_OVER = "the match is over";
+// Leave (JoinPanel::AskLobby, WaitLobby): stops the game, and the app's page is the lobby again.
+void QuitToApp();
+// Once each time: the library said the match's link closed because the other copy went (peer_left),
+// after the match was handed over and connected (or a room YouGame didn't queue). Any thread.
+bool TakePeerLeft();
+// Once each time: the room ended the given match's room for good (4001, 4012, 4013); the words to
+// end that match with, or empty. Any thread.
+std::string TakeRoomClosed();
+}  // namespace Omc::YouGame
