@@ -3,6 +3,66 @@ if(DOLPHIN_CXX_FLAGS)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DOLPHIN_CXX_FLAGS}")
 endif()
 
+if(ORCA_BRAWL_ONLINE)
+  # Before the precompiled header: its headers have the core's API surface under this definition.
+  add_definitions(-DORCA_BRAWL_ONLINE)
+  option(ORCA_GAP_TIMING "Time work between pictures for BO diagnostics" OFF)
+  if(ORCA_GAP_TIMING)
+    add_compile_definitions(ORCA_GAP_TIMING)
+  endif()
+  # Orca's matchmaking in place of the core's, always (Core/Orca/BrawlOnline/CMakeLists.txt); and,
+  # with ORCA_BO_SERVERS=hers, the core's own backend for accounts, rooms, spectating and friends.
+  # hers-full: the core's own matchmaking and gameplay session too, so no ORCA_BO_YOUGAME.
+  if(ORCA_BO_SERVERS STREQUAL "hers-full")
+    add_definitions(-DORCA_BO_SERVERS_HERS -DORCA_BO_SERVERS_HERS_FULL
+                    -DBRAWL_ONLINE_APP_VERSION="${ORCA_BO_APP_VERSION}")
+  else()
+    add_definitions(-DORCA_BO_YOUGAME)
+    if(ORCA_BO_SERVERS STREQUAL "hers")
+      add_definitions(-DORCA_BO_SERVERS_HERS)
+    endif()
+  endif()
+  # VideoCommon/OnScreenDisplay.h forwards to the core's on-screen messages, included all over.
+  include_directories(${CMAKE_SOURCE_DIR}/Externals/BrawlOnlineCore/core/ui/include)
+  # Keep BO data in the app's Resources directory on macOS and beside other executables.
+  function(orca_bo_copy_resources target)
+    set(fonts
+      "${CMAKE_SOURCE_DIR}/Data/BrawlOnline/Resources/NotoSans-Regular.ttf"
+      "${CMAKE_SOURCE_DIR}/Data/BrawlOnline/Resources/NotoSansJP-Regular.ttf"
+      "${CMAKE_SOURCE_DIR}/Data/BrawlOnline/Resources/NotoSans_OFL.txt")
+    set(osd_font "${CMAKE_SOURCE_DIR}/Data/Sys/Resources/OSD_Font.ttf")
+    set(region_set
+      "${CMAKE_SOURCE_DIR}/Externals/BrawlOnlineCore/dolphin-side/Data/Sys/Rollback/gp-v29.json")
+
+    get_target_property(is_bundle ${target} MACOSX_BUNDLE)
+    if(APPLE AND is_bundle)
+      # The original OSD font already has a package location in Sys. Give BO its own copy.
+      set(bo_osd_font "${CMAKE_CURRENT_BINARY_DIR}/OSD_Font.ttf")
+      configure_file("${osd_font}" "${bo_osd_font}" COPYONLY)
+      target_sources(${target} PRIVATE ${fonts} "${bo_osd_font}")
+      set_source_files_properties(${fonts} "${bo_osd_font}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/BrawlOnline/Resources")
+      if(ORCA_BO_SERVERS STREQUAL "hers-full")
+        target_sources(${target} PRIVATE "${region_set}")
+        set_source_files_properties("${region_set}" PROPERTIES
+          MACOSX_PACKAGE_LOCATION "Resources/Sys/Rollback")
+      endif()
+      return()
+    endif()
+
+    set(dir "$<TARGET_FILE_DIR:${target}>/BrawlOnline/Resources")
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${dir}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${fonts} "${osd_font}" "${dir}")
+    if(ORCA_BO_SERVERS STREQUAL "hers-full")
+      set(rdir "$<TARGET_FILE_DIR:${target}>/Sys/Rollback")
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${rdir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${region_set}" "${rdir}")
+    endif()
+  endfunction()
+endif()
+
 if(CMAKE_SYSTEM_NAME MATCHES "Windows")
   add_definitions(-DNOMINMAX)
   add_definitions(-DUNICODE)
@@ -81,6 +141,10 @@ if(HAVE_ELF_AUX_INFO)
 endif()
 
 add_subdirectory(Core)
+if(ORCA_BRAWL_ONLINE)
+  # After Core: the core calls into its libraries (Core/Orca/BrawlOnline/CMakeLists.txt).
+  add_subdirectory(Core/Core/Orca/BrawlOnline ${CMAKE_BINARY_DIR}/orca-brawl-online)
+endif()
 if (ANDROID)
   add_subdirectory(Android/jni)
 endif()
