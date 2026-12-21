@@ -20,6 +20,8 @@
 
 #include "Common/HookableEvent.h"
 #include "Core/Core.h"
+#include "Core/Orca/Status.h"
+#include "Core/System.h"
 #include "Core/Orca/UX/BrawlOnlineSignIn.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/OrbCombo.h"
@@ -1026,30 +1028,26 @@ void DrawScene()
   Kit::BeginFrame();
   const double now = NowMs();
   const Scene s = Gather(now);
+  // Place the OSD from this frame's layout, including the first frame with a connection icon.
+  const int app_top =
+      OsdTopPixels(s_osd_top.load(std::memory_order_relaxed), ImGui::GetIO().DisplaySize.y);
   if (Kit::DemoMode() == 1)
   {
     DrawKitDemo();
-    return;
+    return OSD::DrawMessages(app_top);
   }
   // Load the chat font before any chat needs it.
   Yg::Warm();
   const YgOrb::Model::View yg = YgOrb::HostView(now);
-  // Dolphin's OSD messages are drawn top left before this. While the YouGame button shows they
-  // move below it, from the next frame. A button parked out of view leaves them at the top, unless
-  // the app's own overlay holds it (SetOsdTop). Set before any early return.
   const bool yg_shown = YgOrb::ButtonShown(yg);
-  const int app_top =
-      OsdTopPixels(s_osd_top.load(std::memory_order_relaxed), ImGui::GetIO().DisplaySize.y);
-  if (!yg_shown)
-    OSD::SetObscuredPixelsTop(app_top);
   if (s.Empty() && !yg.on && !yg.showing)
-    return;
+    return OSD::DrawMessages(app_top);
   ImVec2 pic, pic_size;
   PictureRect(&pic, &pic_size);
   const float unit = OverlayUnit(pic_size.y);
   // Nothing to draw on yet, or the window is too thin.
   if (unit <= 0 || !(pic_size.x >= 1))
-    return;
+    return OSD::DrawMessages(app_top);
   const PictureArea visible = VisiblePicture({pic.x, pic.y, pic_size.x, pic_size.y},
                                       ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
   const ImVec2 vis(visible.x, visible.y), vis_size(visible.w, visible.h);
@@ -1117,28 +1115,36 @@ void DrawScene()
     Kit::SetDots(dl, ImVec2(pic.x + pic_size.x / 2, pic.y + DOTS_Y * unit), unit, s.dots.games,
                  s.dots.current);
   }
-  // The YouGame button holds the top left with its pill along the top edge. Orca's corner then
-  // moves to the top right, and Project+'s queue bar ends short of it.
+  // Prefer the side with more space beside the actual button. Keep the usual right
+  // corner when the app parks its button. Never carry a width across a resize.
   const float margin = 2.5f * unit;
   const Kit::Box orb = YgOrb::ButtonBox(yg);
-  const bool yg_top = orb.max.x > orb.min.x;
-  // Grow at once but shrink only after 4 s, so changing digits don't cause jitter.
+  const float left = vis.x + margin;
+  const float right_edge = vis.x + vis_size.x - margin;
+  const bool corner_right = yg_shown ? right_edge - orb.max.x >= orb.min.x - left : yg.on;
+  const float corner_now = CornerWidth(f, unit);
   static float s_corner_w = 0;
   static double s_corner_at = 0;
-  const float corner_now = CornerWidth(f, unit);
-  if (corner_now >= s_corner_w || now - s_corner_at > 4000)
+  static ImVec2 s_previous_size{};
+  static float s_previous_unit = 0;
+  if (vis_size.x != s_previous_size.x || vis_size.y != s_previous_size.y ||
+      unit != s_previous_unit || corner_now >= s_corner_w || now - s_corner_at > 4000)
+  {
+    s_previous_size = vis_size;
+    s_previous_unit = unit;
     s_corner_w = corner_now;
-  if (corner_now >= s_corner_w)
     s_corner_at = now;
-  const bool corner_right = yg_top && s_corner_w > 0;
-  const float corner_x =
-      corner_right ? vis.x + vis_size.x - margin - s_corner_w : vis.x + margin;
+  }
+  const float corner_x = corner_right ? std::max(left, right_edge - s_corner_w) : left;
+  float corner_y = CornerTop(vis.y, margin, app_top, unit);
+  if (yg_shown && corner_x < orb.max.x && corner_x + corner_now > orb.min.x)
+    corner_y = std::max(corner_y, orb.max.y + unit);
   std::string guide;
   const Kit::Box centre =
       DrawTopCentre(dl, s, pic, pic_size, vis, vis_size, unit, now_s,
                     std::max(pic.y + (s.dots.on ? TOP_UNDER_DOTS : TOP_FIRST) * unit,
                              vis.y + TOP_FIRST * unit),
-                    &guide, corner_right ? corner_x - 1.0f * unit : pic.x + pic_size.x);
+                    &guide, corner_right && corner_now > 0 ? corner_x - unit : pic.x + pic_size.x);
   const bool pplus = Kit::CurrentLook() == Kit::Look::ProjectPlus;
   if (s.band_seconds >= 0)
   {
@@ -1177,12 +1183,10 @@ void DrawScene()
     Kit::Guide(dl, right, cy, unit, items, 1,
                std::max(right - vis.x - pic_size.x * 0.025f, 1.0f));
   }
-  const float left = vis.x + margin;
-  // Under the app's own top strip when it holds the top (osd-top), so the strip covers none of it.
-  float y = DrawCorner(dl, f, ImVec2(corner_x, CornerTop(vis.y, margin, app_top, unit)), unit);
-  // Without the button, Dolphin's messages start below the corner.
-  if (!yg_top && corner_now > 0)
-    OSD::SetObscuredPixelsTop(std::max(static_cast<int>(y), app_top));
+  float y = DrawCorner(dl, f, ImVec2(corner_x, corner_y), unit);
+  // The joining line can span the whole window. Reserve both corners even on the first
+  // online frame, when the old ImGui window size and the previous link state are stale.
+  int message_top = corner_now > 0 ? static_cast<int>(std::ceil(y)) : 0;
   if (!f.waiting.empty())
   {
     const float top = std::max(vis.y + vis_size.y * 0.18f, centre.max.y + 1.5f * unit);
@@ -1214,9 +1218,10 @@ void DrawScene()
     const Kit::Box pill =
         YgOrb::DrawPill(dl, yg, std::span<const YgOrb::PillRow>(rows.data(), n), now, pill_right);
     const float under = std::max(orb.max.y, pill.max.y > pill.min.y ? pill.max.y : 0.0f);
-    OSD::SetObscuredPixelsTop(std::max(static_cast<int>(under + 0.8f * unit), app_top));
+    message_top = std::max(message_top, static_cast<int>(std::ceil(under + 0.8f * unit)));
   }
-  else if (!f.toasts.empty() || !f.chats.empty())
+  OSD::DrawMessages(std::max(message_top, app_top));
+  if (!yg_shown && (!f.toasts.empty() || !f.chats.empty()))
   {
     y = std::max(y, OSD::MessagesBottom() + unit);
     const float wrap =
@@ -1480,17 +1485,9 @@ void RepresentDuringStall(int stalled_ms)
 
 void RepresentDuringJoinWait()
 {
-  static double s_last = 0;
-  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
-    return;
-  const double now = NowMs();
-  if (now - s_last < 250)
-    return;
-  s_last = now;
-  AsyncRequests::GetInstance()->PushEvent([] {
-    if (g_presenter)
-      g_presenter->RepresentWaiting();
-  });
+  if (g_presenter && HostVisible() && VideoCommon::Presenter::IsSurfaceVisible() &&
+      !Orca::Status::IsStopping() && Core::IsRunningOrStarting(Core::System::GetInstance()))
+    g_presenter->RepresentWaiting();
 }
 
 void InitOverlay()

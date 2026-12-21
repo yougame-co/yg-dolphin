@@ -420,8 +420,7 @@ void OnScreenUI::Finalize()
   auto& perf_metrics = Core::System::GetInstance().GetPerfMetrics();
   perf_metrics.DrawImGuiStats(m_backbuffer_scale);
   DrawDebugText();
-  OSD::DrawMessages();
-  OSD::DrawHostOverlay();
+  OSD::DrawMessagesAndHostOverlay();
   DrawChallengesAndLeaderboards();
   ImGui::Render();
 

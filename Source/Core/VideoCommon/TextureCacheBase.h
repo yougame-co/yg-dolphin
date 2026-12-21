@@ -131,6 +131,9 @@ struct TCacheEntry
   u32 memory_stride = 0;
   bool is_efb_copy = false;
   bool is_custom_tex = false;
+  u64 fighter_font_version = 0;  // Local only, also set on a pending tag's blank.
+  // Rebuilt plates have exactly the game's dimensions and level count.
+  bool UsesCustomLod() const { return is_custom_tex && !fighter_font_version; }
   bool may_have_overlapping_textures = true;
   // indicates that the mips in this texture are arbitrary content, aren't just downscaled
   bool has_arbitrary_mips = false;
@@ -289,6 +292,10 @@ public:
   void Cleanup(int _frameCount);
 
   void Invalidate();
+  // The CPU supplies immutable copies of messages for missing fighter textures.
+  void NoteSkippedPlate(u32 address);
+  void RefreshFighterTags(bool machine_image);
+  void ForgetBindings();
   void ReleaseToPool(TCacheEntry* entry);
 
   TCacheEntry* Load(u32 stage);
@@ -441,6 +448,16 @@ private:
   // m_bound_textures are actually active in the current draw
   // It's valid for textures to be in here after they've been invalidated
   std::array<RcTcacheEntry, 8> m_bound_textures{};
+
+  struct FighterTag
+  {
+    std::string name;
+    u64 key = 0;
+    bool operator==(const FighterTag&) const = default;
+  };
+  // Never share a map between threads. Updates travel with the commands they describe.
+  std::map<u32, FighterTag> m_cpu_tags;
+  std::map<u32, FighterTag> m_video_tags;
 
   TexPool m_texture_pool;
   u64 m_last_entry_id = 0;

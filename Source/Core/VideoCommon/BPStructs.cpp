@@ -836,6 +836,12 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
       system.GetFifo().NotePreprocessedSyncPoint();
     }
     break;
+  case BPMEM_EFB_ADDR:
+    // The CPU sees the destination before the video thread skips this copy. Only collect
+    // candidates here. Read the final message at the boundary before rendering resumes.
+    if (system.GetFifo().DualCoreNG() && VideoCommon_CPUSkipsRender())
+      g_texture_cache->NoteSkippedPlate(newval << 5);
+    break;
   case BPMEM_TRIGGER_EFB_COPY:
     if (UPE_Copy{.Hex = newval}.copy_to_xfb)
       system.GetFifo().NotePreprocessedXFBCopy();

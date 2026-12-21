@@ -19,6 +19,9 @@ typedef struct OrcaJuicePollResult
 } OrcaJuicePollResult;
 
 OrcaJuicePollResult OrcaJuicePollRun(int dropped, int fatal_error, int passes);
+#ifdef _WIN32
+int OrcaJuicePollRetire(void);
+#endif
 
 #ifdef __cplusplus
 }

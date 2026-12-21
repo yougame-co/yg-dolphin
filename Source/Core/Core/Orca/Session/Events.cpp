@@ -170,7 +170,7 @@ u64 Resyncs()
   return s_resyncs.load(std::memory_order_relaxed);
 }
 
-void NotifyStall(int stalled_ms)
+void NotifyStall(int stalled_ms, bool waiting_screen)
 {
   StallCallback callback;
   {
@@ -178,7 +178,7 @@ void NotifyStall(int stalled_ms)
     callback = s_stall;
   }
   if (callback)
-    callback(stalled_ms);
+    callback(stalled_ms, waiting_screen);
 }
 
 void NotifyBoundary(bool shown, double game_held_ms, int game_held_frames)

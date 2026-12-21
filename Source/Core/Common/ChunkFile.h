@@ -32,6 +32,7 @@
 #include "Common/EnumMap.h"
 #include "Common/Flag.h"
 #include "Common/Inline.h"
+#include "Common/JoinLayout.h"
 
 // Wrapper class
 class PointerWrap
@@ -49,11 +50,100 @@ private:
   u8** m_ptr_current;
   u8* m_ptr_end;
   Mode m_mode;
+  u8* m_start;
+  Common::JoinLayout* m_layout = nullptr;
+  u32 m_next_span = 0;
+  bool m_network = false;
+  size_t m_bytes = 32u << 20;
+  size_t m_elements = 4u << 20;
+
+  bool Charge(size_t count, size_t allocation, size_t minimum)
+  {
+    if (!m_network)
+      return true;
+    if (!IsReadMode() || count > m_elements || count > m_bytes / allocation ||
+        count > static_cast<size_t>(m_ptr_end - *m_ptr_current) / minimum)
+    {
+      SetMeasureMode();
+      return false;
+    }
+    m_elements -= count;
+    m_bytes -= count * allocation;
+    return true;
+  }
 
 public:
   PointerWrap(u8** ptr, size_t size, Mode mode)
-      : m_ptr_current(ptr), m_ptr_end(*ptr + size), m_mode(mode)
+      : m_ptr_current(ptr), m_ptr_end(*ptr + size), m_mode(mode), m_start(*ptr)
   {
+  }
+
+  void TrackJoin(Common::JoinLayout* layout) { m_layout = layout; }
+  void NetworkRead(Common::JoinLayout* layout = nullptr)
+  {
+    m_network = true;
+    m_layout = layout;
+  }
+  bool Network() const { return m_network; }
+  Common::JoinLayout* Layout() const { return m_layout; }
+  u32 Position() const { return static_cast<u32>(*m_ptr_current - m_start); }
+  bool Complete() const
+  {
+    return IsReadMode() && *m_ptr_current == m_ptr_end &&
+           (!m_layout || m_next_span == m_layout->count);
+  }
+  void RequireLocal(bool allowed)
+  {
+    if (!allowed && m_layout)
+      m_layout->safe = false;
+    if (!allowed && Network())
+      SetMeasureMode();
+  }
+  bool ExpectJoin(Common::JoinField field) const
+  {
+    return IsReadMode() && m_layout && m_next_span < m_layout->count &&
+           m_next_span < m_layout->spans.size() && m_layout->spans[m_next_span].field == field &&
+           m_layout->spans[m_next_span].offset == Position();
+  }
+  void SkipInactive()
+  {
+    if (!ExpectJoin(Common::JoinField::Inactive))
+      return SetMeasureMode();
+    const auto size = m_layout->spans[m_next_span++].size;
+    if (size > static_cast<size_t>(m_ptr_end - *m_ptr_current))
+      return SetMeasureMode();
+    *m_ptr_current += size;
+  }
+  void JoinRange(Common::JoinField field, u32 start)
+  {
+    if (!m_layout)
+      return;
+    const auto size = Position() - start;
+    if (Network())
+    {
+      if (m_next_span >= m_layout->count || m_next_span >= m_layout->spans.size())
+        return SetMeasureMode();
+      const auto& span = m_layout->spans[m_next_span++];
+      if (span.field != field || span.offset != start || span.size != size)
+        SetMeasureMode();
+    }
+    else if (IsWriteMode() && m_layout->count < m_layout->spans.size())
+      m_layout->spans[m_layout->count++] = {field, start, size};
+    else
+      m_layout->safe = false;
+  }
+  template <typename T>
+  void DoSelector(T& value, bool allowed)
+  {
+    if (!m_layout && !Network())
+      return Do(value);
+    const auto old = value;
+    const auto start = Position();
+    Do(value);
+    JoinRange(Common::JoinField::Selector, start);
+    RequireLocal(allowed && old == value);
+    if (Network())
+      value = old;  // never dispatch a peer-selected factory, even after failure
   }
 
   void SetMeasureMode() { m_mode = Mode::Measure; }
@@ -68,6 +158,8 @@ public:
   {
     u32 count = (u32)x.size();
     Do(count);
+    if (!Charge(count, sizeof(std::pair<K, V>) + 64, 1))
+      return;
 
     switch (m_mode)
     {
@@ -77,7 +169,9 @@ public:
         std::pair<K, V> pair;
         Do(pair.first);
         Do(pair.second);
-        x.insert(pair);
+        if (!IsReadMode())
+          return;
+        x.insert(std::move(pair));
       }
       break;
 
@@ -98,6 +192,8 @@ public:
   {
     u32 count = (u32)x.size();
     Do(count);
+    if (!Charge(count, sizeof(V) + 64, 1))
+      return;
 
     switch (m_mode)
     {
@@ -106,7 +202,9 @@ public:
       {
         V value = {};
         Do(value);
-        x.insert(value);
+        if (!IsReadMode())
+          return;
+        x.insert(std::move(value));
       }
       break;
 
@@ -206,7 +304,11 @@ public:
   void DoArray(T* x, u32 count)
   {
     for (u32 i = 0; i < count; ++i)
+    {
       Do(x[i]);
+      if (Network() && !IsReadMode())
+        return;
+    }
   }
 
   template <typename T, std::size_t N>
@@ -221,6 +323,11 @@ public:
   {
     Do(count);
     u8* current = *m_ptr_current;
+    if (Network() && (!IsReadMode() || count > static_cast<size_t>(m_ptr_end - current)))
+    {
+      SetMeasureMode();
+      return current;
+    }
     *m_ptr_current += count;
     if (!IsMeasureMode() && *m_ptr_current > m_ptr_end)
     {
@@ -327,6 +434,8 @@ public:
 
     if (IsReadMode() && cookie != arbitraryNumber)
     {
+      if (Network())
+        return SetMeasureMode();
       PanicAlertFmtT(
           "Error: After \"{0}\", found {1} ({2:#x}) instead of save marker {3} ({4:#x}). Aborting "
           "savestate load...",
@@ -336,14 +445,20 @@ public:
   }
 
   template <typename T, typename Functor>
-  void DoEachElement(T& container, Functor member)
+  void DoEachElement(T& container, Functor member, u32 limit = ~0u)
   {
     u32 size = static_cast<u32>(container.size());
     Do(size);
+    if ((Network() && size > limit) || !Charge(size, sizeof(typename T::value_type) + 48, 1))
+      return SetMeasureMode();
     container.resize(size);
 
     for (auto& elem : container)
+    {
       member(*this, elem);
+      if (Network() && !IsReadMode())
+        return;
+    }
   }
 
 private:
@@ -352,6 +467,9 @@ private:
   {
     u32 size = static_cast<u32>(container.size());
     Do(size);
+    using Element = typename T::value_type;
+    if (!Charge(size, sizeof(Element), std::is_trivially_copyable_v<Element> ? sizeof(Element) : 1))
+      return;
     container.resize(size);
 
     if (size > 0)
@@ -364,8 +482,10 @@ private:
     DoEachElement(x, [](PointerWrap& p, typename T::value_type& elem) { p.Do(elem); });
   }
 
-  DOLPHIN_FORCE_INLINE void DoVoid(void* data, u32 size)
+  DOLPHIN_FORCE_INLINE void DoVoid(void* data, size_t size)
   {
+    if (Network() && (!IsReadMode() || size > static_cast<size_t>(m_ptr_end - *m_ptr_current)))
+      return SetMeasureMode();
     if (!IsMeasureMode() && (*m_ptr_current + size) > m_ptr_end)
     {
       // trying to read/write past the end of the buffer, prevent this

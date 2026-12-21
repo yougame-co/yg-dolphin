@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "Common/Buffer.h"
+#include "Common/JoinLayout.h"
 #include "Common/CommonTypes.h"
 
 namespace Core
@@ -21,6 +22,9 @@ class System;
 
 namespace State
 {
+u32 SavestateVersion();
+std::string JoinFormat();
+
 // number of states
 static const u32 NUM_STATES = 10;
 
@@ -117,7 +121,9 @@ using AfterLoadCallbackFunc = std::function<void()>;
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback);
 // In-memory save and load for the rollback core (Core/Rollback): no files, no compression, no
 // OSD. Call inside a Rollback::SnapshotScope.
-std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer);
-bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer);
+std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                    Common::JoinLayout* layout = nullptr);
+bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer,
+                               Common::JoinLayout* layout = nullptr);
 
 }  // namespace State

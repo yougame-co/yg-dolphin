@@ -462,6 +462,11 @@ bool Writer::StartRoom(const Orca::Net::ReplayArchive& replay, int live)
   return emitted;
 }
 
+bool Writer::RecordingWanted() const
+{
+  return !m_gated || Orca::Online::RecordWanted();
+}
+
 void Writer::SendPacked()
 {
   if (!m_to_room || !m_room_started || m_written_over || m_written_end <= m_first ||
@@ -469,7 +474,7 @@ void Writer::SendPacked()
   {
     return;
   }
-  if (m_gated && !Orca::Online::RecordWanted())
+  if (!RecordingWanted())
     return;
   // This history's copy already packed past 1 MiB: later ones only grow.
   if (m_packer && m_packer->TooBig(m_segment))
@@ -523,7 +528,7 @@ bool Writer::Pump(const Orca::Net::ReplayArchive& replay, int end, int live,
       return true;
     if (m_record_checked < 0 || live < m_record_checked || live - m_record_checked >= 30)
     {
-      m_record_wanted = Orca::Online::RecordWanted();
+      m_record_wanted = RecordingWanted();
       m_record_checked = live;
     }
     if (!m_record_wanted)
@@ -1337,6 +1342,8 @@ void Player::Finish(const PlayerHost& host, bool ok, const std::string& why)
   const double avg = m_behind_samples ? static_cast<double>(m_behind_sum) / m_behind_samples : 0.0;
   const double live_avg =
       m_behind_samples ? static_cast<double>(m_live_sum) / m_behind_samples : 0.0;
+  if (m_reader && m_reader->UnverifiedBefore() > m_reader->Archive().first_frame + 60)
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: unverified prefix before frame {}", m_reader->UnverifiedBefore());
   std::string_view comparison = "checksums compared";
   if (m_labeled_recording)
     comparison = "checksums not compared (labeled recording)";

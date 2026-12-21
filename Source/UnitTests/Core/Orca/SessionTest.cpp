@@ -3913,6 +3913,57 @@ TEST(OrcaDropIn, PacketFieldsRoundTrip)
   EXPECT_EQ(pending->history.size(), 3u);
 }
 
+namespace Orca::Test
+{
+void CheckVersusDropIn(const std::vector<Net::Pads>& log, int keyframe)
+{
+  const int live = static_cast<int>(log.size());
+  FakeNet net;
+  net.latency = 2;
+  auto config = DropInConfig(0, live);
+  config.start_pad = log.back()[0];
+  DropInPlayer host(config, net, 0, live);
+  // Model the menu's room-dependent writes as well as the SI pads. The solo host had
+  // one room player even while both local controllers were playing.
+  std::vector<u64> hashes;
+  for (int frame = 0; frame < live; ++frame)
+  {
+    host.game.SetPads(frame, log[frame]);
+    host.game.Run();
+    host.game.m_state = Mix(host.game.m_state, 1);
+    hashes.push_back(host.game.m_state);
+  }
+  host.session.SetLog(keyframe, {log.begin() + keyframe, log.end()});
+  host.session.AddPeer(1, live, keyframe);
+  DropInPlayer joiner(DropInConfig(1, keyframe), net, 1, keyframe);
+  joiner.seat = 1;
+  joiner.game.m_state = At(host.game.m_history, keyframe);
+  for (int tick = 0; tick < 300 && joiner.completed < live - 1; ++tick)
+  {
+    net.now = tick;
+    host.Tick(tick, 1);
+    for (int i = 0; i < 8 && joiner.completed < live - 1; ++i)
+    {
+      if (!joiner.Tick(tick, 1))
+        break;
+      const int frame = joiner.completed;
+      SCOPED_TRACE(frame);
+      int players = 0;
+      for (int seat = 0; seat < MAX_SEATS; ++seat)
+        players += joiner.session.Plugged(seat, frame);
+      EXPECT_EQ(players, 1);
+      EXPECT_EQ(log[frame][1], UNPLUGGED_PAD);
+      EXPECT_EQ(At(joiner.game.m_ran_pads, frame), log[frame]);
+      joiner.game.m_state = Mix(joiner.game.m_state, players);
+      ASSERT_EQ(joiner.game.m_state, hashes[frame]);
+    }
+    ASSERT_TRUE(host.session.Error().empty()) << host.session.Error();
+    ASSERT_TRUE(joiner.session.Error().empty()) << joiner.session.Error();
+  }
+  EXPECT_EQ(joiner.completed, live - 1);
+}
+}  // namespace Orca::Test
+
 // The host plays solo; a friend loads the keyframe of frame 240, replays the host's frames since,
 // plugs in, both run identical frames with matching checksums, the friend leaves and the host plays
 // on alone; then a second friend joins from a later keyframe.
@@ -5396,6 +5447,184 @@ TEST(OrcaDoubles, RebuildingRetainedPeerDoesNotThrottleSeatedPeers)
   friends.Compare(live);
 }
 
+namespace
+{
+enum class ScheduledLeave { None, Planned };
+struct ScheduledLeaveRun
+{
+  std::array<int, 3> stalls{}, rollbacks{};  // seated machines' increase after the leave point
+  int missing_ticks = 0;                     // ticks a seated machine waited on a missing input
+};
+
+// A retained friend (seat 3) rebuilds and is scheduled to plug in while seats 0-2 play. At the
+// leave point (the first boundary after its plug is scheduled, or the one right before its plug
+// frame) it either plays on (None) or presses Leave as OnlineMatch now handles it (Planned).
+ScheduledLeaveRun RunScheduledLeave(ScheduledLeave mode, bool at_plug)
+{
+  ScheduledLeaveRun run;
+  FourFriends friends;
+  friends.Play(300);
+  auto& host = *friends.players[0]->session;
+  host.DropSeat(3);
+  friends.disabled[3] = true;
+  friends.Play(30);
+  const int live = host.CurrentFrame();
+  const int keyframe = live - 20;
+  friends.players[3] = std::make_unique<MeshPlayer>(friends.mesh, 3, keyframe, true);
+  friends.players[3]->game.m_state = At(friends.players[0]->game.m_history, keyframe);
+  friends.mesh.pending[3].clear();
+  friends.disabled[3] = false;
+  host.AddPeer(3, live, keyframe);
+  host.RequireValues(3, 4);
+  auto& guest = friends.players[3]->session;
+  // As OnlineMatch: a guest catching up, or with its seat scheduled, runs unthrottled until it
+  // is level with the host, then one frame a tick like everyone else.
+  const auto tick = [&] {
+    for (int seat = 0; seat < MAX_SEATS; ++seat)
+    {
+      if (friends.disabled[seat])
+        continue;
+      auto& player = *friends.players[seat];
+      const int lag = host.CurrentFrame() - player.session->CurrentFrame();
+      const int frames = seat != 3                        ? 1 :
+                         player.session->CatchingUp() ? 40 :
+                                                        std::clamp(lag, 1, 40);
+      player.Tick(friends.mesh.tick, frames);
+    }
+    ++friends.mesh.tick;
+  };
+
+  // Still catching up: Leave cancels, in a friends room only. A seated guest never cancels.
+  EXPECT_TRUE(guest->CatchingUp());
+  EXPECT_TRUE(Rollback::OnlineMatch::PumpGuestLeaveForTest(guest, false, true, false).cancels);
+  EXPECT_FALSE(Rollback::OnlineMatch::PumpGuestLeaveForTest(guest, false, false, false).cancels);
+  EXPECT_FALSE(Rollback::OnlineMatch::PumpGuestLeaveForTest(guest, true, true, false).cancels);
+
+  int plug = NEVER;
+  for (int guard = 0; guard < 2000; ++guard)
+  {
+    tick();
+    if (guest->CatchingUp())
+      continue;
+    plug = guest->Plan()[3].plug_from;
+    if (!at_plug || guest->CurrentFrame() >= plug)
+      break;
+  }
+  EXPECT_NE(plug, NEVER);
+  EXPECT_EQ(host.Plan()[3].plug_from, plug);
+  // Not yet played with its own controller: OnlineMatch's `joined` is still false.
+  if (at_plug)
+    EXPECT_EQ(guest->CurrentFrame(), plug);
+  else
+    EXPECT_LT(guest->CurrentFrame(), plug);
+  EXPECT_EQ(host.Plan()[3].unplug_from, NEVER);
+  if (::testing::Test::HasFailure())
+    return run;
+
+  if (mode == ScheduledLeave::Planned)
+  {
+    const auto leave = Rollback::OnlineMatch::PumpGuestLeaveForTest(guest, false, true, true);
+    EXPECT_TRUE(guest);
+    EXPECT_FALSE(leave.cancels);
+    EXPECT_TRUE(leave.unplug_requested);
+    EXPECT_TRUE(leave.kept_session);
+  }
+  std::array<Stats, 3> before;
+  for (int seat = 0; seat < 3; ++seat)
+    before[seat] = friends.players[seat]->session->GetStats();
+  int unplug = NEVER;
+  bool left = false;
+  for (int count = 0; count < 600; ++count)
+  {
+    tick();
+    if (mode == ScheduledLeave::Planned && !friends.disabled[3])
+    {
+      if (unplug == NEVER)
+        unplug = host.Plan()[3].unplug_from;
+      if (guest->LeftDone())
+      {
+        left = true;
+        // A planned unplug, not a drop: from the plug frame or later, and every machine has it.
+        for (int seat = 0; seat < MAX_SEATS; ++seat)
+          EXPECT_EQ(friends.players[seat]->session->Plan()[3].unplug_from, unplug) << seat;
+        EXPECT_TRUE(guest->Error().empty()) << guest->Error();
+        friends.disabled[3] = true;  // Orca stops here: End("left"), then the emulation stop.
+      }
+    }
+    for (int seat = 0; seat < 3; ++seat)
+      run.missing_ticks += !friends.players[seat]->session->MissingInputSeats().empty();
+  }
+  for (int seat = 0; seat < 3; ++seat)
+  {
+    const Stats& now = friends.players[seat]->session->GetStats();
+    run.stalls[seat] = now.stalls - before[seat].stalls;
+    run.rollbacks[seat] = now.rollbacks - before[seat].rollbacks;
+    EXPECT_GT(friends.players[seat]->session->CurrentFrame(), plug + 450) << seat;
+  }
+  if (mode == ScheduledLeave::Planned)
+  {
+    EXPECT_TRUE(left) << guest->Describe();
+    EXPECT_NE(unplug, NEVER);
+    EXPECT_GE(unplug, plug);
+    // The guest ran the same frames, with the same ports, as the host up to its unplug.
+    const int through = std::min(unplug, guest->FinalFrame());
+    EXPECT_GT(through, plug);
+    for (int frame = live; frame < through; ++frame)
+    {
+      EXPECT_EQ(At(friends.players[0]->game.m_history, frame),
+                At(friends.players[3]->game.m_history, frame)) << frame;
+      EXPECT_EQ(At(friends.players[0]->ran_plugged, frame),
+                At(friends.players[3]->ran_plugged, frame)) << frame;
+    }
+  }
+  friends.Compare(live);
+  return run;
+}
+}  // namespace
+
+// A friends guest presses Leave after the host scheduled its plug but before it played: the end of
+// "Joining…" (0.3-0.8 s), or the boundary right before the plug frame itself. It no longer cancels
+// the join. It asks the host for a planned unplug (Session::RequestLeave), so the seated players
+// wait and roll back no more than if it had stayed, every machine agrees on its ports, and the
+// guest reaches LeftDone, where Orca ends the session and stops (OnlineMatch SessionBoundary).
+TEST(OrcaDoubles, LeaveAfterThePlugIsScheduledTakesThePlannedUnplug)
+{
+  for (const bool at_plug : {false, true})
+  {
+    SCOPED_TRACE(at_plug ? "on the plug frame" : "plug scheduled");
+    const auto stayed = RunScheduledLeave(ScheduledLeave::None, at_plug);
+    const auto planned = RunScheduledLeave(ScheduledLeave::Planned, at_plug);
+    for (int seat = 0; seat < 3; ++seat)
+    {
+      SCOPED_TRACE(seat);
+      EXPECT_EQ(planned.stalls[seat], 0);
+      EXPECT_LE(planned.stalls[seat], stayed.stalls[seat]);
+      EXPECT_LE(planned.rollbacks[seat], stayed.rollbacks[seat]);
+    }
+    EXPECT_LE(planned.missing_ticks, stayed.missing_ticks);
+  }
+}
+
+TEST(OrcaDoubles, PlugReportsLeavePacketsAndFrameHashesUnchanged)
+{
+  FourFriends control, observed;
+  std::array<Rollback::OnlineMatch::PlugReports, MAX_SEATS> reports;
+  control.Play(400);
+  for (int tick = 0; tick < 400; ++tick)
+  {
+    observed.Play(1);
+    for (int seat = 0; seat < MAX_SEATS; ++seat)
+    {
+      const auto& session = *observed.players[seat]->session;
+      if (!session.CatchingUp())
+        reports[seat].Update(nullptr, session.Plan(), session.CurrentFrame() - 1);
+    }
+  }
+  EXPECT_EQ(control.mesh.wire, observed.mesh.wire);
+  for (int seat = 0; seat < MAX_SEATS; ++seat)
+    EXPECT_EQ(control.players[seat]->game.m_history, observed.players[seat]->game.m_history);
+}
+
 TEST(OrcaDoubles, TwoPlayerPacketsAndEveryFrameRemainIdentical)
 {
   FourFriends ordinary(false, 1);
@@ -5418,6 +5647,408 @@ TEST(OrcaDoubles, WorstOfSixPairsStaysWithinRollbackLimit)
   friends.mesh.latency = {0, 1, 2, 3};
   friends.Play(1800);
   friends.Compare();
+}
+
+namespace
+{
+void SeatTimedPlayers(FourFriends& friends, int count, int delay)
+{
+  for (int seat = 0; seat < count; ++seat)
+  {
+    auto& player = *friends.players[seat];
+    Config config = DropInConfig(seat, 0);
+    std::fill_n(config.plan->begin(), count, SeatPlan{0, NEVER, 0});
+    config.per_peer_inputs = true;
+    config.fine_time_sync = true;
+    config.fixed_delay = delay;
+    config.widest_rollback = Rollback::OnlineMatch::MAX_WINDOW;
+    if (seat != 0)
+      config.authority_ack_window = config.widest_rollback;
+    player.game = FakeGame{};
+    player.game.ring_slots = config.widest_rollback + 2;
+    player.completed = -1;
+    player.session = std::make_unique<Session>(config, player.game, player.transport);
+  }
+}
+
+// Independent clocks in microseconds. The last peer takes an extra millisecond per frame for
+// ten seconds, then recovers. Actually apply both signs of StretchPacing.
+void RunTimedClocks(FourFriends& friends, int count)
+{
+  auto& mesh = friends.mesh;
+  std::array<int, MAX_SEATS> due{}, remaining{}, stretch{};
+  while (true)
+  {
+    const auto next = std::min_element(due.begin(), due.begin() + count);
+    const int seat = static_cast<int>(next - due.begin());
+    mesh.tick = due[seat];
+    if (mesh.tick >= 20'000'000)
+      break;
+    auto& player = *friends.players[seat];
+    auto& game = player.game;
+    game.now_ms = mesh.tick / 1000.0;
+    const auto calls = game.m_stretches.size();
+    const int resets = game.m_pacing_resets;
+    const int waits = player.session->GetStats().waits;
+    if (!player.Tick(mesh.tick))
+    {
+      ASSERT_TRUE(player.session->Error().empty()) << player.session->Describe();
+      due[seat] += player.session->GetStats().waits > waits ? 16667 : 1000;
+      continue;
+    }
+    if (game.m_pacing_resets != resets)
+      remaining[seat] = 0;
+    if (game.m_stretches.size() != calls)
+    {
+      remaining[seat] = game.m_stretches.back().second;
+      stretch[seat] = static_cast<int>(game.m_stretches.back().first.count());
+    }
+    due[seat] += seat == count - 1 && mesh.tick < 10'000'000 ? 17667 : 16667;
+    if (remaining[seat] > 0)
+    {
+      due[seat] += stretch[seat];
+      --remaining[seat];
+    }
+  }
+}
+}  // namespace
+
+TEST(OrcaSessionTimeSync, FourClocksConvergeAcrossUnequalLinks)
+{
+  FourFriends friends;
+  SeatTimedPlayers(friends, MAX_SEATS, 1);
+  for (int seat = 0; seat < MAX_SEATS; ++seat)
+    for (int other = 0; other < MAX_SEATS; ++other)
+      friends.mesh.pair_latency[seat][other] = 30000 + (seat + other) % 3 * 20000;
+  RunTimedClocks(friends, MAX_SEATS);
+  for (const auto& player : friends.players)
+  {
+    const auto& stats = player->session->GetStats();
+    EXPECT_GT(player->completed, 1140);
+    EXPECT_LT(std::abs(stats.frame_advantage), 0.75);
+    EXPECT_LT(stats.stalls, 10);
+    EXPECT_LT(stats.deepest_rollback, 7);
+    EXPECT_GT(stats.checksums_matched, 45);
+  }
+  friends.Compare(0);
+}
+
+TEST(OrcaSessionTimeSync, TwoClocksKeepTheBroadcastStream)
+{
+  FourFriends friends(true, 1);
+  SeatTimedPlayers(friends, 2, 1);
+  friends.mesh.pair_latency[0][1] = friends.mesh.pair_latency[1][0] = 45000;
+  RunTimedClocks(friends, 2);
+  friends.Compare(0);
+
+  // Captured on the pre-mesh implementation with both signs of fine pacing applied.
+  u64 wire = 0, pads = 0;
+  for (const auto& packet : friends.mesh.wire)
+    for (const unsigned char byte : packet)
+      wire = Mix(wire, byte);
+  for (int seat : {0, 1})
+  {
+    const auto& player = *friends.players[seat];
+    EXPECT_EQ(player.completed, 1176);
+    EXPECT_EQ(player.session->GetStats().waits, seat == 0 ? 21 : 0);
+    for (const auto& [frame, inputs] : player.game.m_ran_pads)
+    {
+      pads = Mix(pads, frame);
+      for (const auto& input : inputs)
+        for (const u8 byte : input)
+          pads = Mix(pads, byte);
+    }
+  }
+  EXPECT_EQ(wire, 0xbabfcdf506d95cd8ull);
+  EXPECT_EQ(pads, 0x87ba8bc183b5604full);
+}
+
+TEST(OrcaSessionTimeSync, SurvivorsMeasureOnlyTheirOwnLink)
+{
+  FourFriends friends(true, 2);
+  SeatTimedPlayers(friends, 3, 2);
+  for (int seat = 0; seat < 3; ++seat)
+    for (int other = 0; other < 3; ++other)
+      friends.mesh.pair_latency[seat][other] = seat == 2 || other == 2 ? 6 : 1;
+  friends.Play(300);
+  ASSERT_EQ(friends.players[0]->completed, 299);
+  friends.players[0]->session->DropSeat(2);
+  friends.disabled[2] = true;
+  friends.Play(300);
+  friends.Compare(0);
+  for (int seat : {0, 1})
+  {
+    const auto& session = *friends.players[seat]->session;
+    EXPECT_EQ(session.PeersInPlay(), 2);
+    EXPECT_EQ(friends.mesh.last_sent[seat].advantage, 10);
+    EXPECT_NEAR(session.GetStats().frame_advantage, 0, 0.1);
+    EXPECT_EQ(session.GetStats().stretch_us, 0);
+  }
+}
+
+TEST(OrcaSessionTimeSync, BroadcastUsesWorstBalance)
+{
+  FriendsMesh mesh;
+  MeshPlayer player(mesh, 0, 0, false);
+  Config config;
+  config.seats = 3;
+  config.fixed_delay = 1;
+  player.session = std::make_unique<Session>(config, player.game, player.transport);
+
+  // Both peers are at our frame. Their reported leads imply balances of +2 and -2.
+  for (int frame = 0; frame < 30; ++frame)
+  {
+    for (int seat : {1, 2})
+    {
+      Packet packet;
+      packet.seat = seat;
+      packet.current_frame = packet.first_frame = frame;
+      packet.pads.resize(1);
+      packet.advantage = seat == 1 ? -40 : 40;
+      mesh.pending[0].push_back({0, packet});
+    }
+    ASSERT_EQ(player.Tick(frame), 1) << player.session->Error();
+  }
+  EXPECT_DOUBLE_EQ(player.session->GetStats().frame_advantage, 2.0);
+  EXPECT_EQ(player.Tick(30), 0);
+  EXPECT_EQ(player.session->GetStats().waits, 1);
+}
+
+TEST(OrcaDoubles, TwoSendsBeforeRelayFlushDeliverFirstMissingInput)
+{
+  FourFriends friends(true, 1);
+  SeatTimedPlayers(friends, 2, 1);
+  auto& mesh = friends.mesh;
+  auto& host = *friends.players[0];
+  auto& donor = *friends.players[1];
+  host.session->SetValuesHeld(4);
+  donor.session->SetValuesHeld(4);
+  mesh.pair_latency[0][1] = mesh.pair_latency[1][0] = 4;
+  friends.Play(600);
+  constexpr int live = 600, key = 540;
+  ASSERT_EQ(host.session->CurrentFrame(), live);
+  host.session->AddPeerBatch({2}, live, key);
+  host.session->RequireValues(2, 4);
+  FriendsMesh::End replay(mesh, 2);
+  for (int second = 0; second < 6; ++second)
+  {
+    replay.ReplayHeartbeat(2, key, true);
+    friends.Play(60);
+  }
+  friends.players[2] = std::make_unique<MeshPlayer>(mesh, 2, key, true);
+  auto& joiner = *friends.players[2];
+  joiner.game.m_state = At(host.game.m_history, key);
+  joiner.Tick(mesh.tick, 40);
+
+  // No direct connection to the seated guest. Rollback can send twice before one flush.
+  int offered = 0, delivered = 0;
+  bool merged = false;
+  for (int tick = 0; tick < 1800 && !joiner.session->Plugged(2, joiner.completed);
+       ++tick, ++mesh.tick)
+  {
+    host.Tick(mesh.tick);
+    donor.Tick(mesh.tick);
+    std::optional<Packet> broadcast;
+    std::map<int, std::optional<Packet>> addressed;
+    auto& queue = mesh.pending[2];
+    std::erase_if(queue, [&](const auto& pending) {
+      if (pending.packet.seat != 1)
+        return false;
+      if (pending.packet.first_frame == live)
+        ++offered;
+      if (addressed.contains(2) && addressed.at(2)->first_frame == live &&
+          pending.packet.first_frame == live + MAX_PADS_IN_PACKET)
+        merged = true;
+      CoalesceToSeats(&broadcast, &addressed, {{2, pending.packet}});
+      EXPECT_EQ(addressed.at(2)->sequence, pending.packet.sequence);
+      return true;
+    });
+    if (addressed.contains(2))
+    {
+      const Packet& packet = *addressed.at(2);
+      if (packet.first_frame == live && !packet.pads.empty())
+        ++delivered;
+      queue.push_back({mesh.tick, packet});
+    }
+    joiner.Tick(mesh.tick, joiner.session->CatchingUp() ? 40 : 1);
+  }
+  EXPECT_TRUE(merged);
+  EXPECT_GT(offered, 0);
+  EXPECT_GT(delivered, 0);
+  ASSERT_TRUE(joiner.session->Plugged(2, joiner.completed)) << joiner.session->Describe();
+  friends.Play(120);
+  friends.Compare(live);
+}
+
+TEST(OrcaDoubles, ExtraAckTimeNeverExtendsPredictionOrConfirmsAnInput)
+{
+  for (const bool received : {false, true})
+  {
+    FriendsMesh mesh;
+    MeshPlayer guest(mesh, 1, 0, true);
+    auto config = DropInConfig(1, 0);
+    config.plan->fill({0, NEVER, 0});
+    config.per_peer_inputs = true;
+    config.authority_ack_window = Rollback::OnlineMatch::MAX_WINDOW;
+    guest.game.ring_slots = config.authority_ack_window + 2;
+    guest.session = std::make_unique<Session>(config, guest.game, guest.transport);
+    Packet host;
+    host.ack[3] = 15;
+    host.pads.resize(16);
+    for (const int seat : {0, 2, 3})
+    {
+      if (!received && seat == 2)
+        continue;
+      Packet packet = host;
+      packet.seat = seat;
+      mesh.pending[1].push_back({0, packet});
+    }
+    const int limit = received ? config.authority_ack_window : config.max_rollback;
+    ASSERT_EQ(guest.Tick(0, 16), limit);
+    EXPECT_EQ(guest.session->MissingInputSeats(), std::vector<int>{2});
+    EXPECT_EQ(guest.session->FinalFrame(), 0);
+    // The host never saw P3. Its departure changes every predicted frame, even when this
+    // guest had already received P3's inputs. The oldest snapshot must still be usable.
+    host.roster = config.plan;
+    (*host.roster)[2] = {0, 0, NEVER};
+    mesh.pending[1].push_back({0, host});
+    ASSERT_EQ(guest.Tick(1), 1) << guest.session->Error();
+    EXPECT_EQ(guest.session->GetStats().deepest_rollback, limit);
+    EXPECT_EQ(At(guest.game.m_ran_pads, 0)[2], UNPLUGGED_PAD);
+  }
+}
+
+TEST(OrcaDoubles, ReplayDiscardsBroadcastsFromBeforeAdmission)
+{
+  FourFriends friends(true, 1);
+  friends.Play(300);
+  auto& host = *friends.players[0];
+  const int key = host.session->CurrentFrame();
+  ASSERT_EQ(key, 600);
+  FriendsMesh::End replay(friends.mesh, 2);
+  replay.Receive();  // The third connection opens when the upload starts.
+  auto& queue = friends.mesh.pending[2];
+  const auto relay_tick = [&] {
+    const size_t first = queue.size();
+    friends.Play(1);
+    std::map<int, std::optional<Packet>> relay;
+    for (size_t i = first; i < queue.size(); ++i)
+      CoalescePacket(&relay[queue[i].packet.seat], queue[i].packet);
+    queue.resize(first);
+    for (auto& [sender, packet] : relay)
+      queue.push_back({friends.mesh.tick, std::move(*packet)});
+  };
+  for (int tick = 0; tick < 5 * 60; ++tick)
+    relay_tick();
+  const int live = host.session->CurrentFrame();
+  ASSERT_EQ(live, 900);
+  host.session->AddPeerBatch({2}, live, key);
+  host.session->RequireValues(2, 4);
+  for (int tick = 0; tick < 12; ++tick)
+    relay_tick();
+
+  // Leave all the old broadcasts queued until the handoff, even if earlier drains were missed.
+  Packet heartbeat;
+  heartbeat.seat = 2;
+  heartbeat.first_frame = heartbeat.current_frame = key;
+  heartbeat.history_ack = key - 1;
+  for (int second = 0; second < 20; ++second)
+  {
+    replay.Send(heartbeat);
+    for (int tick = 0; tick < 60; ++tick)
+      relay_tick();
+  }
+  ASSERT_LT(queue.size(), 1024u);
+  const int limit = key + MAX_FRAMES_AHEAD + DropInConfig(2, key).max_delay;
+  ASSERT_TRUE(std::ranges::any_of(queue, [&](const auto& pending) {
+    return pending.packet.seat == 0 && pending.packet.first_frame > limit;
+  }));
+  friends.players[2] = std::make_unique<MeshPlayer>(friends.mesh, 2, key, true);
+  auto& joiner = *friends.players[2];
+  joiner.game.m_state = At(host.game.m_history, key);
+  friends.Play(2);
+  EXPECT_GT(joiner.session->LogEnd(), key);
+  friends.Play(298);
+  ASSERT_TRUE(joiner.session->Error().empty()) << joiner.session->Error();
+  ASSERT_TRUE(joiner.session->Plugged(2, joiner.completed)) << joiner.session->Describe();
+  friends.Compare(live);
+}
+
+TEST(OrcaDoubles, ReplayStaysPausedAfterDeparture)
+{
+  FourFriends friends(true, 1);
+  friends.Play(300);
+  auto& host = *friends.players[0];
+  const int live = host.session->CurrentFrame(), key = live - 60;
+  host.session->AddPeerBatch({2}, live, key);
+  host.session->RequireValues(2, 4);
+  FriendsMesh::End replay(friends.mesh, 2);
+  Packet heartbeat;
+  heartbeat.seat = 2;
+  heartbeat.first_frame = heartbeat.current_frame = key;
+  heartbeat.history_ack = key - 1;
+  replay.Send(heartbeat);
+  friends.Play(120);
+  replay.Receive();
+  host.session->DropSeat(1);
+  friends.disabled[1] = true;
+  for (int second = 0; second < 25; ++second)
+  {
+    replay.Send(heartbeat);
+    friends.Play(60);
+  }
+  EXPECT_TRUE(friends.mesh.pending[2].empty()) << friends.mesh.pending[2].size();
+
+  friends.players[2] = std::make_unique<MeshPlayer>(friends.mesh, 2, key, true);
+  auto& joiner = *friends.players[2];
+  joiner.game.m_state = At(host.game.m_history, key);
+  friends.Play(2);
+  EXPECT_GT(joiner.session->LogEnd(), key);
+  replay.Send(heartbeat);  // A delayed beat cannot suspend a sequenced connection.
+  friends.Play(300);
+  ASSERT_TRUE(joiner.session->Plugged(2, joiner.completed)) << joiner.session->Describe();
+  friends.Compare(live);
+}
+
+TEST(OrcaDoubles, FourthFriendRebuildsWithoutFillingTheInbox)
+{
+  FourFriends friends(true, 2);
+  friends.mesh.latency = {1, 1, 1, 2};
+  friends.Play(300);
+  auto& host = *friends.players[0];
+  const int live = host.session->CurrentFrame();
+  const int key = live - 120;
+  host.session->AddPeerBatch({3}, live, key);
+  host.session->RequireValues(3, 4);
+  FriendsMesh::End replay(friends.mesh, 3);
+  // Download for seven seconds, then rebuild for a minute. Even if every download
+  // heartbeat is lost, the joiner still services both paths once a second.
+  for (int second = 0; second < 7 + 60; ++second)
+  {
+    friends.mesh.blackout[3] = second < 7;
+    replay.ReplayHeartbeat(3, key, true);
+    friends.mesh.blackout[3] = false;
+    friends.Play(60);
+    ASSERT_LT(friends.mesh.pending[3].size(), 1024u) << second;
+  }
+  EXPECT_GT(host.session->CurrentFrame(), live + 3950);
+  friends.players[3] = std::make_unique<MeshPlayer>(friends.mesh, 3, key, true);
+  auto& guest = *friends.players[3];
+  guest.game.m_state = At(host.game.m_history, key);
+  // Even a lost initial history chunk and a gap in the live stream must not need a full
+  // retransmission timeout. At 64 inputs per six-tick round trip the backlog alone would
+  // otherwise take over 330 ticks.
+  friends.mesh.drop_packets[1][3] = 2;
+  friends.Play(10);
+  Packet heartbeat;
+  heartbeat.seat = 3;
+  heartbeat.first_frame = heartbeat.current_frame = key;
+  heartbeat.history_ack = key - 1;
+  guest.transport.Send(heartbeat);  // A delayed copy cannot turn the stream off again.
+  friends.Play(230);
+  EXPECT_TRUE(guest.session->Plugged(3, guest.completed)) << guest.session->Describe();
+  EXPECT_NEAR(guest.completed, host.completed, 10);
+  friends.Compare(key);
 }
 
 
@@ -5575,6 +6206,24 @@ TEST(OrcaDoubles, CatchingUpStallNamesItsMissingSeatWithUnevenLatency)
     ASSERT_TRUE(friends.players[seat]->session->CatchingUp());
     EXPECT_EQ(friends.players[seat]->session->MissingInputSeats(), (std::vector<int>{0}));
   }
+}
+
+TEST(OrcaDoubles, RebuildCannotExcuseMissingGuestForever)
+{
+  FourFriends friends(true, 1);
+  friends.Play(300);
+  auto& host = *friends.players[0];
+  const int live = host.session->CurrentFrame();
+  host.session->AddPeerBatch({2}, live, live);
+  host.session->RequireValues(2, 5);
+  friends.players[2] = std::make_unique<MeshPlayer>(friends.mesh, 2, live, true);
+  auto& joiner = *friends.players[2];
+  joiner.game.m_state = host.game.m_state;  // The host hasn't run the live frame yet.
+  friends.mesh.drop_packets[1][2] = 100;
+  friends.Play(10);
+  ASSERT_TRUE(joiner.session->CatchingUp());
+  ASSERT_EQ(joiner.session->MissingInputSeats(), std::vector<int>{1});
+  EXPECT_FALSE(Rollback::OnlineMatch::WaitForFriendsRoster(*joiner.session, true, true));
 }
 
 TEST(OrcaDoubles, BoundaryWaitsForHostRosterAfterAnotherFriendsHoldExpires)
@@ -7191,12 +7840,12 @@ std::array<u64, 2> SingleSeatGolden(int scenario)
 
 TEST(OrcaCoSeats, WiderSingleSeatGoldens)
 {
-  // Captured in a detached 80448a9e1f worktree before changing Session:
-  // six pairs, leave/rebuild, then time sync with RTT and actual pacing waits.
+  // Six pairs and leave/rebuild retain the 80448a9e1f goldens. The third run has time sync
+  // with RTT and actual pacing waits. Reciprocal leads change both its wire and sampled pads.
   const std::array<std::array<u64, 2>, 3> expected{{
       {0x76141df86a136fbeull, 0x4fbd61ac9c2f09a5ull},
       {0xe3d8f1b3bbf0560eull, 0x7bbf7c03ae2261b0ull},
-      {0x33138d6a96c4b9dfull, 0x8020f66db1955da3ull}}};
+      {0xd0a737474de14a2bull, 0xbb56553605295468ull}}};
   for (int scenario = 0; scenario < 3; ++scenario)
   {
     SCOPED_TRACE(scenario);
@@ -8151,4 +8800,28 @@ TEST(OrcaCoSeats, RetiredCopiesDoNotCarryIntoANewLeadStay)
   friends.players[0]->TickCo(friends.mesh.tick);
   EXPECT_TRUE(host.ErrorFromPeer());
   EXPECT_EQ(host.Error(), "Invalid input group");
+}
+
+TEST(OrcaDoubles, JoinStateTwoLateSeatsShareOneConfirmedImageAndTail)
+{
+  FourFriends friends(true, 1);
+  friends.Play(400);
+  auto& host = *friends.players[0];
+  ASSERT_FALSE(host.session->LocalChecksums().empty());
+  const auto [k, state] = *host.session->LocalChecksums().rbegin();
+  ASSERT_LE(k, host.session->FinalFrame());
+  ASSERT_EQ(state, At(host.game.m_history, k));
+  const int live = host.session->CurrentFrame();
+  for (int seat : {2, 3})
+  {
+    auto& player = friends.players[seat];
+    player = std::make_unique<MeshPlayer>(friends.mesh, seat, k, true);
+    player->game.m_state = state;
+    host.session->RequireValues(seat, 4);
+  }
+  host.session->AddPeerBatch({2, 3}, live, k);
+  friends.Play(500);
+  ASSERT_NE(host.session->Plan()[2].plug_from, NEVER);
+  EXPECT_EQ(host.session->Plan()[2].plug_from, host.session->Plan()[3].plug_from);
+  friends.Compare(live);
 }

@@ -16,7 +16,11 @@ template <typename T>
 static void DoStateForMessage(EmulationKernel& ios, PointerWrap& p, std::unique_ptr<T>& message)
 {
   u32 request_address = (message != nullptr) ? message->ios_request.address : 0;
-  p.Do(request_address);
+  p.DoSelector(request_address, true);
+  // Keep the local endpoint and request object. The request address has
+  // already been checked against the local origin and the live session.
+  if (p.Network())
+    return;
   if (request_address != 0)
   {
     IOCtlVRequest request{ios.GetSystem(), request_address};
