@@ -243,13 +243,15 @@ void CEXIChannel::DoState(PointerWrap& p)
   p.Do(m_imm_data);
 
   Memcard::HeaderData old_header_data = m_memcard_header_data;
+  const auto header = p.Position();
   p.Do(m_memcard_header_data);
+  p.JoinRange(Common::JoinField::Local, header);
 
   for (int device_index = 0; device_index < NUM_DEVICES; ++device_index)
   {
     std::unique_ptr<IEXIDevice>& device = m_devices[device_index];
     EXIDeviceType type = device->m_device_type;
-    p.Do(type);
+    p.DoSelector(type, type == EXIDeviceType::None || type == EXIDeviceType::MaskROM);
 
     if (type == device->m_device_type)
     {

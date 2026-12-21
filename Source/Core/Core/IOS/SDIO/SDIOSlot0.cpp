@@ -58,7 +58,8 @@ void SDIOSlot0Device::DoState(PointerWrap& p)
   Device::DoState(p);
   // Orca: a rollback load keeps the session's card open rather than reopening it by path (the path
   // is the verified image, and the file must not be swapped mid-session).
-  if (p.IsReadMode() && !(Orca::SessionActive() && m_card.IsOpen()))
+  p.RequireLocal(!IsOpened() || m_card.IsOpen());
+  if (p.IsReadMode() && !p.Network() && !(Orca::SessionActive() && m_card.IsOpen()))
   {
     OpenInternal();
   }

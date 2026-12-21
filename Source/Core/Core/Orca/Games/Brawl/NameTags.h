@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +69,13 @@ constexpr int TAG_SLOTS = 120;
 // and spaces become '-', anything else dropped, at most 5 characters. Locale-independent, so
 // identical on every machine. Empty when nothing usable is left.
 std::u16string BrawlTag(std::string_view username, bool view_names = false);
+
+// Brawl's fighter label is a one-time EFB copy. The message that produced it follows the
+// texture in the same heap. Read only its bounded, printable text for local texture recovery.
+std::string FighterTagText(std::span<const u8> texture);
+// CPU thread only. Include the complete message and the ordered port assignments in the key.
+u64 FighterTagKey(std::span<const u8> mem1, std::span<const u8> mem2, u32 address,
+                  std::string_view name);
 
 // A controls profile (PortInfo::controls): a tag's rumble byte, then its layout. Any other size is
 // no profile.

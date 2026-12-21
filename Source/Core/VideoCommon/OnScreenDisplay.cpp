@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include <fmt/format.h>
 #include <imgui.h>
@@ -67,7 +68,34 @@ static ImVec4 ARGBToImVec4(const u32 argb)
                 static_cast<float>((argb >> 24) & 0xFF) / 255.0f);
 }
 
-static float DrawMessage(int index, Message& msg, const ImVec2& position, int time_left)
+// JoiningText uses a printable ASCII host. Shorten only that part, keeping progress
+// visible even when there is no room for a name at the current backbuffer scale.
+static std::string FitJoiningLine(const std::string& text, float width)
+{
+  const auto fits = [width](const std::string& line) {
+    return ImGui::CalcTextSize(line.c_str()).x <= width;
+  };
+  if (fits(text))
+    return text;
+
+  constexpr std::string_view prefix = "Joining ";
+  const size_t suffix = text.rfind("'s game...");
+  if (suffix != std::string::npos && suffix > prefix.size())
+  {
+    for (size_t n = suffix - 1; n > prefix.size(); --n)
+    {
+      auto shorter = text.substr(0, n) + "..." + text.substr(suffix);
+      if (fits(shorter))
+        return shorter;
+    }
+  }
+  const auto percent = text.substr(text.rfind(' ') + 1);
+  const auto short_line = "Joining... " + percent;
+  return fits(short_line) ? short_line : percent;
+}
+
+static float DrawMessage(int index, Message& msg, const ImVec2& position, int time_left,
+                         bool joining)
 {
   // We have to provide a window name, and these shouldn't be duplicated.
   // So instead, we generate a name based on the number of messages drawn.
@@ -75,7 +103,20 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
 
   // The size must be reset, otherwise the length of old messages could influence new ones.
   ImGui::SetNextWindowPos(position);
-  ImGui::SetNextWindowSize(ImVec2(0.0f, 0.0f));
+  ImVec2 size{};
+  std::string fitted;
+  if (joining && msg.text.starts_with("Joining") && msg.text.ends_with('%'))
+  {
+    const auto padding = ImGui::GetStyle().WindowPadding;
+    const float available = ImGui::GetIO().DisplaySize.x - position.x -
+                            LEFT_MARGIN * ImGui::GetIO().DisplayFramebufferScale.x;
+    fitted = FitJoiningLine(msg.text, available - 2 * padding.x);
+    // AlwaysAutoResize alone uses the last frame's contents during resize.
+    size = ImGui::CalcTextSize(fitted.c_str());
+    size.x += 2 * padding.x;
+    size.y += 2 * padding.y;
+  }
+  ImGui::SetNextWindowSize(size);
 
   // Gradually fade old messages away (except in their first frame)
   const float fade_time = std::max(std::min(MESSAGE_FADE_TIME, (float)msg.duration), 1.f);
@@ -120,7 +161,8 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
 
     // Use %s in case message contains %.
     if (msg.text.size() > 0)
-      ImGui::TextColored(ARGBToImVec4(msg.color), "%s", msg.text.c_str());
+      ImGui::TextColored(ARGBToImVec4(msg.color), "%s",
+                         fitted.empty() ? msg.text.c_str() : fitted.c_str());
     window_height =
         ImGui::GetWindowSize().y + (WINDOW_PADDING * ImGui::GetIO().DisplayFramebufferScale.y);
   }
@@ -178,11 +220,13 @@ void SetHostOverlay(std::function<void()> draw, std::function<void()> release)
   s_host_overlay_release = std::move(release);
 }
 
-void DrawHostOverlay()
+void DrawMessagesAndHostOverlay()
 {
   std::lock_guard lock{s_host_overlay_mutex};
   if (s_host_overlay)
     s_host_overlay();
+  else
+    DrawMessages();
 }
 
 void ReleaseHostOverlay()
@@ -192,18 +236,20 @@ void ReleaseHostOverlay()
     s_host_overlay_release();
 }
 
-void DrawMessages()
+void DrawMessages(int min_top)
 {
   const bool draw_messages = Config::Get(Config::MAIN_OSD_MESSAGES);
   const float current_x =
       LEFT_MARGIN * ImGui::GetIO().DisplayFramebufferScale.x + s_obscured_pixels_left;
-  float current_y = TOP_MARGIN * ImGui::GetIO().DisplayFramebufferScale.y + s_obscured_pixels_top;
+  float current_y = TOP_MARGIN * ImGui::GetIO().DisplayFramebufferScale.y +
+                    std::max(min_top, s_obscured_pixels_top.load());
   int index = 0;
 
   std::lock_guard lock{s_messages_mutex};
 
   for (auto it = s_messages.begin(); it != s_messages.end();)
   {
+    const bool joining = it->first == MessageType::OrcaJoin;
     Message& msg = it->second;
     if (msg.should_discard)
     {
@@ -226,7 +272,7 @@ void DrawMessages()
     }
 
     if (draw_messages)
-      current_y += DrawMessage(index++, msg, ImVec2(current_x, current_y), time_left);
+      current_y += DrawMessage(index++, msg, ImVec2(current_x, current_y), time_left, joining);
   }
   s_messages_bottom = index > 0 ? current_y : 0.0f;
 }

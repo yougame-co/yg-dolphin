@@ -67,10 +67,12 @@ constexpr double LINK_DEAD_BAND_MS = 4.0;
 constexpr int HITCH_FRAMES = 30;
 // No working relay is ten seconds away.
 constexpr int MAX_RTT_MS = 10000;
-// Time sync averages this many frames, waits at most once per that many, and only when it is more
-// than this many frames ahead on average; anything less is jitter.
+// Time sync averages this many frames. A pair waits at most once per window.
 constexpr int TIME_SYNC_FRAMES = 30;
 constexpr double TIME_SYNC_LEAD = 1.0;
+// Give a coarse correction time to travel. At most one wait per three frames can follow a
+// 45 fps peer without letting a single report turn into a burst of consecutive waits.
+constexpr int MESH_WAIT_INTERVAL = 3;
 // Config::fine_time_sync: a balance beyond this many frames either way, up to TIME_SYNC_LEAD, is
 // evened out over the next TIME_SYNC_FRAMES frames: the side ahead stretches by half of it and the
 // side behind shortens by half, so the two meet without either losing time overall.
@@ -107,6 +109,17 @@ double Game::NowMs() const
   return std::chrono::duration<double, std::milli>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+void Transport::ReplayHeartbeat(int seat, int frame, bool per_peer_inputs)
+{
+  if (per_peer_inputs)
+    Receive();
+  Packet heartbeat;
+  heartbeat.seat = seat;
+  heartbeat.first_frame = heartbeat.current_frame = frame;
+  heartbeat.history_ack = frame - 1;
+  Send(heartbeat);
 }
 
 Session::Session(const Config& config, Game& game, Transport& transport)
@@ -171,6 +184,10 @@ Session::Session(const Config& config, Game& game, Transport& transport)
         m_co_local[seat][frame] = m_config.start_pads[seat];
   for (int s = 0; s < m_config.seats; ++s)
     AdvanceReceived(s);
+  // The seated pair broadcast while the host uploaded this keyframe. Drain both paths
+  // before the first boundary: those packets can be well beyond our live input window.
+  if (m_config.per_peer_inputs && CatchingUp())
+    m_transport.Receive();
 }
 
 const Pad* Session::DepartedPad(int seat, int frame) const
@@ -223,6 +240,31 @@ int Session::StallLimit() const
       return std::min(m_config.max_rollback, LATE_STALL_LIMIT);
   }
   return m_config.max_rollback;
+}
+
+bool Session::NeedsInput(int seat, int limit) const
+{
+  if (IsLocal(seat))
+    return m_frame - DepartedThrough(seat) > limit;
+
+  const int confirmed = KnownThrough(seat);
+  if (m_frame - confirmed <= limit)
+    return false;
+
+  // A guest's input takes a second hop via the host to become final on other guests.
+  // Spend spare snapshots on that acknowledgement only. A missing pad, a completed stay
+  // with gaps or an unseated joiner still has the ordinary limit.
+  return limit != m_config.max_rollback || m_frame - confirmed > SnapshotWindow() ||
+         PeersInPlay() <= 2 || m_frame - KnownThrough(seat, false) > limit;
+}
+
+bool Session::NeedsInput() const
+{
+  const int limit = StallLimit();
+  for (int seat = 0; seat < m_config.seats; ++seat)
+    if (NeedsInput(seat, limit))
+      return true;
+  return false;
 }
 
 bool Session::LateSeat(int seat) const
@@ -478,10 +520,10 @@ bool Session::InPlay(int seat) const
 std::vector<int> Session::MissingInputSeats() const
 {
   std::vector<int> seats;
+  const int limit = StallLimit();
   for (int seat = 0; seat < m_config.seats; ++seat)
   {
-    const int through = IsLocal(seat) ? DepartedThrough(seat) : KnownThrough(seat);
-    if (through < m_frame - StallLimit())
+    if (NeedsInput(seat, limit))
       seats.push_back(seat);
   }
   return seats;
@@ -526,12 +568,12 @@ int Session::DepartedThrough(int seat) const
   return through >= stay.until - 1 ? NEVER : through;
 }
 
-int Session::KnownThrough(int seat) const
+int Session::KnownThrough(int seat, bool require_ack) const
 {
   const SeatPlan& plan = m_plan[seat];
   int known = m_received[seat];
   // A friend may hear another seat ahead of the host. Only the host's acknowledged prefix is final.
-  if (m_config.per_peer_inputs && m_config.authority_seat >= 0 &&
+  if (require_ack && m_config.per_peer_inputs && m_config.authority_seat >= 0 &&
       m_config.local_seat != m_config.authority_seat && LeadOf(seat) != m_config.authority_seat)
     known = std::min(known, m_authority_ack[seat]);
   const int departed = DepartedThrough(seat);
@@ -621,6 +663,7 @@ void Session::AdmitSeat(int seat, int live_from, int history_from)
   plan = {NEVER, NEVER, live_from};
   m_peer_ack[seat].fill(-1);
   m_acked[seat] = live_from - 1;
+  m_catchup_next[seat] = 0;
   m_received[seat] = -1;
   m_remote[seat].clear();
   m_remote_frame[seat] = 0;
@@ -633,13 +676,10 @@ void Session::AdmitSeat(int seat, int live_from, int history_from)
   m_peer_reports_spared[seat] = false;
   m_peer_stall_delay[seat] = INT_MAX;
   m_edge_frame[seat] = INT_MIN / 2;
-  m_advantage[seat].reset();
-  m_smoothed_advantage[seat].reset();
-  m_remote_advantage[seat].reset();
-  m_peer_rtt[seat].reset();
+  ResetPeerTiming(seat);
   m_peer_sequence[seat] = 0;
+  m_replaying[seat] = false;
   m_peer_checksum_frame[seat] = -1;
-  ResetLateness(seat);
   AdvanceReceived(seat);
 }
 
@@ -745,6 +785,7 @@ void Session::CloseEmptyBatch()
 
 void Session::RetireSeat(int seat, bool preserve_unplug)
 {
+  ResetPeerTiming(seat);
   const int lead = LeadOf(seat);
   if (lead != seat)
     m_retired_co_leads[seat] |= 1u << lead;
@@ -972,18 +1013,20 @@ void Session::ApplyRoster(const std::array<SeatPlan, MAX_SEATS>& roster)
     if (!IsLocal(s) && mine.live_from == NEVER && now.live_from != NEVER)
       m_acked[s] = now.live_from - 1;
     // A different player in the seat: its packets count from 1 again.
-    if (!IsLocal(s) && now.live_from != mine.live_from && now.live_from != NEVER)
+    if (!IsLocal(s) && now.live_from != mine.live_from)
     {
-      if (m_config.per_peer_inputs)
+      ResetPeerTiming(s);
+      if (m_config.per_peer_inputs && now.live_from != NEVER)
       {
         m_acked[s] = now.live_from - 1;
+        m_catchup_next[s] = 0;
         m_received[s] = -1;
         m_remote[s].clear();
         m_remote_frame[s] = 0;
       }
       m_peer_sequence[s] = 0;
+      m_replaying[s] = false;
       m_peer_checksum_frame[s] = -1;
-      ResetLateness(s);
     }
     mine = now;
     if (IsLocal(s) && s != m_config.local_seat && now.live_from == NEVER &&
@@ -1087,7 +1130,7 @@ void Session::PlugCaughtUpPeers()
       const int lead = LeadOf(seat);
       const int rtt = RoundTripFrames(lead);
       worst_rtt = std::max(worst_rtt, rtt);
-      ready &= m_history_acked[lead] >= m_plan[seat].live_from - 1 &&
+      ready &= !m_replaying[lead] && m_history_acked[lead] >= m_plan[seat].live_from - 1 &&
                m_remote_frame[lead] >= m_frame - CATCH_UP_SLACK - rtt;
       for (int peer = 0; peer < m_config.seats; ++peer)
       {
@@ -1117,7 +1160,7 @@ void Session::PlugCaughtUpPeers()
     if (!InPlay(s) || LeadOf(s) != s || m_plug_batch.contains(s))
       continue;
     SeatPlan& plan = m_plan[s];
-    if (plan.plug_from != NEVER || m_history_acked[s] < plan.live_from - 1)
+    if (plan.plug_from != NEVER || m_replaying[s] || m_history_acked[s] < plan.live_from - 1)
       continue;
     // Every player, the newcomer included, holds the values this seat plugs in with.
     bool values_held = true;
@@ -1173,13 +1216,13 @@ Step Session::RollbackNow()
 {
   const int dirty = m_dirty;
   m_dirty = INT_MAX;
-  if (m_frame - dirty > m_config.max_rollback)
+  if (m_frame - dirty > SnapshotWindow())
     return Fail(fmt::format("Rollback of {} frames exceeds the limit", m_frame - dirty));
   // There is always a snapshot at most k - 1 frames before any rollback target (NeedsSnapshot).
   const auto after = m_saved.upper_bound(dirty);
   const int from = after == m_saved.begin() ? -1 : *std::prev(after);
   const int depth = m_frame - from;
-  if (from < 0 || depth > m_config.max_rollback + MAX_SNAPSHOT_EVERY - 1)
+  if (from < 0 || depth > SnapshotWindow() + MAX_SNAPSHOT_EVERY - 1)
     return Fail(fmt::format("No snapshot to roll back to frame {} from", dirty));
   m_last_saved = -1;
   if (!m_game.Load(from))
@@ -1288,7 +1331,7 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
     return {StepKind::Ended, m_frame};
   // A stall ends when the input it waited on arrives, even if a rollback comes first; its length is
   // measured up to here (Packet::spared).
-  if (m_stalling && m_stall_ended_ms < 0 && m_frame - ConfirmedFrame() <= StallLimit())
+  if (m_stalling && m_stall_ended_ms < 0 && !NeedsInput())
     m_stall_ended_ms = m_game.NowMs();
   CheckChecksums();
   if (!m_error.empty())
@@ -1315,7 +1358,7 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
 
   // Too far ahead of the slowest player's inputs: wait without running. A player still replaying
   // the host's game runs only confirmed frames, since guessing there would only roll back.
-  if (m_frame - ConfirmedFrame() > StallLimit())
+  if (NeedsInput())
   {
     if (!m_stalling)
     {
@@ -1398,7 +1441,7 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
   // History older than the deepest possible rollback (a snapshot up to MAX_SNAPSHOT_EVERY - 1
   // frames before the first wrong frame) is no longer needed. Keep one remote input before the
   // window, since predictions repeat the last known input.
-  const int oldest = m_frame - m_config.max_rollback - MAX_SNAPSHOT_EVERY - 1;
+  const int oldest = m_frame - SnapshotWindow() - MAX_SNAPSHOT_EVERY - 1;
   int oldest_unacked = INT_MAX;
   for (int s = 0; s < m_config.seats; ++s)
   {
@@ -1816,6 +1859,20 @@ void Session::AdaptDelay()
   m_stats.delay = m_delay;
 }
 
+void Session::ResetPeerTiming(int seat)
+{
+  m_advantage[seat].reset();
+  m_smoothed_advantage[seat].reset();
+  m_remote_advantage[seat].reset();
+  m_peer_rtt[seat].reset();
+  ResetLateness(seat);
+}
+
+bool Session::UseAddressedInputs() const
+{
+  return m_config.authority_seat >= 0 && m_config.per_peer_inputs && PeersInPlay() > 2;
+}
+
 void Session::TrackAdvantage()
 {
   // GGPO-style time sync: a player running ahead keeps running frames the others' inputs haven't
@@ -1824,7 +1881,11 @@ void Session::TrackAdvantage()
   // half their difference is how far ahead this side really is.
   if (!m_config.time_sync || CatchingUp())
     return;
-  std::optional<double> balance;
+  const bool mesh = UseAddressedInputs();
+  if (mesh && !Plugged(m_config.local_seat, m_frame))
+    return;
+  double balance = 0;
+  int peers = 0;
   for (int s = 0; s < m_config.seats; ++s)
   {
     // A player still catching up is behind by design: nothing to give back to it.
@@ -1835,12 +1896,26 @@ void Session::TrackAdvantage()
     if (m_remote_advantage[s])
     {
       const double b = (*smoothed - *m_remote_advantage[s]) / 2;
-      balance = std::max(balance.value_or(b), b);
+      if (mesh)
+        balance += b;
+      else if (!peers || b > balance)
+        balance = b;
+      ++peers;
+      // One wait per 30 frames cannot keep a slow machine inside the prediction window.
+      // Require both the smoothed and latest sample to still show a full frame of lead.
+      if (mesh && b > TIME_SYNC_LEAD &&
+          (*m_advantage[s] - *m_remote_advantage[s]) / 2 > TIME_SYNC_LEAD &&
+          m_frame - m_last_sync_wait >= MESH_WAIT_INTERVAL)
+      {
+        m_wait_pending = true;
+        m_last_sync_wait = m_frame;
+      }
     }
   }
-  if (balance)
+  if (peers)
   {
-    m_balance_sum += *balance;
+    // Only addressed leads give reciprocal corrections. A broadcast reports the worst link.
+    m_balance_sum += mesh ? balance / peers : balance;
     ++m_balance_samples;
   }
   if (m_frame - m_sync_start < TIME_SYNC_FRAMES)
@@ -1850,7 +1925,8 @@ void Session::TrackAdvantage()
   {
     const double average = m_balance_sum / m_balance_samples;
     m_stats.frame_advantage = average;
-    m_wait_pending = average > TIME_SYNC_LEAD;
+    if (!mesh)
+      m_wait_pending = average > TIME_SYNC_LEAD;
     // A balance under a frame is evened out too, spread over the next window so no frame moves by
     // more than a fraction of a ms. Each side takes half: the one ahead stretches its frames and the
     // one behind (a negative balance) shortens its own. Only ever stretching made the two take turns
@@ -2043,6 +2119,27 @@ void Session::ReceiveOne(const Packet& packet, bool input_only)
   // or time sync back.
   const bool stale = packet.sequence > 0 && packet.sequence <= m_peer_sequence[s];
   m_peer_sequence[s] = std::max(m_peer_sequence[s], packet.sequence);
+  // Download and replay discard game packets. Only a sequenced Session packet can
+  // restart delivery, even if the roster shrinks or a delayed heartbeat arrives later.
+  if (!input_only && m_config.per_peer_inputs)
+  {
+    const bool heartbeat = packet.sequence == 0 && packet.pads.empty() && packet.values_ack < 0 &&
+                           packet.first_frame == packet.current_frame &&
+                           packet.history_ack == packet.current_frame - 1;
+    if (heartbeat)
+    {
+      if (m_peer_sequence[s] > 0 || m_plan[s].plug_from != NEVER)
+        return;
+      m_replaying[s] = true;
+    }
+    if (m_replaying[s] && packet.sequence > 0)
+    {
+      m_replaying[s] = false;
+      m_catchup_next[s] = 0;
+      m_history_sent[s] = m_history_acked[s];
+      m_history_stuck[s] = 0;
+    }
+  }
   const bool from_authority = !input_only && s == m_config.authority_seat;
   if (from_authority && !stale && packet.groups && !ApplyGroups(packet))
     return;
@@ -2171,6 +2268,7 @@ void Session::ReceiveOne(const Packet& packet, bool input_only)
         {
           // Preserve the single-seat pre-admission leave path.
           m_plan[s].live_from = NEVER;
+          ResetPeerTiming(s);
           m_lead[s] = s;
           m_group_known[s] = false;
         }
@@ -2532,11 +2630,11 @@ void Session::AddHistory(Packet* packet)
 {
   // The host sends one joiner at a time the log frames it lacks, from where the last send stopped
   // (the relay is ordered and reliable), or again from its acknowledgement if that stalls.
-  const bool rotate = m_config.per_peer_inputs && PeersInPlay() > 2;
+  const bool rotate = UseAddressedInputs();
   for (int offset = 0; offset < m_config.seats; ++offset)
   {
     const int s = (offset + (rotate ? m_history_next : 0)) % m_config.seats;
-    if (!InPlay(s) || LeadOf(s) != s)
+    if (!InPlay(s) || LeadOf(s) != s || m_replaying[s])
       continue;
     const int until = std::min(m_plan[s].live_from - 1, LogEnd() - 1);
     if (m_history_acked[s] >= until)
@@ -2595,6 +2693,7 @@ void Session::SendPacket()
   const bool drop_in = m_config.authority_seat >= 0;
   if (m_local.empty() && !drop_in)
     return;
+  const bool addressed = UseAddressedInputs();
   int oldest_unacked = INT_MAX;
   // The furthest frame every player still waiting for inputs can take. A catching-up player reports
   // its progress; beyond MAX_FRAMES_AHEAD past that, its bounds check would refuse the packet.
@@ -2603,6 +2702,9 @@ void Session::SendPacket()
   {
     if (!InPlay(s) || LeadOf(s) != s)
       continue;
+    // After a departure the only recipient of a broadcast may still be rebuilding.
+    if (!addressed && m_replaying[s])
+      return;
     oldest_unacked = std::min(oldest_unacked, m_acked[s] + 1);
     if (drop_in)
       take_up_to = std::min(take_up_to, m_remote_frame[s] + MAX_FRAMES_AHEAD - 16);
@@ -2688,17 +2790,10 @@ void Session::SendPacket()
   packet.stalls = m_link_stalls;
   packet.spared = m_spared;
   packet.hitches = m_hitches;
-  std::optional<double> lead;
-  for (int s = 0; s < m_config.seats; ++s)
-  {
-    if (!IsLocal(s) && LeadOf(s) == s && m_smoothed_advantage[s])
-      lead = std::max(lead.value_or(*m_smoothed_advantage[s]), *m_smoothed_advantage[s]);
-  }
-  if (lead)
-  {
+  const auto encode_lead = [](double lead) {
     constexpr double bound = MAX_FRAMES_AHEAD;
-    packet.advantage = static_cast<int>(std::lround(std::clamp(*lead, -bound, bound) * 10));
-  }
+    return static_cast<int>(std::lround(std::clamp(lead, -bound, bound) * 10));
+  };
   packet.rtt = m_typical_rtt;
   if (m_pending_checksum)
   {
@@ -2714,14 +2809,18 @@ void Session::SendPacket()
     m_desync_map_pending = false;
   }
   m_last_sent_newest = newest;
-  if (drop_in && m_config.per_peer_inputs && PeersInPlay() > 2)
+  if (addressed)
   {
     std::map<int, Packet> recipients;
     for (int seat = 0; seat < m_config.seats; ++seat)
     {
-      if (!InPlay(seat) || LeadOf(seat) != seat)
+      if (!InPlay(seat) || LeadOf(seat) != seat ||
+          (m_replaying[seat] && m_plan[seat].plug_from == NEVER))
         continue;
       Packet copy = packet;
+      // Only the reverse direction of this link cancels its transit time.
+      if (m_smoothed_advantage[seat])
+        copy.advantage = encode_lead(*m_smoothed_advantage[seat]);
       copy.pads.clear();
       const int available = std::min(newest, m_remote_frame[seat] + MAX_FRAMES_AHEAD - 16);
       int from = m_local.empty() ? 0 :
@@ -2730,6 +2829,16 @@ void Session::SendPacket()
       if (!m_local.empty() && m_acked[seat] + 1 >= m_local.begin()->first &&
           newest - m_acked[seat] > m_config.max_pads_per_packet)
         from = m_acked[seat] + 1;
+      // A replay can leave thousands of live inputs queued. Repeating the oldest 64 every
+      // frame caps catch-up at 64 per round trip. Cycle through the joiner's receive window
+      // while the ack travels, restarting at the first gap even if a chunk got lost.
+      if (m_plan[seat].plug_from == NEVER && available - from >= MAX_PADS_IN_PACKET)
+      {
+        int& next = m_catchup_next[seat];
+        if (next > from && next <= available)
+          from = next;
+        next = from + MAX_PADS_IN_PACKET <= available ? from + MAX_PADS_IN_PACKET : 0;
+      }
       const int through = std::min(available, from + MAX_PADS_IN_PACKET - 1);
       copy.first_frame = from <= through ? from : 0;
       for (int frame = from; frame <= through; ++frame)
@@ -2750,6 +2859,14 @@ void Session::SendPacket()
     m_transport.SendToSeats(recipients);
     return;
   }
+  std::optional<double> lead;
+  for (int s = 0; s < m_config.seats; ++s)
+  {
+    if (InPlay(s) && LeadOf(s) == s && Plugged(s, m_frame) && m_smoothed_advantage[s])
+      lead = std::max(lead.value_or(*m_smoothed_advantage[s]), *m_smoothed_advantage[s]);
+  }
+  if (lead)
+    packet.advantage = encode_lead(*lead);
   AddCoPads(&packet);
   AddDeparted(&packet, -1);
   m_transport.Send(packet);
