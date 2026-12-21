@@ -76,7 +76,9 @@ void DVDThread::DoState(PointerWrap& p)
   while (m_result_queue.Pop(result))
     m_result_map.emplace(result.first.id, std::move(result));
 
+  p.RequireLocal(m_result_map.empty());
   p.Do(m_result_map);
+  p.RequireLocal(m_result_map.empty());
   p.Do(m_next_id);
 
   // m_disc isn't savestated (because it points to files on the
@@ -85,7 +87,15 @@ void DVDThread::DoState(PointerWrap& p)
   // cases of having the wrong disc inserted, though.
   // TODO: Check the game ID, disc number, revision?
   bool had_disc = HasDisc();
-  p.Do(had_disc);
+  p.DoSelector(had_disc, had_disc);
+  if (p.Layout() && p.IsWriteMode() && m_disc)
+  {
+    const auto revision = m_disc->GetRevision();
+    const auto number = m_disc->GetDiscNumber();
+    p.RequireLocal(revision && number && m_disc->GetGameID() == "RSBE01");
+    p.Layout()->disc = fmt::format("{}-{}-{}", m_disc->GetGameID(), revision.value_or(0),
+                                   number.value_or(0));
+  }
   if (had_disc != HasDisc())
   {
     if (had_disc)

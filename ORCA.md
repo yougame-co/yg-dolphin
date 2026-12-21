@@ -754,8 +754,8 @@ port. Since the input-replay protocol, a join rebuilds the host's game from the 
 controller history. Longer histories take longer to rebuild, so since 0.3.34 a match's history
 starts with the match: before a queue match, and before a friend joins a host that has played on its
 own for a while, the host goes back to its origin (a [fresh start](#fresh-starts)), and the join
-replays only the match's own frames. No peer supplies Dolphin device state, RAM images, NAND files,
-pointers, or arbitrary memory writes.
+replays only the match's own frames. Private Project+ rooms can additionally use a confirmed
+Dolphin state when joining two or more already seated machines. NAND files stay local.
 
 `Rollback/OnlineMatch.cpp`, `Orca/Session/Session.*`, `Orca/Session/Replay.h`,
 `Orca/Session/Keyframe.*`.
@@ -777,7 +777,7 @@ pointers, or arbitrary memory writes.
 3. **Offer.** A background thread compresses and encrypts a replay through boundary K. The
    canonical id is `replay-<frame>-<first eight hash digits>`. AES-GCM and the transport checksum
    detect corruption; the decoder independently validates every peer-supplied field.
-4. **Rebuild.** The friend restores only its own origin and re-executes frames [M, K) from it (M:
+4. **Replay path.** The friend restores its own origin and re-executes frames [M, K) from it (M:
    the origin's frame, which the replay names), unthrottled and unrendered. Another origin frame or
    RAM checksum refuses the join (`room_mismatch`). A launch joiner first runs its own boot to its
    origin, unseen and unthrottled, taking the host's offer meanwhile. At K it applies the recorded
@@ -1021,6 +1021,43 @@ invite from a With Anyone character select. Now the newest intent wins
 
 Local: only the host's own solo boundaries and process state change; nothing a session runs on two
 machines, so no compatibility change. Tests: `OrcaOnlineMenuLobby.*` (the three play-again tests).
+
+### Private Project+ late joins
+
+A friend can start from an already confirmed rollback frame K in a private doubles room.
+The app bridge must have a non-tournament ticket, an explicit private welcome and matching
+build support on every connection. Pairs, public queues, reconnect and watch use their
+existing paths. The session must have a temporary Wii root and a synthetic console identity.
+
+YouGame's room service is the trusted authority for membership and the sender of each vote.
+A friend in the room is trusted to supply an honest device image. The host announces a future
+regular checksum boundary K. Each seated machine reports gameplay SHA-256 (P+ gp-v29), the
+Session RAM checksum, its origin filesystem commitment and the mask of plugged controllers.
+Newcomers report that they are waiting. Every connection must answer, with one vote covering
+all of its local seats. At least two seated machines must agree. The ballot, job, transfer,
+offer and final load share an attempt tied to the roster. A changed roster cancels the attempt.
+
+The CPU pins the ordinary rollback slot. The video thread publishes its capture at that same
+stream position. The worker discards the candidate if video is late or COW history was evicted.
+The host never waits for a GPU drain to export. While the worker prepares K, play continues to
+the next confirmed checksum K+60. The replay always covers that later boundary. Optional state
+work has a four-second deadline per side including retries and ticket renewal.
+
+The encrypted companion contains a single bounded zstd frame with fixed Wii memory and L1,
+a Dolphin version, game and disc identity, build and serializer details, device directory and
+separate CPU and video buffers (8 MiB each). The host removes IOSC, machine-specific identifiers,
+inactive devices and journal state. Filesystem changes since the origin invalidate the fast path.
+The guest checks the directory against its own boot and running devices, fills local fields from
+its own boot, and keeps its own disc, SD and NAND. It checks the loaded RAM at K, skips K's
+already-applied hook and plays the input tail. A mismatch before admission retries the same
+replay from the local origin once. A closed room returns the player to solo. The backup survives
+until verification at K+60. Recordings carry K's local checksum with an unverified prefix.
+
+Preflight and network-only allocation limits reduce the risk of accidental corruption. The
+emulator is a singleton. The final load runs in process and the vote covers neither arbitrary
+device internals nor guest instructions. A deliberately malicious friend could still send a
+dangerous emulator state. Keep this path restricted to authenticated friends and preserve the
+application sandbox.
 
 ### Keyframe store
 

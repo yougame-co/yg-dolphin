@@ -32,7 +32,9 @@
 #include "Core/FifoPlayer/FifoPlayer.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/Memmap.h"
+#include "Core/Orca/Games/Brawl/NameTags.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/UX/Kit.h"
 #include "Core/Rollback/Cow.h"
 #include "Core/System.h"
 
@@ -141,8 +143,7 @@ void TextureCacheBase::Invalidate()
   FlushEFBCopies();
   TMEM::InvalidateAll();
 
-  for (auto& bind : m_bound_textures)
-    bind.reset();
+  ForgetBindings();
   m_textures_by_hash.clear();
   m_textures_by_address.clear();
 
@@ -1262,9 +1263,12 @@ TCacheEntry* TextureCacheBase::Load(u32 stage)
 TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
 {
   // if this stage was not invalidated by changes to texture registers, keep the current texture
-  if (!force_reload && TMEM::IsValid(stage) && m_bound_textures[stage])
+  const auto& bound = m_bound_textures[stage];
+  if (!force_reload && TMEM::IsValid(stage) && bound &&
+      (!bound->fighter_font_version ||
+       (!bound->invalidated && bound->fighter_font_version == Orca::UX::Kit::FighterTagFontVersion())))
   {
-    TCacheEntry* entry = m_bound_textures[stage].get();
+    TCacheEntry* entry = bound.get();
     // If the TMEM configuration is such that this texture is more or less guaranteed to still
     // be in TMEM, then we know we can reuse the old entry without even hashing the memory
     //
@@ -1313,6 +1317,84 @@ TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
              entry->GetNumLevels() > 1, entry->format == TextureFormat::RGBA8);
 
   return entry.get();
+}
+
+void TextureCacheBase::ForgetBindings()
+{
+  for (auto& bound : m_bound_textures)
+    bound.reset();
+}
+
+void TextureCacheBase::NoteSkippedPlate(u32 address)
+{
+  auto& memory = Core::System::GetInstance().GetMemory();
+  const std::span<const u8> ram(memory.GetRAM(), memory.GetRamSizeReal());
+  // EFB destinations are 32-byte aligned. Bound even a malformed image's candidate list.
+  if (m_cpu_tags.size() < 16 && address < ram.size() && ram.size() - address > 0x500 &&
+      ram[address + 0x500] == 0x1a && !Orca::UX::FighterTagText(ram.subspan(address)).empty())
+    m_cpu_tags.try_emplace(address);
+}
+
+void TextureCacheBase::RefreshFighterTags(bool machine_image)
+{
+  if (!machine_image && m_cpu_tags.empty())
+    return;
+
+  auto& system = Core::System::GetInstance();
+  auto& memory = system.GetMemory();
+  const std::span<const u8> ram(memory.GetRAM(), memory.GetRamSizeReal());
+  if (machine_image)
+  {
+    // Only a portable image lacks the history of copy destinations. Search MEM1 once at
+    // import, never during a normal draw or a rollback. P+ puts these plates in MEM1.
+    m_cpu_tags.clear();
+    if (Orca::SessionActive())
+    {
+      for (u32 addr = 0; addr + 0x500 < ram.size() && m_cpu_tags.size() < 16; addr += 32)
+      {
+        if (ram[addr + 0x500] == 0x1a)
+          NoteSkippedPlate(addr);
+      }
+    }
+  }
+
+  const std::span<const u8> exram(memory.GetEXRAM(),
+                                  memory.GetEXRAM() ? memory.GetExRamSizeReal() : 0);
+  bool changed = machine_image;
+  for (auto it = m_cpu_tags.begin(); it != m_cpu_tags.end();)
+  {
+    const u32 address = it->first;
+    auto name = Orca::UX::FighterTagText(ram.subspan(address));
+    if (name.empty())
+    {
+      it = m_cpu_tags.erase(it);
+      changed = true;
+      continue;
+    }
+    const auto key = Orca::UX::FighterTagKey(ram, exram, address, name);
+    if (key != it->second.key || name != it->second.name)
+    {
+      it->second = {std::move(name), key};
+      changed = true;
+    }
+    ++it;
+  }
+  if (!changed)
+    return;
+
+  auto publish = [this, tags = m_cpu_tags]() mutable {
+    // A cached blank or an earlier synthetic binding must see the new identity immediately.
+    for (auto& bound : m_bound_textures)
+    {
+      if (bound && !bound->IsCopy() && (bound->fighter_font_version || tags.contains(bound->addr)))
+        bound.reset();
+    }
+    m_video_tags = std::move(tags);
+  };
+  if (system.GetFifo().DualCoreNG())
+    system.GetFifo().QueueAtStreamPosition(std::move(publish));
+  else
+    publish();
 }
 
 RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSampleSize,
@@ -1400,6 +1482,23 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
   TexAddrCache::iterator unconverted_copy = m_textures_by_address.end();
   TexAddrCache::iterator unreinterpreted_copy = m_textures_by_address.end();
 
+  // Never mix a recovery key into the pixel hash of a real EFB copy. A changed message or
+  // font cannot invalidate it, including at cleanup. Keep synthetic entries address-local.
+  const FighterTag* tag = nullptr;
+  u64 font_version = 0;
+  if (texture_info.GetRawWidth() == 100 && texture_info.GetRawHeight() == 20 &&
+      texture_info.GetTextureFormat() == TextureFormat::I4 && !texture_info.IsFromTmem() &&
+      texture_info.GetLevelCount() == 1)
+  {
+    const auto candidate = m_video_tags.find(texture_info.GetRawAddress());
+    if (candidate != m_video_tags.end())
+    {
+      tag = &candidate->second;
+      font_version = Orca::UX::Kit::FighterTagFontVersion();
+      full_hash ^= tag->key ^ (font_version * 0x9e3779b97f4a7c15ULL);
+    }
+  }
+
   while (iter != iter_range.second)
   {
     RcTcacheEntry& entry = iter->second;
@@ -1475,7 +1574,8 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
     else
     {
       // For normal textures, all texture parameters need to match
-      if (!entry->IsEfbCopy() && entry->hash == full_hash && entry->format == full_format &&
+      if (!entry->IsEfbCopy() && entry->fighter_font_version == font_version &&
+          entry->hash == full_hash && entry->format == full_format &&
           entry->native_levels >= texture_info.GetLevelCount() &&
           entry->native_width == texture_info.GetRawWidth() &&
           entry->native_height == texture_info.GetRawHeight())
@@ -1558,7 +1658,8 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
     {
       RcTcacheEntry& entry = hash_iter->second;
       // All parameters, except the address, need to match here
-      if (entry->format == full_format && entry->native_levels >= texture_info.GetLevelCount() &&
+      if (!tag && !entry->fighter_font_version && entry->format == full_format &&
+          entry->native_levels >= texture_info.GetLevelCount() &&
           entry->native_width == texture_info.GetRawWidth() &&
           entry->native_height == texture_info.GetRawHeight())
       {
@@ -1586,7 +1687,22 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
   bool skip_texture_dump = false;
   std::shared_ptr<VideoCommon::CustomTextureData> custom_texture_data = nullptr;
   VideoCommon::CustomAsset::TimeType load_time = {};
-  if (g_ActiveConfig.bHiresTextures)
+  // A seated player found the original GPU copy above. Replay skips the draw that
+  // makes it, and a portable state has no texture cache. Rebuild only on a cache miss.
+  if (tag)
+  {
+    auto pixels = Orca::UX::Kit::FighterTagPixels(tag->name, font_version);
+    if (!pixels.empty())
+    {
+      custom_texture_data = std::make_shared<VideoCommon::CustomTextureData>();
+      auto& level = custom_texture_data->m_slices.emplace_back().m_levels.emplace_back();
+      level.width = level.row_length = texture_info.GetRawWidth();
+      level.height = texture_info.GetRawHeight();
+      level.data = std::move(pixels);
+      skip_texture_dump = true;
+    }
+  }
+  else if (g_ActiveConfig.bHiresTextures)
   {
     hires_texture = HiresTexture::Search(texture_info);
     if (hires_texture)
@@ -1625,6 +1741,7 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
       CreateTextureEntry(TextureCreationInfo{base_hash, full_hash, bytes_per_block, palette_size},
                          texture_info, textureCacheSafetyColorSampleSize, custom_texture_data.get(),
                          has_arbitrary_mipmaps, skip_texture_dump);
+  entry->fighter_font_version = font_version;
   entry->hires_texture = std::move(hires_texture);
   entry->last_load_time = load_time;
   entry->texture_info_name = std::move(texture_name);
@@ -2292,6 +2409,9 @@ void TextureCacheBase::CopyRenderTargetToTexture(
   // RAM matches a rendered frame; a copy to RAM leaves the old pixels.
   if (VideoCommon_IsSkippingRender())
   {
+    if (!system.IsDualCoreMode() && tex_w == 100 && tex_h == 20 &&
+        baseFormat == TextureFormat::I4 && Orca::SessionActive())
+      NoteSkippedPlate(dstAddr);
     if (!copy_to_ram && write_ram)
     {
       if (is_xfb_copy)
@@ -2563,6 +2683,8 @@ void TextureCacheBase::CopyRenderTargetToTexture(
   {
     const u64 hash = entry->CalculateHash();
     entry->SetHashes(hash, hash);
+    if (tex_w == 100 && tex_h == 20 && baseFormat == TextureFormat::I4)
+      m_video_tags.erase(dstAddr);
     m_textures_by_address.emplace(dstAddr, std::move(entry));
   }
 }

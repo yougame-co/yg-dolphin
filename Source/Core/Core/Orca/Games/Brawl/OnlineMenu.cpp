@@ -554,6 +554,8 @@ Seen Read(const GuestMemory& m)
   Seen seen;
   if (!Pointer(m, SCENE_MANAGER))
     return seen;
+  seen.local_versus = ReadSequenceName(m) == "sqVsMelee" &&
+                      CssTitle::Wanted(m, 1) == CssTitle::Title::Game;
   const std::string scene = ReadSceneName(m);
   if (scene == "scSelctCharacter")
   {

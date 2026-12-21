@@ -325,6 +325,10 @@ void HostFileSystem::DoState(PointerWrap& p)
   // be tens of MB; Brawl's is about 37 MB). They record a journal mark instead, and loading one
   // undoes the NAND changes journaled since (Journal.cpp), with every host file closed.
   bool is_full_nand_in_state = is_full_nand_wanted && !rollback_snapshot;
+  const auto local = p.Position();
+  if (p.Layout() && p.IsWriteMode())
+    p.Layout()->mutations = m_mutations;
+  p.RequireLocal(m_nand_redirects.empty());
   p.Do(is_full_nand_in_state);
 
   if (p.IsReadMode())
@@ -369,12 +373,18 @@ void HostFileSystem::DoState(PointerWrap& p)
     }
   }
 
+  p.JoinRange(Common::JoinField::Local, local);
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Handles))
+    return p.SetMeasureMode();
+  const auto handles = p.Position();
   for (Handle& handle : m_handles)
   {
     p.Do(handle.opened);
     p.Do(handle.mode);
     p.Do(handle.wii_path);
     p.Do(handle.file_offset);
+    if (p.Network() && !p.IsReadMode())
+      return;
     if (!handle.opened)
       continue;
     const std::string host_path = BuildFilename(handle.wii_path).host_path;
@@ -385,11 +395,16 @@ void HostFileSystem::DoState(PointerWrap& p)
     {
       ERROR_LOG_FMT(IOS_FS, "Rollback load: NAND file {} for an open handle no longer exists",
                     handle.wii_path);
+      if (p.Network())
+        return p.SetMeasureMode();
       handle.opened = false;
       continue;
     }
     handle.host_file = OpenHostFile(host_path);
+    if (p.Network() && (!handle.host_file || !handle.host_file->IsOpen()))
+      return p.SetMeasureMode();
   }
+  p.JoinRange(Common::JoinField::Handles, handles);
 }
 
 void HostFileSystem::CloseHostFiles()

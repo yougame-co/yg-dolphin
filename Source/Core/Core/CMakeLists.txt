@@ -590,6 +590,8 @@ add_library(core
   Orca/Session/DirectLink.h
   Orca/Session/Events.cpp
   Orca/Session/Events.h
+  Orca/Games/Brawl/JoinHash.cpp
+  Orca/Games/Brawl/JoinHash.h
   Orca/Session/Keyframe.cpp
   Orca/Session/Keyframe.h
   Orca/Session/Online.cpp

@@ -913,12 +913,18 @@ void EmulationKernel::DoState(PointerWrap& p)
   p.Do(m_reply_queue);
   p.Do(m_last_reply_time);
   p.Do(m_ipc_paused);
-  p.Do(m_title_id);
+  p.DoSelector(m_title_id, m_title_id != Titles::MIOS);
   p.Do(m_ppc_uid);
   p.Do(m_ppc_gid);
 
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Local))
+    return p.SetMeasureMode();
   m_iosc.DoState(p);
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Local))
+    return p.SetMeasureMode();
   m_fs->DoState(p);
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   if (m_title_id == Titles::MIOS)
     return;
@@ -926,9 +932,34 @@ void EmulationKernel::DoState(PointerWrap& p)
   if (m_socket_manager)
     m_socket_manager->DoState(p);
 
-  for (const auto& entry : m_device_map)
-    entry.second->DoState(p);
+  for (const auto& [path, device] : m_device_map)
+  {
+    // Do not run a peer-driven USB scan, insertion hook or unrelated device
+    // restore. Session policy guarantees these devices are never opened.
+    if (p.Layout() && !SessionAllowsDevice(path))
+    {
+      // WD overrides IsOpened() to request unconditional Update() calls.
+      // Check actual opens and live descriptors, independent of that scheduling hint.
+      p.RequireLocal(!device->Device::IsOpened() &&
+                     std::ranges::find(m_fdmap, device) == m_fdmap.end());
+      if (p.Network())
+        p.SkipInactive();
+      else
+      {
+        const auto start = p.Position();
+        device->DoState(p);
+        p.JoinRange(Common::JoinField::Inactive, start);
+      }
+    }
+    else
+      device->DoState(p);
+    if (p.Network() && !p.IsReadMode())
+      return;
+  }
 
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Handles))
+    return p.SetMeasureMode();
+  const auto descriptors = p.Position();
   if (p.IsReadMode())
   {
     for (u32 i = 0; i < IPC_MAX_FDS; i++)
@@ -939,12 +970,17 @@ void EmulationKernel::DoState(PointerWrap& p)
       {
         auto device_type = Device::DeviceType::Static;
         p.Do(device_type);
+        if (Orca::SessionActive() && device_type != Device::DeviceType::Static)
+          return p.SetMeasureMode();
         switch (device_type)
         {
         case Device::DeviceType::Static:
         {
           std::string device_name;
           p.Do(device_name);
+          if (Orca::SessionActive() && (!SessionAllowsDevice(device_name) ||
+                                        !GetDeviceByName(device_name)))
+            return p.SetMeasureMode();
           m_fdmap[i] = GetDeviceByName(device_name);
           break;
         }
@@ -975,15 +1011,18 @@ void EmulationKernel::DoState(PointerWrap& p)
         if (device_type == Device::Device::DeviceType::Static)
         {
           std::string device_name = descriptor->GetDeviceName();
+          p.RequireLocal(SessionAllowsDevice(device_name));
           p.Do(device_name);
         }
         else
         {
+          p.RequireLocal(false);
           descriptor->DoState(p);
         }
       }
     }
   }
+  p.JoinRange(Common::JoinField::Handles, descriptors);
 }
 
 IOSC& Kernel::GetIOSC()

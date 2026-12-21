@@ -19,7 +19,7 @@
 
 namespace Orca::Net
 {
-// Network joins contain only controller inputs and typed Orca UI events. They never contain
+// Replays contain only controller inputs and typed Orca UI events. They never contain
 // Dolphin device state, RAM images, NAND files, host addresses or arbitrary memory writes.
 constexpr size_t MAX_REPLAY_FRAMES = 60 * 60 * 60;
 
@@ -125,7 +125,15 @@ inline bool ValidRoomTeams(u32 teams)
 
 struct ReplayArchive
 {
-  // Local verification state, deliberately absent from every wire/file codec.
+  // First verified checkpoint sample. A reader recognizes the unverified
+  // prefix by the absence of earlier samples, including after repacking.
+  void VerifiedJoin(int frame, u64 value)
+  {
+    checksums.clear();
+    checksums.emplace(frame, value);
+  }
+
+  // Local verification state, deliberately absent from the drop-in archive.
   std::map<int, u64> checksums;
   u64 origin_hash = 0;
   u64 target_hash = 0;

@@ -48,6 +48,7 @@ void ESCore::TitleImportExportContext::DoState(PointerWrap& p)
   p.Do(content.id);
   p.Do(content.iv);
   p.Do(content.buffer);
+  p.RequireLocal(!valid && !content.valid && content.buffer.empty());
 }
 
 ReturnCode ESCore::ImportTicket(const std::vector<u8>& ticket_bytes,

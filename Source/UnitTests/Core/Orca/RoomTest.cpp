@@ -31,6 +31,7 @@
 #include "Common/HttpRequest.h"
 #include "Common/Logging/LogManager.h"
 #include "Common/ScopeGuard.h"
+#include "Common/StringUtil.h"
 #include "Common/WebSocket.h"
 #include "Core/ConfigManager.h"
 #include "Core/HW/Memmap.h"
@@ -40,6 +41,7 @@
 #include "Core/Orca/Session/DirectLink.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RelayQueue.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Session/YouGameRoom.h"
@@ -4573,6 +4575,90 @@ TEST_F(OrcaRoomRuntime, QuitCancelsATicketRefreshAndAttemptsLeave)
   EXPECT_TRUE(Sent(code, "leave"));
 }
 
+TEST_F(OrcaRoomRuntime, SoloHostQuitAfterDoublesDoesNotWaitForASilentRelay)
+{
+  const std::string code = "quitsolo";
+  auto room = Open(code, R"({"joining":false,"peers":3,"doubles":true,"close_delay":6})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(3) == "Friend3"; }));
+  Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+  ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty() && room->SeatName(3).empty(); }));
+  ASSERT_TRUE(room->Connected());
+
+  // MainNoGUI asks for the leave, then the emulation thread joins the room at shutdown.
+  const auto start = RoomClock::now();
+  room->LeaveNow();
+  room->Leave();
+  const auto elapsed = RoomClock::now() - start;
+  RecordProperty("join_ms", static_cast<int>(elapsed / 1ms));
+  EXPECT_LT(elapsed, 400ms);
+  EXPECT_TRUE(Sent(code, "leave"));
+  EXPECT_EQ(Request("/state/" + code).get("closes").get<double>(), 1);
+}
+
+TEST_F(OrcaRoomRuntime, SoloHostQuitDoesNotWaitForAStalledLeaveUpgrade)
+{
+  const std::string code = "quitdown";
+  auto room = Open(code, R"({"joining":false})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(1) == "Friend"; }));
+  Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+  ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty(); }));
+  Action(code, R"({"upgrade_delay":6})");
+  room->TestDropConnection();
+  ASSERT_TRUE(Wait([&] { return Request("/state/" + code).get("closes").get<double>() == 1; }));
+
+  const auto start = RoomClock::now();
+  room->LeaveNow();
+  room->Leave();
+  const auto elapsed = RoomClock::now() - start;
+  RecordProperty("join_ms", static_cast<int>(elapsed / 1ms));
+  EXPECT_LT(elapsed, 1s);
+  EXPECT_EQ(Connections(code), 2);
+}
+
+TEST_F(OrcaRoomRuntime, HostQuitDeliversLeaveAndNormalCloseAfterDelayedUpgrade)
+{
+  struct Case
+  {
+    std::string code;
+    std::string config;
+    bool occupied;
+    int delay_ms;
+    bool quit = true;
+  };
+  const Case cases[] = {
+      {"quitslow", R"({"joining":false})", false, 350},
+      {"quitcup", R"({"joining":false,"tourney":1})", false, 350},
+      {"quitbusy", R"({"joining":false})", true, 350},
+      // These paths must still allow upgrades beyond the solo process-quit deadline.
+      {"cuplong", R"({"joining":false,"tourney":1})", false, 850},
+      {"busylong", R"({"joining":false})", true, 850},
+      {"leavelong", R"({"joining":false})", false, 850, false},
+  };
+  for (const auto& [code, config, occupied, delay_ms, quit] : cases)
+  {
+    SCOPED_TRACE(code);
+    auto room = Open(code, config, false);
+    ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->SeatName(1) == "Friend"; }));
+    if (!occupied)
+    {
+      Action(code, fmt::format(R"({{"message":{}}})", RosterMessage("leave", false, false)));
+      ASSERT_TRUE(Wait([&] { return room->SeatName(1).empty(); }));
+    }
+    Action(code, fmt::format(R"({{"upgrade_delay":{}}})", delay_ms / 1000.0));
+    room->TestDropConnection();
+    ASSERT_TRUE(Wait([&] { return Request("/state/" + code).get("closes").get<double>() == 1; }));
+
+    if (quit)
+      room->LeaveNow();
+    room->Leave();
+    EXPECT_TRUE(Sent(code, "leave"));
+    const auto closes = Request("/state/" + code).get("close_codes").get<picojson::array>();
+    ASSERT_EQ(closes.size(), 2u);
+    EXPECT_EQ(closes[0].get<double>(), 4001);
+    EXPECT_EQ(closes[1].get<double>(), 1000);
+  }
+}
+
 TEST_F(OrcaRoomRuntime, LeaveNowSendsTheLeaveWithoutWaitingForIt)
 {
   const std::string code = "leavenow1";
@@ -5720,6 +5806,46 @@ ReplayArchive FriendsReplay(int first, int current, int friends = 0)
 }
 }
 
+namespace Orca::Test
+{
+void CheckVersusDropIn(const std::vector<Net::Pads>& log, int keyframe);
+}
+
+TEST(OrcaRoom, LocalVersusRestoresP2WhenTheWaitingFriendLeaves)
+{
+  FriendsHeadlessCore core;
+  const ScopedEnv stdio("YOUGAME_STDIO", "1");
+  const ScopedEnv virtual_only("ORCA_VIRTUAL_PAD_ONLY", "1");
+  Orca::UX::StartControllerStreamFromStdio();
+  const Common::ScopeGuard cleanup([] { Orca::UX::StopControllerStream(); });
+  std::string buttons;
+  for (int i = 0; i < 17; ++i)
+    buttons += fmt::format(R"({}{{"value":{},"pressed":{}}})", i ? "," : "", i == 0 ? 1 : 0, i == 0);
+  for (const bool packing : {false, true})
+  {
+    SCOPED_TRACE(packing);
+    Orca::Bridge::Route({fmt::format(
+        R"(yg {{"push":{{"type":"controllers","snapshot":{{"schema":1,"session":"versus",)"
+        R"("sequence":{},"sentAt":1000,"receivedAt":0,"owned":false,"suspended":false,)"
+        R"("ports":[],"pads":[{{"mapping":"standard","index":0,"seat":0,"axes":[0,0,0,0],"buttons":[{}]}},)"
+        R"({{"mapping":"standard","index":1,"seat":1,"axes":[0,0,0,0],"buttons":[{}]}}]}}}}}})",
+        packing ? 2 : 1, buttons, buttons)});
+    auto store = MakeHttpKeyframeStore([](bool, std::string*, std::string*, std::string*) {
+      return false;
+    });
+    const auto [capture, log] = Rollback::OnlineMatch::PumpCanceledJoinForTest(
+        core.system, FriendsReplay(0, 302), packing,
+        [](int) { return EncodePad(Orca::UX::LocalPad(true).value_or(Orca::UX::NeutralPad())); },
+        std::move(store));
+    ASSERT_GE(log.size(), 2u);
+    EXPECT_EQ(log[0][1], UNPLUGGED_PAD);
+    EXPECT_EQ(DecodePad(log[1][1]).button, PAD_BUTTON_A);
+    ASSERT_EQ(capture, 2);
+    ASSERT_EQ(log.size(), 62u);
+    Orca::Test::CheckVersusDropIn(log, capture);
+  }
+}
+
 TEST_F(OrcaRoomRuntime, LaunchJoinHostGoneBeforeCapsEndsAtTheBoundary)
 {
   FriendsHeadlessCore core;
@@ -6799,26 +6925,298 @@ TEST_P(OrcaRoomStallRuntime, CasualStallsKeepTheBudgetAndSilenceLimit)
 }
 
 
-TEST(OrcaDoublesAdmission, WindowFillsEarlyAndLateArrivalsWaitForMenus)
+// A doubles host at the menus with friends waiting since `since` (FriendsBatchReady).
+static bool BatchReady(RoomClock::duration waited, int waiting, int coming = 0, int others = -1,
+                       bool on_menus = true, int plugging = 0, int local_seats = 1)
 {
-  using Rollback::OnlineMatch::FriendsBatch;
-  const auto now = RoomClock::time_point{};
-  FriendsBatch batch;
-  EXPECT_FALSE(batch.Ready(true, 1, 0, false, now));
-  EXPECT_FALSE(batch.Ready(true, 2, 0, false, now + 1s));
-  EXPECT_TRUE(batch.Ready(true, 3, 0, false, now + 1s));
-  batch.Clear();
-  EXPECT_FALSE(batch.Ready(false, 3, 0, false, now));
-  EXPECT_FALSE(batch.Ready(false, 3, 0, false, now + 30s));
-  EXPECT_TRUE(batch.Ready(true, 3, 0, false, now + 31s));
-  EXPECT_FALSE(batch.Ready(true, 1, 1, false, now + 32s));
-  EXPECT_TRUE(batch.Ready(false, 1, 1, true, now + 32s));
-  batch.Clear();
-  EXPECT_FALSE(batch.Ready(true, 1, 0, false, now));
-  EXPECT_FALSE(batch.Ready(true, 1, 0, false, now + 1999ms));
-  EXPECT_TRUE(batch.Ready(true, 1, 0, false, now + 2s));
+  const auto since = RoomClock::time_point{} + 1h;
+  return Rollback::OnlineMatch::FriendsBatchReady({.on_menus = on_menus,
+                                                   .waiting = waiting,
+                                                   .plugging = plugging,
+                                                   .now = since + waited,
+                                                   .since = since,
+                                                   .local_seats = local_seats,
+                                                   .others = others < 0 ? waiting : others,
+                                                   .coming = coming});
 }
 
+TEST(OrcaDoublesAdmission, WindowFillsEarlyAndLateArrivalsWaitForMenus)
+{
+  // Three friends at once fill the room: no window.
+  EXPECT_TRUE(BatchReady(0s, 3));
+  // Off the menus the batch never goes, however long the friends waited.
+  EXPECT_FALSE(BatchReady(0s, 3, 0, -1, false));
+  EXPECT_FALSE(BatchReady(30s, 3, 0, -1, false));
+  // Another friend still plugging in: wait for it, at the menus or not.
+  EXPECT_FALSE(BatchReady(30s, 1, 0, -1, true, 1));
+  // A recovering seat never waits for a batch.
+  EXPECT_TRUE(Rollback::OnlineMatch::FriendsBatchReady(
+      {.on_menus = false, .waiting = 1, .plugging = 1, .recovering = true}));
+  // Nobody waiting: nothing to hold.
+  EXPECT_TRUE(BatchReady(0s, 0));
+}
+
+// A friend waits and the host is at the menus; `batch_ready` as FriendsBatchReady says.
+static Rollback::OnlineMatch::JoinHold AtTheMenus(bool batch_ready)
+{
+  return Rollback::OnlineMatch::HostJoinHold(
+      {.waiting = true, .on_menus = true, .batch_ready = batch_ready});
+}
+
+// QA-127089: a late friend into a 3-4 machine room waited 2 s ("the host is in a single-player
+// mode") while the host sat at the main menu. Nothing tells the host whether more friends are
+// coming, so a lone friend waits the short grace (said as gathering), not the old two seconds.
+TEST(OrcaJoinHold, LoneFriendWaitsOnlyTheShortGrace)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_FALSE(BatchReady(0s, 1));
+  EXPECT_EQ(AtTheMenus(false), JoinHold::Gathering);
+  EXPECT_FALSE(BatchReady(JOIN_GATHER - 1ms, 1));
+  EXPECT_TRUE(BatchReady(JOIN_GATHER, 1));
+  EXPECT_EQ(AtTheMenus(true), JoinHold::None);
+  EXPECT_LT(JOIN_GATHER, JOIN_GATHER_CAP);
+  // Nobody waiting: never a hold.
+  EXPECT_EQ(HostJoinHold({.on_menus = true}), JoinHold::None);
+}
+
+TEST(OrcaJoinHold, FriendWhoFillsTheRoomGoesOnAtOnce)
+{
+  // Two friends seated, the third arrives: nobody else can come.
+  EXPECT_TRUE(BatchReady(0s, 1, 0, 3));
+  // The host plays two seats here and two friends arrive together.
+  EXPECT_TRUE(BatchReady(0s, 2, 0, 2, true, 0, 2));
+  // Even with a roster peer that hasn't said hello (a mismatched build that never will).
+  EXPECT_TRUE(BatchReady(0s, 1, 1, 3));
+  // One seat still open: the grace applies.
+  EXPECT_FALSE(BatchReady(0s, 1, 0, 2));
+}
+
+// One group invite: the run-jointime spread (two PCs pressing Join together reached the host
+// 1.39 s apart) is gathered into one capture.
+TEST(OrcaJoinHold, TwoFriendsArrivingCloseTogetherShareOneBatch)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_FALSE(BatchReady(0s, 1));
+  EXPECT_FALSE(BatchReady(1390ms, 1));
+  // B's hello at +1.39 s: both wait from A's arrival and go together at the grace.
+  EXPECT_FALSE(BatchReady(1390ms, 2));
+  EXPECT_TRUE(BatchReady(JOIN_GATHER, 2));
+}
+
+// Friends far apart get their own catch-ups, and the later one doesn't wait a second grace
+// once the first is plugged in.
+TEST(OrcaJoinHold, TwoFriendsFarApartGetTwoBatches)
+{
+  using namespace Rollback::OnlineMatch;
+  // A goes alone at the grace.
+  EXPECT_TRUE(BatchReady(JOIN_GATHER, 1));
+  // B arrives 5 s later while A is still plugging in: B waits (as gathering)...
+  EXPECT_FALSE(BatchReady(0s, 1, 0, 2, true, 1));
+  EXPECT_EQ(AtTheMenus(false), JoinHold::Gathering);
+  // ...and goes the boundary A is plugged in, 7 s after it arrived.
+  EXPECT_TRUE(BatchReady(7s, 1, 0, 2));
+}
+
+// A friend whose game is in the room but hasn't said hello yet stretches the grace to the cap.
+TEST(OrcaJoinHold, FriendOnTheWayStretchesTheWindowToItsCap)
+{
+  using namespace Rollback::OnlineMatch;
+  EXPECT_FALSE(BatchReady(JOIN_GATHER, 1, 1));
+  EXPECT_FALSE(BatchReady(JOIN_GATHER_CAP - 1ms, 1, 1));
+  // Its hello: it goes with the first friend at once.
+  EXPECT_TRUE(BatchReady(JOIN_GATHER + 300ms, 2, 0));
+  // Never past the cap, even if that friend never says hello.
+  EXPECT_TRUE(BatchReady(JOIN_GATHER_CAP, 1, 1));
+}
+
+TEST(OrcaJoinHold, HostInASinglePlayerModeHolds)
+{
+  using namespace Rollback::OnlineMatch;
+  // Single-player wins over every other reason, whatever the batch says.
+  for (const bool batch_ready : {true, false})
+  {
+    for (const bool on_menus : {true, false})
+    {
+      EXPECT_EQ(HostJoinHold({.waiting = true, .on_menus = on_menus, .single_player = true,
+                              .batch_ready = batch_ready}),
+                JoinHold::SinglePlayer);
+    }
+  }
+  // A doubles arrival parked off the menus while the host is in one, however long it waits.
+  EXPECT_EQ(HostJoinHold({.menu_waiting = true, .single_player = true}), JoinHold::SinglePlayer);
+  EXPECT_FALSE(BatchReady(30s, 1, 0, -1, false));
+}
+
+TEST(OrcaJoinHold, HostMidMatchHolds)
+{
+  using namespace Rollback::OnlineMatch;
+  // A solo host's Versus fight (FightJoinHeld).
+  EXPECT_EQ(HostJoinHold({.waiting = true, .fight_holding = true}), JoinHold::Match);
+  // A doubles host off the menus: the arrival waits in menu_waiting, the batch is never ready.
+  EXPECT_FALSE(BatchReady(0s, 1, 0, -1, false));
+  EXPECT_FALSE(BatchReady(JOIN_GATHER_CAP + 10s, 1, 0, -1, false));
+  EXPECT_EQ(HostJoinHold({.menu_waiting = true}), JoinHold::Match);
+  EXPECT_EQ(HostJoinHold({.waiting = true, .batch_ready = false}), JoinHold::Match);
+}
+
+TEST(OrcaJoinHold, BackAtTheMenusTheJoinGoesOnAtOnce)
+{
+  using namespace Rollback::OnlineMatch;
+  // Single-player, then the main menu: a friend who already waited out the grace goes at once.
+  EXPECT_FALSE(BatchReady(10s, 1, 0, -1, false));
+  EXPECT_EQ(HostJoinHold({.menu_waiting = true, .single_player = true}), JoinHold::SinglePlayer);
+  bool ready = BatchReady(10s + 16ms, 1);
+  EXPECT_TRUE(ready);
+  EXPECT_EQ(AtTheMenus(ready), JoinHold::None);
+  // A match ending at a character select a moment after the friend arrived: only the rest of
+  // the grace.
+  EXPECT_FALSE(BatchReady(1s, 1, 0, -1, false));
+  EXPECT_EQ(HostJoinHold({.menu_waiting = true}), JoinHold::Match);
+  ready = BatchReady(1s + 16ms, 1);
+  EXPECT_FALSE(ready);
+  EXPECT_EQ(AtTheMenus(ready), JoinHold::Gathering);
+  EXPECT_TRUE(BatchReady(JOIN_GATHER, 1));
+}
+
+TEST(OrcaJoinText, ShowsTheJoinPercentWithAndWithoutAHost)
+{
+  using Rollback::OnlineMatch::JoiningText;
+  EXPECT_EQ(JoiningText("Di"), "Joining Di's game...");
+  EXPECT_EQ(JoiningText(""), "Joining your friend's game...");
+  EXPECT_EQ(JoiningText("Di", 72), "Joining Di's game... 72%");
+  EXPECT_EQ(JoiningText("", 72), "Joining... 72%");
+  EXPECT_EQ(JoiningText("Di", 0), "Joining Di's game... 0%");
+  EXPECT_EQ(JoiningText("Di", -5), "Joining Di's game... 0%");
+  EXPECT_EQ(JoiningText("Di", 100), "Joining Di's game... 99%");
+  EXPECT_EQ(JoiningText("", 250), "Joining... 99%");
+  // The on-screen line drops itself whole for any non-ASCII byte: the name loses only those.
+  EXPECT_EQ(JoiningText("Jos\xc3\xa9", 72), "Joining Jos's game... 72%");
+  EXPECT_EQ(JoiningText("\xe3\x81\x95\xe3\x81\x8f\xe3\x82\x89", 72), "Joining... 72%");
+  EXPECT_EQ(JoiningText("\xe3\x81\x95\xe3\x81\x8f"), "Joining your friend's game...");
+  // A long name is cut so the percentage stays in view.
+  const std::string long_name(64, 'A');
+  const std::string line = JoiningText(long_name, 72);
+  EXPECT_EQ(line, "Joining " + std::string(21, 'A') + "...'s game... 72%");
+  EXPECT_LE(line.size(), 48u);
+  EXPECT_TRUE(std::ranges::all_of(JoiningText("Z\xc3\xab" "e \x01\x7f", 5),
+                                  Common::IsPrintableCharacter));
+  EXPECT_EQ(Rollback::OnlineMatch::ShownHostName("  Di  "), "Di");
+}
+
+TEST(OrcaJoinText, PercentUpdatesAboutOnceASecondAndNeverGoesBack)
+{
+  Rollback::OnlineMatch::JoinTextPacer pacer;
+  const auto now = std::chrono::steady_clock::time_point{} + 1h;
+  EXPECT_EQ(pacer.Due(0, now), 0);
+  // Within the second: nothing new, whatever the value.
+  EXPECT_EQ(pacer.Due(30, now + 500ms), std::nullopt);
+  EXPECT_EQ(pacer.Due(31, now + 1s), 31);
+  // Never backwards, never the same again.
+  EXPECT_EQ(pacer.Due(20, now + 3s), std::nullopt);
+  EXPECT_EQ(pacer.Due(31, now + 4s), std::nullopt);
+  EXPECT_EQ(pacer.Due(72, now + 5s), 72);
+  // Clamped to 99.
+  EXPECT_EQ(pacer.Due(140, now + 6s), 99);
+  EXPECT_EQ(pacer.Due(120, now + 7s), std::nullopt);
+  // A new join starts over.
+  pacer.Reset();
+  EXPECT_EQ(pacer.Due(5, now + 7s), 5);
+}
+
+TEST_F(OrcaRoomRuntime, HostCountsFriendsStillOnTheWay)
+{
+  const std::string code = "onway444";
+  auto room = Open(code, R"({"joining":false,"peers":3,"doubles":true,"silent":["peer3"]})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->RoundTripMs() >= 0; }));
+  // peer and peer2 said hello; peer3 is in the roster without it.
+  int seen = -1;
+  Wait([&] { return (seen = room->JoinersOnTheWay()) == 1; });
+  ASSERT_EQ(seen, 1);
+  Action(code, R"({"message":{"t":"msg","from":"peer3","d":{"k":"hello","c":"test",
+                   "r":false,"h":false,"doubles":true,"ct":"03"}}})");
+  EXPECT_TRUE(Wait([&] { return room->JoinersOnTheWay() == 0; }));
+}
+
+TEST_F(OrcaRoomRuntime, GatheringHoldIsToldAsABatchNotASinglePlayerMode)
+{
+  const std::string code = "gath444";
+  auto room = Open(code, R"({"joining":false,"peers":3,"doubles":true})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->RoundTripMs() >= 0; }));
+  const auto why = [&]() -> std::optional<std::string> {
+    std::optional<std::string> last;
+    for (const auto& m : Request("/state/" + code).get("messages").get<picojson::array>())
+    {
+      const auto& d = m.get("d");
+      if (m.get("t").to_str() == "msg" && d.is<picojson::object>() && d.get("k").to_str() == "hold")
+        last = d.contains("why") ? d.get("why").to_str() : std::string("-");
+    }
+    return last;
+  };
+  room->HoldJoins(true, false, true);
+  ASSERT_TRUE(Wait([&] { return why() == "batch"; }));
+  room->HoldJoins(true, true, true);
+  ASSERT_TRUE(Wait([&] { return why() == "fight"; }));
+  room->HoldJoins(true);
+  EXPECT_TRUE(Wait([&] { return why() == "-"; }));
+}
+
+TEST_F(OrcaRoomRuntime, JoinerHearsTheHostGathering)
+{
+  const std::string code = "gathjoin";
+  auto room = Open(code, R"({"joining":true})", true);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 1 && room->RoundTripMs() >= 0; }));
+  ASSERT_TRUE(Wait([&] {
+    for (const auto& event : room->TakePeerEvents())
+      if (event.kind == PeerEvent::Kind::Arrived && event.host)
+        return true;
+    return false;
+  }));
+  for (const char* why : {"batch", "fight", "other"})
+  {
+    SCOPED_TRACE(why);
+    Action(code, fmt::format(R"({{"message":{{"t":"msg","from":"peer","d":{{"k":"hold",
+                                 "on":true,"why":"{}"}}}}}})",
+                             why));
+    std::optional<PeerEvent> hold;
+    ASSERT_TRUE(Wait([&] {
+      for (auto& event : room->TakePeerEvents())
+        if (event.kind == PeerEvent::Kind::Hold)
+          hold = event;
+      return hold.has_value();
+    }));
+    EXPECT_TRUE(hold->holding);
+    EXPECT_EQ(hold->reason, std::string(why) == "other" ? "" : why);
+  }
+}
+
+// The host's room messages of kind `k` (to whom, and the data).
+static std::vector<std::pair<std::string, picojson::value>>
+RoomMessages(const picojson::value& state, const std::string& k)
+{
+  std::vector<std::pair<std::string, picojson::value>> out;
+  for (const auto& message : state.get("messages").get<picojson::array>())
+  {
+    const auto& data = message.get("d");
+    if (data.is<picojson::object>() && data.get("k").to_str() == k)
+      out.emplace_back(message.get("to").to_str(), data);
+  }
+  return out;
+}
+
+// The last hold the host sent: "batch", "fight", "-" (held, no reason), "off", or nothing yet.
+static std::optional<std::string> LastHold(const picojson::value& state)
+{
+  std::optional<std::string> last;
+  for (const auto& [to, d] : RoomMessages(state, "hold"))
+    last = !d.get("on").evaluate_as_boolean() ? std::string("off") :
+           d.contains("why")                ? d.get("why").to_str() :
+                                              std::string("-");
+  return last;
+}
+
+// The friends batch end to end through HostEvents: two friends said hello and a third is in the
+// roster without it. The two are held as gathering ("batch" on the wire, no capture), and the
+// third's hello fills the room: one capture, offered to all three with every port's value.
 TEST_F(OrcaRoomRuntime, DoublesBatchOffersOneCaptureWithEveryPortValue)
 {
   FriendsHeadlessCore core;
@@ -6827,9 +7225,11 @@ TEST_F(OrcaRoomRuntime, DoublesBatchOffersOneCaptureWithEveryPortValue)
     SCOPED_TRACE(queue);
     const std::string code = std::string("btch") + queue;
     auto room = Open(code, fmt::format(
-        R"({{"joining":false,"peers":3,"doubles":true,"queue":"{}"}})", queue), false);
+        R"({{"joining":false,"peers":3,"doubles":true,"queue":"{}","silent":["peer3"]}})", queue),
+        false);
     ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->RoundTripMs() >= 0; }));
     ASSERT_TRUE(room->Doubles());
+    ASSERT_TRUE(Wait([&] { return room->JoinersOnTheWay() == 1; }));
     constexpr int origin = 1524, current = 1600;
     ReplayArchive replay = FriendsReplay(origin, current);
     RoomHashGame game;
@@ -6838,33 +7238,36 @@ TEST_F(OrcaRoomRuntime, DoublesBatchOffersOneCaptureWithEveryPortValue)
       return room->FreshTicket(fresh, ticket, server, error);
     });
     const auto result = Rollback::OnlineMatch::PumpFriendsHostForTest(
-        core.system, *room, game, replay, current, {}, true, std::move(store));
+        core.system, *room, game, replay, current, {}, true, std::move(store), false,
+        [&](const std::function<void()>& host_events) {
+          // Held as gathering, nothing offered yet.
+          EXPECT_TRUE(Wait([&] { return LastHold(Request("/state/" + code)) == "batch"; }));
+          EXPECT_TRUE(RoomMessages(Request("/state/" + code), "kf").empty());
+          Action(code, R"({"message":{"t":"msg","from":"peer3","d":{"k":"hello","c":"test",
+                           "r":false,"h":false,"doubles":true,"ct":"03"}}})");
+          EXPECT_TRUE(Wait([&] {
+            host_events();
+            std::set<std::string> recipients;
+            for (const auto& [to, d] : RoomMessages(Request("/state/" + code), "kf"))
+              recipients.insert(to);
+            return recipients.size() == 3;
+          }));
+        });
     EXPECT_EQ(result.seats, (std::vector<int>{1, 2, 3}));
-    EXPECT_EQ(result.keyframe_frame, current);
     EXPECT_FALSE(result.fresh_start);
-    ASSERT_TRUE(Wait([&] {
-      const auto state = Request("/state/" + code);
-      std::set<std::string> recipients;
-      for (const auto& message : state.get("messages").get<picojson::array>())
-        if (message.get("d").is<picojson::object>() && message.get("d").get("k").to_str() == "kf")
-          recipients.insert(message.get("to").to_str());
-      return recipients.size() == 3;
-    }));
+    EXPECT_TRUE(Wait([&] { return LastHold(Request("/state/" + code)) == "off"; }));
     const auto state = Request("/state/" + code);
     std::set<std::string> captures;
     std::set<std::string> recipients;
     std::optional<std::vector<KeyframeInfo::Name>> names;
-    for (const auto& message : state.get("messages").get<picojson::array>())
+    for (const auto& [to, data] : RoomMessages(state, "kf"))
     {
-      const auto& data = message.get("d");
-      if (!data.is<picojson::object>() || data.get("k").to_str() != "kf")
-        continue;
       const auto offer = KeyframeOfferFromJson(data.get<picojson::object>());
       ASSERT_TRUE(offer);
       EXPECT_TRUE(offer->shared);
       EXPECT_EQ(offer->frame, current);
       captures.insert(offer->id);
-      recipients.insert(message.get("to").to_str());
+      recipients.insert(to);
       if (!names)
         names = offer->names;
       EXPECT_EQ(offer->names, *names);
@@ -6880,6 +7283,45 @@ TEST_F(OrcaRoomRuntime, DoublesBatchOffersOneCaptureWithEveryPortValue)
     EXPECT_EQ(captures.size(), 1u);
     EXPECT_EQ(recipients.size(), 3u);
   }
+}
+
+// A lone doubles friend (a real one, who said hello) through HostEvents: held as gathering for
+// the short grace only, then offered its keyframe, well before the old two-second window.
+TEST_F(OrcaRoomRuntime, LoneDoublesFriendGoesOnAfterTheGraceNotTheCap)
+{
+  using namespace Rollback::OnlineMatch;
+  FriendsHeadlessCore core;
+  const std::string code = "lone444";
+  auto room = Open(code, R"({"joining":false,"doubles":true})", false);
+  ASSERT_TRUE(Wait([&] { return room->Seat() == 0 && room->RoundTripMs() >= 0; }));
+  ASSERT_TRUE(room->Doubles());
+  ASSERT_EQ(room->JoinersOnTheWay(), 0);
+  constexpr int origin = 1524, current = 1600;
+  ReplayArchive replay = FriendsReplay(origin, current);
+  RoomHashGame game;
+  auto store = MakeHttpKeyframeStore([&](bool fresh, std::string* ticket, std::string* server,
+                                        std::string* error) {
+    return room->FreshTicket(fresh, ticket, server, error);
+  });
+  const auto start = RoomClock::now();
+  std::optional<RoomClock::duration> offered;
+  const auto result = PumpFriendsHostForTest(
+      core.system, *room, game, replay, current, {}, true, std::move(store), false,
+      [&](const std::function<void()>& host_events) {
+        EXPECT_TRUE(Wait([&] { return LastHold(Request("/state/" + code)) == "batch"; }));
+        EXPECT_TRUE(Wait([&] {
+          host_events();
+          if (RoomMessages(Request("/state/" + code), "kf").empty())
+            return false;
+          offered = RoomClock::now() - start;
+          return true;
+        }));
+      });
+  ASSERT_TRUE(offered);
+  EXPECT_GE(*offered, JOIN_GATHER);
+  EXPECT_LT(*offered, JOIN_GATHER_CAP);
+  EXPECT_EQ(result.seats, (std::vector<int>{1}));
+  EXPECT_TRUE(Wait([&] { return LastHold(Request("/state/" + code)) == "off"; }));
 }
 
 TEST_F(OrcaRoomRuntime, CasualDoublesUsesAllFourSeats)
@@ -7762,6 +8204,50 @@ TEST(OrcaRoom, CoRosterAccessorsUseLocalOrdinalOrder)
   EXPECT_EQ(trace[0].local_indices, (std::array<int, MAX_SEATS>{0, -1, 2, 1}));
   EXPECT_EQ(trace[0].groups[2], (std::vector<int>{0, 3, 2}));
   EXPECT_TRUE(trace[0].groups[1].empty());
+}
+
+TEST(OrcaRoom, RebuildTracksMachinesJoiningAndLeavingWithCoSeats)
+{
+  // The host has a second controller on seat 3 throughout the guest's rebuild.
+  picojson::value welcome;
+  ASSERT_TRUE(picojson::parse(welcome, CoRoster("welcome", true, false, true)).empty());
+  welcome.get<picojson::object>()["room"] = picojson::value(picojson::object{
+      {"queue", picojson::value("private")}, {"doubles", picojson::value(true)}});
+  picojson::value grown;
+  const auto pair = CoRoster("lobby", true, false, true);
+  ASSERT_TRUE(picojson::parse(grown, pair).empty());
+  grown.get<picojson::object>()["participants"].get<picojson::array>().emplace_back(
+      picojson::object{{"connectionId", picojson::value("third")}, {"slot", picojson::value(2.0)}});
+
+  std::vector<bool> multi_peer;
+  std::shared_ptr<const std::atomic<bool>> watch;
+  TraceRoomForTest(TraceOptions(), {{RK::Message, 0, welcome.serialize()},
+                                    {RK::Message, 1, grown.serialize()},
+                                    {RK::Message, 2, pair}},
+                   [&](YouGameRoom& room) {
+                     if (!watch)
+                       watch = room.WatchMultiPeerDoubles();
+                     EXPECT_EQ(watch->load(), room.MultiPeerDoubles());
+                     multi_peer.push_back(watch->load());
+                   });
+  EXPECT_EQ(multi_peer, (std::vector<bool>{false, true, false}));
+}
+
+TEST(OrcaRoom, TwoCouchesWithFourPadsRemainTwoMachines)
+{
+  picojson::value welcome;
+  ASSERT_TRUE(picojson::parse(welcome, CoRoster("welcome", true, false, false)).empty());
+  welcome.get<picojson::object>()["room"] = picojson::value(picojson::object{
+      {"queue", picojson::value("private")}, {"doubles", picojson::value(true)}});
+  const auto trace = TraceRoomForTest(
+      TraceOptions(), {{RK::Message, 0, welcome.serialize()},
+                       {RK::Message, 1, CoRoster("lobby", true, true, true)}},
+      [](YouGameRoom& room) {
+        EXPECT_TRUE(room.Doubles());
+        EXPECT_FALSE(room.WatchMultiPeerDoubles()->load());
+      });
+  ASSERT_EQ(trace.size(), 2u);
+  EXPECT_EQ(trace.back().local_indices, (std::array<int, MAX_SEATS>{0, 0, 1, 1}));
 }
 
 TEST(OrcaRoom, CoRosterArrivesAndLeavesAsAGroup)
@@ -9913,4 +10399,264 @@ TEST(OrcaRelayQueue, StarvedSeatIsReportedOncePerStretch)
   Orca::Net::RelayStarve bulk;
   EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 0.0, 10).empty());
   EXPECT_TRUE(Orca::Net::WatchStarved(bulk, behind, none, 1, 20.0, 10).empty());
+}
+
+namespace
+{
+std::string TraceAttempt(bool fourth)
+{
+  const std::string ids = fourth ? "1:a;1:b;2:me;1:c;" : "1:a;1:b;2:me;0:;";
+  return KeyframeHash(std::vector<u8>(ids.begin(), ids.end())) + std::string(32, 'a');
+}
+
+std::vector<RoomTestStep> StateWelcome(const std::string& queue, bool fourth = false)
+{
+  const auto welcome = fmt::format(
+      R"({{"t":"welcome","me":"me","host":"a","lifecycle":"game",
+          "room":{{"queue":"{}","doubles":true,"size":4}},
+          "players":[{{"id":"a"}},{{"id":"b"}},{{"id":"me"}}{}],
+          "participants":[{{"id":"a","connectionId":"a","slot":0}},
+                          {{"id":"b","connectionId":"b","slot":1}},
+                          {{"id":"me","connectionId":"me","slot":2}}{}]}})",
+      queue, fourth ? R"(,{"id":"c"})" : "",
+      fourth ? R"(,{"id":"c","connectionId":"c","slot":3})" : "");
+  std::vector<RoomTestStep> steps{{RK::Message, 0, welcome}};
+  for (const std::string id : {"a", "b", "c"})
+  {
+    if (id == "c" && !fourth)
+      continue;
+    steps.push_back({RK::Message, 1, fmt::format(
+        R"({{"t":"msg","from":"{}","d":{{"k":"hello","c":"test","h":{},"doubles":true,"sv":"{}"}}}})",
+        id, id == "a", StateBuild())});
+  }
+  steps.push_back({RK::Message, 5, fmt::format(
+      R"({{"t":"msg","from":"a","d":{{"k":"sc","v":"{}","f":600,"a":"{}"}}}})", StateBuild(), TraceAttempt(fourth))});
+  return steps;
+}
+
+RoomTestStep BallotReply(const char* from, std::string value, int ms = 100, bool fourth = false)
+{
+  return {RK::Message, ms, fmt::format(
+      R"({{"t":"msg","from":"{}","d":{{"k":"sv","seat":1,"v":"{}","f":600,"a":"{}"}}}})", from, value, TraceAttempt(fourth))};
+}
+
+bool AcceptsState(const std::vector<RoomTestStep>& steps)
+{
+  auto options = TraceOptions();
+  options.pplus = true;
+  bool accepted = false;
+  TraceRoomForTest(options, steps, [&](YouGameRoom& room) {
+    accepted = !room.AgreedState(600, room.StateAttempt(600)).empty();
+  });
+  return accepted;
+}
+}
+
+TEST(OrcaRoom, JoinStateRequiresPrivateWelcomeAndAllIndependentVotes)
+{
+  const std::string hash = std::string(96, 'a') + "3";
+  for (const auto queue : {"private", "ranked", "casual", "unknown", ""})
+  {
+    auto steps = StateWelcome(queue);
+    steps.push_back(BallotReply("a", hash));
+    steps.push_back(BallotReply("a", hash));  // Forged seat 1 in a host message has no weight.
+    EXPECT_FALSE(AcceptsState(steps));
+    steps.push_back(BallotReply("b", hash));
+    EXPECT_EQ(AcceptsState(steps), std::string_view(queue) == "private");
+    steps.insert(steps.begin(), {RK::Tournament, 0});
+    EXPECT_FALSE(AcceptsState(steps));
+  }
+}
+
+TEST(OrcaRoom, JoinStateDeltaNeedsAllOriginsAndIndependentVotes)
+{
+  const std::string digest(64, 'b');
+  const std::string vote = std::string(96, 'a') + "3";
+  auto steps = StateWelcome("private", true);
+  steps.push_back(BallotReply("a", vote, 100, true));
+  steps.push_back(BallotReply("b", vote, 100, true));
+  steps.push_back(BallotReply("c", "waiting", 100, true));
+  const auto advertise = [&](const char* from, const std::string& value) {
+    return RoomTestStep{RK::Message, 110, fmt::format(
+        R"({{"t":"msg","from":"{}","d":{{"k":"sd1","v":"{}","f":600,"a":"{}"}}}})",
+        from, value, TraceAttempt(true))};
+  };
+  const auto check = [&](bool delta, bool agreed) {
+    auto options = TraceOptions();
+    options.pplus = true;
+    bool supported = false;
+    bool voted = false;
+    TraceRoomForTest(options, steps, [&](YouGameRoom& room) {
+      room.AdvertiseStateOrigin(digest);
+      const auto attempt = room.StateAttempt(600);
+      supported = room.CanDeltaState(600, attempt, digest);
+      voted = !room.AgreedState(600, attempt).empty();
+      EXPECT_FALSE(room.CanDeltaState(600, TraceAttempt(false), digest));
+    });
+    EXPECT_EQ(supported, delta);
+    EXPECT_EQ(voted, agreed);
+  };
+  steps.push_back(advertise("a", digest));
+  steps.push_back(advertise("b", digest));
+  check(false, true);  // Legacy newcomer still permits full.
+  steps.push_back(advertise("c", std::string(64, 'c')));
+  check(false, true);
+  steps.back() = advertise("c", digest);
+  check(true, true);
+  steps.push_back(BallotReply("b", std::string(96, 'd') + "3", 120, true));
+  check(true, false);  // Matching baselines never authorize a conflicting K.
+  steps.pop_back();
+  steps.push_back(advertise("c", std::string(64, 'c')));
+  check(false, true);
+}
+
+TEST(OrcaRoom, JoinStateTimeoutDisagreementLeaveAndTwoNewcomers)
+{
+  const auto fourth_reply = [](const char* id, std::string v, int ms = 100) {
+    return BallotReply(id, v, ms, true);
+  };
+  const std::string hash = std::string(96, 'a') + "3";
+  auto steps = StateWelcome("private", true);
+  steps.push_back(fourth_reply("a", hash));
+  steps.push_back(fourth_reply("c", "waiting"));
+  auto hidden = steps;
+  hidden[hidden.size() - 2] = fourth_reply("a", std::string(96, 'a') + "b");
+  hidden.push_back(fourth_reply("b", std::string(96, 'a') + "b"));
+  EXPECT_FALSE(AcceptsState(hidden));
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.push_back(fourth_reply("b", hash, 6000));
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.back() = fourth_reply("b", std::string(96, 'b') + "3");
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.back() = fourth_reply("b", hash);
+  ASSERT_TRUE(AcceptsState(steps));
+  steps.push_back({RK::LeaveRoom, 120});
+  EXPECT_FALSE(AcceptsState(steps));
+}
+
+TEST(OrcaRoom, JoinStateAgreementSurvivesSlowTransferOnlyForTheSameRoster)
+{
+  const std::string vote = std::string(96, 'a') + "3";
+  auto steps = StateWelcome("private");
+  steps.push_back(BallotReply("a", vote));
+  steps.push_back(BallotReply("b", vote));
+  steps.push_back({RK::Tick, 65000});
+  ASSERT_TRUE(AcceptsState(steps));
+  auto changed = StateWelcome("private", true).front();
+  changed.milliseconds = 65001;
+  steps.push_back(changed);
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.back() = {RK::Tick, 81000};
+  EXPECT_FALSE(AcceptsState(steps));
+}
+
+TEST(OrcaRoom, JoinStateOfferKeepsReplayOnMissingVoteMismatchOrPublicWelcome)
+{
+  const std::string vote = std::string(96, 'a') + "3";
+  KeyframeInfo replay;
+  replay.frame = 660;
+  replay.id = "replay-660-01234567";
+  replay.size = 128;
+  replay.hash = "0123456789abcdef";
+  replay.key = std::string(64, '0');
+  auto image = std::make_shared<KeyframeInfo>(replay);
+  image->frame = 600;
+  image->attempt = TraceAttempt(false);
+  image->hash = "fedcba9876543210";
+  replay.checkpoint = image;
+  const auto offer = fmt::format(R"({{"t":"msg","from":"a","d":{}}})",
+                                 picojson::value(KeyframeOfferToJson(replay)).serialize());
+  for (const std::string queue : {"private", "casual", "unknown"})
+  {
+    for (const std::string reply : {vote, std::string(96, 'b') + "3", std::string{}})
+    {
+      auto steps = StateWelcome(queue);
+      steps.push_back(BallotReply("a", vote));
+      if (!reply.empty())
+        steps.push_back(BallotReply("b", reply));
+      steps.push_back({RK::Message, reply.empty() ? 6000 : 500, offer});
+      auto options = TraceOptions();
+      options.pplus = true;
+      const auto trace = TraceRoomForTest(options, steps);
+      ASSERT_EQ(trace.back().events.size(), 1u);
+      const auto& event = trace.back().events.front();
+      ASSERT_EQ(event.kind, PeerEvent::Kind::Keyframe);
+      EXPECT_EQ(event.keyframe.id, replay.id);
+      EXPECT_EQ(bool(event.keyframe.checkpoint), queue == "private" && reply == vote);
+    }
+  }
+}
+
+TEST(OrcaRoom, JoinStateOldAttemptOrChangedRosterCannotAuthorize)
+{
+  const std::string hash = std::string(96, 'b') + "3";
+  auto steps = StateWelcome("private");
+  steps.push_back(BallotReply("a", hash));
+  auto old = BallotReply("b", hash);
+  const auto pos = old.text.find(TraceAttempt(false));
+  ASSERT_NE(pos, std::string::npos);
+  old.text[pos + 47] = 'b';
+  steps.push_back(old);
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.push_back(BallotReply("b", hash));
+  ASSERT_TRUE(AcceptsState(steps));
+  auto fourth = StateWelcome("private", true);
+  auto reconnect = steps;
+  auto again = StateWelcome("private");
+  for (auto& step : again)
+  {
+    step.milliseconds += 200;
+    reconnect.push_back(step);
+  }
+  reconnect.push_back(BallotReply("a", hash, 300));
+  reconnect.push_back(BallotReply("b", hash, 300));
+  EXPECT_FALSE(AcceptsState(reconnect));
+  steps.push_back(fourth.front());
+  EXPECT_FALSE(AcceptsState(steps));
+  steps.push_back(BallotReply("a", hash));
+  steps.push_back(BallotReply("b", hash));
+  EXPECT_FALSE(AcceptsState(steps));
+}
+
+TEST(OrcaRoom, JoinStateOwnSocketLossRequiresWelcomeAndFreshBallot)
+{
+  auto options = TraceOptions();
+  options.pplus = true;
+  options.recovery_enabled = true;
+  const std::string vote = std::string(96, 'a') + "3";
+  auto steps = StateWelcome("private");
+  steps.push_back(BallotReply("a", vote));
+  steps.push_back(BallotReply("b", vote));
+  steps.push_back({RK::Tick, 40000});
+  ASSERT_TRUE(AcceptsState(steps));
+  steps.push_back({RK::SocketClose, 41000});
+  steps.push_back({RK::Tick, 44000});
+  auto check = [&](bool eligible, bool agreed) {
+    size_t index = 0;
+    return TraceRoomForTest(options, steps, [&](YouGameRoom& room) {
+      if (++index != steps.size())
+        return;
+      EXPECT_EQ(room.CanShareState(), eligible);
+      EXPECT_EQ(!room.AgreedState(600, room.StateAttempt(600)).empty(), agreed);
+    });
+  };
+  ASSERT_TRUE(check(false, false).back().reconnecting);
+  auto again = StateWelcome("private");
+  for (auto& step : again)
+  {
+    step.milliseconds += 45000;
+    steps.push_back(step);
+  }
+  steps.push_back(BallotReply("a", vote, 45100));
+  steps.push_back(BallotReply("b", vote, 45100));
+  check(true, false);  // Resending the previous request and replies cannot revive it.
+  for (auto step : {again.back(), BallotReply("a", vote), BallotReply("b", vote)})
+  {
+    step.milliseconds = 45200;
+    const auto pos = step.text.find(TraceAttempt(false));
+    ASSERT_NE(pos, std::string::npos);
+    step.text[pos + 47] = 'b';
+    steps.push_back(step);
+  }
+  check(true, true);
 }

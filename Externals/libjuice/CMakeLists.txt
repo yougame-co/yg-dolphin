@@ -69,6 +69,41 @@ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // lo
 
 		} else if (msg->msg_method == STUN_METHOD_ALLOCATE &&]=])
   elseif(NOT ORCA_JUICE_UNPATCHED AND JUICE_PATCH_FILE STREQUAL "conn_poll")
+    if(WIN32)
+      # WSAPoll can raise STATUS_INVALID_HANDLE before it returns WSAENOTSOCK. The poll
+      # thread owns its socket snapshot from prepare through process, including the
+      # unlocked wait. Retire removed connections under the existing registry mutex and
+      # close them at the next prepare, or after join if the poll thread exited early.
+      juice_replace_once(source [=[	socket_t interrupt_sock;]=] [=[	socket_t interrupt_sock;
+	struct conn_impl *retired;]=])
+      juice_replace_once(source [=[	socket_t udp_sock;]=] [=[	socket_t udp_sock;
+	struct conn_impl *next_retired;]=])
+      juice_replace_once(source [=[void conn_poll_registry_cleanup(conn_registry_t *registry) {]=]
+        [=[static void close_retired(registry_impl_t *impl) {
+	while (impl->retired) {
+		conn_impl_t *conn = impl->retired;
+		impl->retired = conn->next_retired;
+		closesocket(conn->udp_sock);
+		if (conn->tcp_sock != INVALID_SOCKET)
+			closesocket(conn->tcp_sock);
+		free(conn);
+	}
+}
+
+void conn_poll_registry_cleanup(conn_registry_t *registry) {]=])
+      juice_replace_once(source [=[	thread_join(registry_impl->thread, NULL);]=]
+        [=[	thread_join(registry_impl->thread, NULL);
+	close_retired(registry_impl);]=])
+      juice_replace_once(source [=[	mutex_lock(&registry->mutex);
+	nfds_t size = 1;]=] [=[	mutex_lock(&registry->mutex);
+	close_retired(registry->impl);
+	nfds_t size = 1;]=])
+      juice_replace_once(source [=[	closesocket(conn_impl->udp_sock);
+	closesocket(conn_impl->tcp_sock);
+	free(agent->conn_impl);]=] [=[	registry_impl_t *impl = conn_impl->registry->impl;
+	conn_impl->next_retired = impl->retired;
+	impl->retired = conn_impl;]=])
+    endif()
     juice_replace_once(source [=[			if ((ret = conn_poll_recv_udp(conn_impl->udp_sock, buffer, BUFFER_SIZE,
 							&src)) <= 0) {
 				break;

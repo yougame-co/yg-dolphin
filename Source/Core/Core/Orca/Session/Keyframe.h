@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <span>
 #include <functional>
 #include <map>
 #include <memory>
@@ -16,9 +20,8 @@
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Rollback/Rollback.h"
 
-// Network drop-in transfers are bounded controller-input replays with typed UI events. Each
-// machine restores its own local boot snapshot and executes the replay before joining live play.
-// NAND helpers below serve local snapshots only; no NAND or Dolphin state is accepted from peers.
+// Every drop-in has a bounded controller replay. A private P+ room can additionally offer
+// a voted checkpoint. NAND helpers are local only, including for checkpoint loads.
 namespace Orca::Net
 {
 // One file or folder of the session NAND, by its '/'-separated path under the NAND root.
@@ -127,6 +130,12 @@ public:
   // Every frame decoded so far, from Info()->first_frame.
   ReplayArchive& Archive() { return m_archive; }
   const std::map<int, u64>& Checksums() const { return m_checksums; }
+  // A gap before the first sample (including a late join) is unverified.
+  // This representation survives existing chunk writers and resumed streams.
+  int UnverifiedBefore() const
+  {
+    return m_checksums.empty() ? m_archive.EndFrame() : m_checksums.begin()->first;
+  }
   // The newest live frame a chunk named (ReplayChunk::live), or -1.
   int LiveFrame() const { return m_live; }
   u64 BytesRead() const { return m_bytes; }
@@ -155,6 +164,58 @@ private:
   bool m_failed = false;
 };
 
+constexpr size_t MAX_STATE_RAW = 160u << 20;
+constexpr size_t MAX_STATE_PACKED = 48u << 20;
+constexpr size_t MAX_STATE_WIRE = MAX_STATE_PACKED + 12 + 16;
+enum class JoinReason
+{
+  Pin, Filesystem, Agreement, Expired, Format, Upload, Prepared, Download, Refused, Retry, Recovered,
+  Verified, Stale
+};
+inline std::string_view JoinReasonName(JoinReason reason)
+{
+  static constexpr std::string_view names[] = {
+      "pin", "filesystem", "agreement", "expired", "format", "upload", "prepared",
+      "download", "refused", "retry", "recovered", "verified", "stale"};
+  const auto i = static_cast<size_t>(reason);
+  return i < std::size(names) ? names[i] : "unknown";
+}
+inline bool RetryJoin(bool from_state, bool retried, bool ended)
+{
+  return from_state && !retried && !ended;
+}
+inline bool PinAllowed(double elapsed_ms, size_t size)
+{
+  return elapsed_ms < 1.0 && size && size <= (8u << 20);
+}
+bool SameOrigin(const Rollback::MachineImage& pinned, const Rollback::MachineImage& origin);
+std::string StateBuild();
+u64 OriginCommitment(const std::vector<NandEntry>& entries, const Rollback::MachineImage& origin);
+bool PrepareJoinState(Rollback::MachineImage& image, const Rollback::MachineImage& origin,
+                      const Rollback::MachineImage& current);
+bool ValidJoinEvents(std::span<const u8> bytes,
+                     const std::function<bool(const std::string&)>& registered = {});
+// Created once on the checkpoint worker. Retain the captured (never live) RAM
+// together with its local digest for the lifetime of any encode or download.
+class JoinStateOrigin
+{
+public:
+  JoinStateOrigin(std::shared_ptr<const Rollback::MachineImage> image, int frame,
+                  const std::string& profile);
+  const std::string& Digest() const { return m_digest; }
+  const Rollback::MachineImage& Image() const { return *m_image; }
+
+private:
+  std::shared_ptr<const Rollback::MachineImage> m_image;
+  std::string m_digest;
+};
+
+// Pass an origin only after every participant has advertised this digest for the ballot.
+std::vector<u8> PackJoinState(const Rollback::MachineImage& image,
+                              const JoinStateOrigin* origin = nullptr);
+std::optional<Rollback::MachineImage> UnpackJoinState(const std::vector<u8>& packed,
+                                                      const JoinStateOrigin* origin = nullptr);
+
 // AES-256-GCM over a packed keyframe, so YouGame's store only holds ciphertext. The key is random
 // per keyframe and reaches the joiner only in the room's `kf` message (KeyframeInfo::key, 64 hex).
 // Body: IV (12) | ciphertext | tag (16); the frame number is authenticated too.
@@ -166,6 +227,118 @@ bool DecryptKeyframe(int frame, const std::string& key_hex, std::vector<u8>* blo
 // key, and unpacking at its frame. False, with `error` saying which, on any mismatch.
 bool OpenKeyframe(const KeyframeInfo& info, std::vector<u8> blob, int* frame, ReplayArchive* replay,
                   std::string* error);
+
+// One absolute budget on the optional worker only, across ticket refresh,
+// backoff and every HTTP attempt. The mandatory replay keeps its own lifetime.
+class StateTransfer
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  using Duration = std::chrono::milliseconds;
+  enum class Direction { Put, Get };
+  static constexpr Duration MAX_TOTAL{75000};
+
+  // Rebuilding K frames at 400 fps, then chasing a 60 fps host at 270 fps costs
+  // (K / 400) * 270 / 210. The state path pays the same chase multiplier on time
+  // through load, so compare before chase. Allow 1 s to load and verify, and on
+  // PUT reserve 4 s for GET. The receiver charges time since its ballot opened,
+  // including the host's work, without comparing clocks across machines.
+  static constexpr Duration Limit(int frames, Direction direction, Duration elapsed = {})
+  {
+    const Duration rebuild{static_cast<s64>(frames) * 1000 / 400};
+    const Duration reserve = direction == Direction::Put ? Duration{5000} : Duration{1000};
+    const auto total = std::clamp(rebuild - reserve, Duration::zero(), MAX_TOTAL);
+    return std::clamp(total - elapsed, Duration::zero(), Duration{60000});
+  }
+
+  // The replay owner polls this independently of curl (including DNS, ticket
+  // waits and a server which has stopped replying after receiving the body).
+  struct Progress
+  {
+    std::atomic<Clock::time_point> last{};
+    bool Stalled(Clock::time_point ready, Clock::time_point now) const
+    {
+      return now - std::max(ready, last.load()) >= Duration{400};
+    }
+  };
+
+  // Start the rate sample at the beginning of the leg, after compression.
+  // Ticket/retry time still counts against the absolute deadline. Use the
+  // observed PUT rate as the estimate for the other leg, never below its reserve.
+  void Track(Progress& progress, Direction direction, u64 size)
+  {
+    m_progress = &progress;
+    m_upload = direction == Direction::Put;
+    m_size = size;
+    m_started = m_now();
+  }
+
+  static bool Advance(u64 bytes)
+  {
+    auto* t = s_active;
+    if (!t || !t->m_progress || !bytes)
+      return !Stop();
+    const auto now = t->m_now();
+    if (bytes > t->m_bytes)
+    {
+      t->m_bytes = bytes;
+      t->m_progress->last = now;
+    }
+    const auto elapsed = std::chrono::duration_cast<Duration>(now - t->m_started);
+    // A clear loss need not burn a full sampling interval. Require at least
+    // 64 KiB and a 50% overrun for the early decision, so startup jitter on
+    // a borderline link still gets the normal 150 ms sample.
+    const bool early = elapsed < Duration{150};
+    if ((!early || (elapsed >= Duration{32} && bytes >= 65536)) && bytes <= t->m_size)
+    {
+      const auto leg = elapsed * static_cast<s64>(t->m_size) / static_cast<s64>(bytes);
+      const auto extra = t->m_upload ? std::max(Duration::zero(), leg - Duration{4000}) :
+                                       Duration::zero();
+      const auto available = t->m_deadline - t->m_started;
+      if (leg + extra >= (early ? available + available / 2 : available))
+        t->m_lost = true;
+    }
+    return !Stop();
+  }
+
+  StateTransfer(Clock::time_point start, Duration limit, std::function<bool()> current,
+                std::function<Clock::time_point()> now = Clock::now)
+      : m_deadline(start + limit), m_current(std::move(current)),
+        m_now(std::move(now)), m_previous(s_active)
+  {
+    s_active = this;
+  }
+  StateTransfer(const StateTransfer&) = delete;
+  ~StateTransfer() { s_active = m_previous; }
+  static bool Stop()
+  {
+    return s_active && (s_active->m_lost || s_active->m_now() >= s_active->m_deadline ||
+                        !s_active->m_current());
+  }
+  static std::optional<Clock::time_point> Deadline()
+  {
+    if (s_active)
+      return s_active->m_deadline;
+    return std::nullopt;
+  }
+  static long RemainingMs()
+  {
+    return s_active ? static_cast<long>(std::max<s64>(1, std::chrono::duration_cast<
+        std::chrono::milliseconds>(s_active->m_deadline - s_active->m_now()).count())) : 0;
+  }
+private:
+  Progress* m_progress = nullptr;
+  Clock::time_point m_started{};
+  bool m_upload = false;
+  bool m_lost = false;
+  u64 m_size = 0;
+  u64 m_bytes = 0;
+  Clock::time_point m_deadline;
+  std::function<bool()> m_current;
+  std::function<Clock::time_point()> m_now;
+  StateTransfer* m_previous;
+  static inline thread_local StateTransfer* s_active = nullptr;
+};
 
 // Where keyframes travel: the host puts one, the joiner gets it, and it's deleted once loaded. Put
 // and Get block, so call them on their own thread; the progress callback can return false to abort.

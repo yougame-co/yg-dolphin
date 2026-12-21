@@ -33,6 +33,7 @@
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/Host.h"
 #include "Core/MachineContext.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64/JitAsm.h"
@@ -263,6 +264,8 @@ void Jit64::Init()
   EnableBlockLink();
 
   jo.optimizeGatherPipe = true;
+  m_fifo_fastpath = Orca::GetEnv("YG_FIFO_FASTPATH") != "0";
+  m_fifo_burst = Orca::GetEnv("YG_FIFO_BURST") != "0";
   jo.accurateSinglePrecision = true;
   js.fastmemLoadStore = nullptr;
   js.compilerPC = 0;
