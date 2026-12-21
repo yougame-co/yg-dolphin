@@ -1,0 +1,35 @@
+{
+  "game": {"disc": "RSBE01", "revision": 2},
+  "boundary": {"address": "0x80017504", "word": "0x90170100"},
+  "audio": {
+    "nw4r": {
+      "waveAlloc": {"address": "0x801C9BFC", "word": "0x48001CB1"},
+      "seqAlloc": {"address": "0x801C9AAC", "word": "0x48001691"},
+      "streamAlloc": {"address": "0x801C9B54", "word": "0x480019A1"},
+      "setupAttach": {"address": "0x801C9C70", "word": "0x7F83E378"},
+      "stop": {"address": "0x801BC684", "word": "0x9421FFD0"}
+    }
+  },
+  "table": {
+    "at": "0x80494958", "count": 72, "first": 1, "stride": 16,
+    "nameAt": 0, "startAt": 4, "sizeAt": 8, "nameBytes": 40, "match": "present"
+  },
+  "rel_data": {
+    "at": "0x800030C8", "sections": "data+bss",
+    "idAt": 0, "nextAt": 4, "countAt": 12, "sectionsAt": 16, "bssAt": 51,
+    "stride": 8, "startAt": 0, "sizeAt": 4, "codeMask": 1,
+    "maxModules": 64, "maxSections": 64
+  },
+  "sound_heaps": [
+    {"base": "0x805A01D0", "path": [720], "offset": 0, "size": 600, "label": "sndHeapSys groups"},
+    {"base": "0x805A01D0", "path": [720], "offset": 628, "size": 16,
+     "repeat": {"count": 12, "stride": 44}, "label": "sndHeapSys frame heap"},
+    {"base": "0x805A01D0", "path": [720], "offset": 1128, "size": 156, "label": "sndHeapSys heaps"},
+    {"base": "0x805A01D0", "path": [720], "label": "sound heap",
+     "array": {"count": 12, "baseAt": 1140, "sizeAt": 1188, "stride": 4, "maxSize": 16777216}}
+  ],
+  "sound_group_table": [
+    {"base": "0x805A01D0", "path": [416], "label": "nw4r group address table",
+     "sizeFromU32": {"at": 0, "times": 8, "plus": 4, "maxCount": 65536}}
+  ]
+}
