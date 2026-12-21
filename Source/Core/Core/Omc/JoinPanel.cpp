@@ -1,0 +1,654 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/Omc/JoinPanel.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <imgui.h>
+
+#include "Common/Logging/Log.h"
+
+#include "Core/Omc/LocalPad.h"
+#include "Core/Omc/Peers.h"
+#include "Core/Omc/YouGameMatch.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
+#include "Core/Orca/UX/DialogInput.h"
+#include "Core/Orca/UX/Kit.h"
+#include "Core/Orca/UX/Overlay.h"
+#include "Core/Orca/UX/TextEntry.h"
+#include "omc/udp.h"
+
+namespace Omc::JoinPanel
+{
+namespace
+{
+namespace Kit = Orca::UX::Kit;
+namespace TextEntry = Orca::UX::TextEntry;
+using TextEntry::Key;
+
+// In overlay units.
+constexpr float WIDTH = 70, PAD = 3, GAP = 1.6f;
+constexpr std::size_t CODE_LINE = 28;  // letters that fit across the panel
+constexpr float TITLE_SIZE = 5, TEXT_SIZE = 2.8f, CODE_SIZE = 3.2f, FIELD_HEIGHT = 5.4f;
+
+enum class Page
+{
+  Closed,
+  Ask,
+  Wait,
+};
+enum class Item
+{
+  Retry,
+  Leave,
+  Find,
+  Host,
+  Code,  // the field
+  Paste,
+  Join,
+  SignOut,
+  Offline,
+  Copy,
+  Cancel,
+};
+
+struct State
+{
+  Page page = Page::Closed;
+  std::string message;
+  std::string code;
+  std::string close;  // what Item::Offline says
+  bool connected = false;  // opens on Item::Offline, the last item
+  bool retry = false;      // Item::Retry first, where it opens
+  bool lobby = false;      // the app's lobby: Item::Leave where Item::Find would be
+  bool signed_in = false;  // filled in by Draw
+  Answer answer;
+  // When Show put this page up: one that opens by itself takes no confirm press in its first second.
+  std::chrono::steady_clock::time_point shown;
+  bool from_game = false;
+  bool typing = false;
+  bool by_app = false;  // filled in by Draw
+  std::vector<Seat> seats;
+};
+std::mutex s_lock;
+State s_state;  // guarded by s_lock
+bool s_used = false;  // the same
+
+// The video thread's own.
+Page s_shown = Page::Closed;
+std::chrono::steady_clock::time_point s_shown_at;
+TextEntry::Field<OMC_CODE> s_field;
+std::size_t s_focus = 0;
+bool s_focus_changed = true;
+bool s_copied = false;
+
+// `pad_to_game`: TextEntry::SetPadToGame, for a waiting page with only Cancel (Wait).
+void Show(Page page, std::string message, std::string code, std::string close = {},
+          bool connected = false, bool retry = false, bool lobby = false, bool pad_to_game = false,
+          std::vector<Seat> seats = {})
+{
+  pad_to_game = pad_to_game && page == Page::Wait && code.empty() && !lobby;
+  {
+    std::lock_guard lock(s_lock);
+    s_used = true;
+    // A status update for this search must not drop a Cancel waiting for Live to read it, nor
+    // restart the second before a pad press counts.
+    if (s_state.page == Page::Wait && s_state.code.empty() && !s_state.lobby &&
+        page == Page::Wait && code.empty() && !lobby)
+    {
+      s_state.message = std::move(message);
+      s_state.seats = std::move(seats);
+      if (!s_state.seats.empty())
+        s_state.from_game = false;  // The roster has replaced the in-game search.
+      if (!s_state.from_game)
+        TextEntry::SetPadToGame(pad_to_game);
+      return;
+    }
+    s_state = {page,  std::move(message), std::move(code), std::move(close), connected, retry,
+               lobby, {},                 {},              std::chrono::steady_clock::now()};
+    s_state.seats = std::move(seats);
+  }
+  TextEntry::SetCapturing(page != Page::Closed);
+  TextEntry::SetPadToGame(pad_to_game);
+  TextEntry::SetTyping(false);  // A new page opens on a button.
+}
+
+std::vector<std::vector<Item>> AskRows(const State& state)
+{
+  // Copies started by the app can't be reached by join code.
+  if (state.by_app)
+    return {{state.lobby ? Item::Leave : Item::Find}, {Item::Offline}};
+  const std::vector<Item> last =
+      state.signed_in ? std::vector{Item::SignOut, Item::Offline} : std::vector{Item::Offline};
+  if (YouGame::Started())
+    return {{Item::Find}, {Item::Host}, {Item::Code}, {Item::Paste, Item::Join}, last};
+  return {{Item::Host}, {Item::Code}, {Item::Paste, Item::Join}, {Item::Offline}};
+}
+
+std::vector<std::vector<Item>> RowsOf(const State& state)
+{
+  if (state.page == Page::Ask)
+  {
+    auto rows = AskRows(state);
+    if (state.retry)
+      rows.insert(rows.begin(), {Item::Retry});
+    if (state.connected && !state.lobby)
+      rows.insert(rows.end() - 1, {Item::Leave});  // Keep playing stays last for Escape and B.
+    return rows;
+  }
+  if (state.lobby)
+    return {{Item::Leave}};
+  if (state.code.empty())
+    return {{Item::Cancel}};
+  return {{Item::Copy, Item::Cancel}};
+}
+
+std::string_view LabelOf(Item item, const State& state)
+{
+  switch (item)
+  {
+  case Item::Retry:
+    return "Try again";
+  case Item::Leave:
+    return "Leave";
+  case Item::Find:
+    return "Find a match";
+  case Item::Host:
+    return "Host";
+  case Item::Code:
+    return "Join code";
+  case Item::Paste:
+    return "Paste";
+  case Item::Join:
+    return "Join";
+  case Item::SignOut:
+    return "Sign out";
+  case Item::Offline:
+    return state.close;
+  case Item::Copy:
+    return s_copied ? "Copied" : "Copy";
+  case Item::Cancel:
+    return "Cancel";
+  }
+  return "";
+}
+
+void Choose(Choice choice, std::string code = {})
+{
+  std::lock_guard lock(s_lock);
+  s_state.answer = {choice, std::move(code), s_state.from_game};
+}
+
+// The clipboard is touched here only: a press of Copy or Paste.
+void Press(Item item, const State& state)
+{
+  switch (item)
+  {
+  case Item::Retry:
+    Choose(Choice::Retry);
+    break;
+  case Item::Leave:
+    Choose(state.lobby ? Choice::Lobby : Choice::Leave);
+    break;
+  case Item::Find:
+    Choose(Choice::Find);
+    break;
+  case Item::Host:
+    Choose(Choice::Host);
+    break;
+  case Item::Paste:
+    if (const char* text = ImGui::GetClipboardText())
+    {
+      std::string_view code = text;
+      code.remove_prefix(std::min(code.find_first_not_of(" \t\r\n"), code.size()));
+      s_field.Set(code.substr(0, code.find_first_of(" \t\r\n")));
+      TextEntry::ForgetImGuiText();
+    }
+    break;
+  case Item::Code:
+  case Item::Join:
+    if (s_field.Length() > 0)
+      Choose(Choice::Join, std::string(s_field.View()));
+    break;
+  case Item::SignOut:
+    Choose(Choice::SignOut);
+    break;
+  case Item::Offline:
+    Choose(Choice::Offline);
+    break;
+  case Item::Copy:
+    ImGui::SetClipboardText(state.code.c_str());
+    s_copied = true;
+    break;
+  case Item::Cancel:
+    Choose(Choice::Cancel);
+    break;
+  }
+}
+
+// From `top` down, drawn when `dl` is set. Returns the height; `clicked`: the item under a click,
+// `hovered`: the one the pointer moved onto (UX/DialogInput.h PointerOn).
+float Layout(ImDrawList* dl, const State& state, bool no_controller, float unit, float centre,
+             float top, float width, std::optional<std::size_t>* clicked,
+             std::optional<std::size_t>* hovered)
+{
+  const float inner = width - 2 * PAD * unit;
+  float y = top + PAD * unit;
+  const auto line = [&](std::string_view words, float size) {
+    const Kit::TextLook look = Kit::LabelLook(unit, size);
+    for (const std::string& part : Kit::Wrap(look, words, inner))
+    {
+      if (dl)
+        Kit::Label(dl, ImVec2(centre, y), unit, part, size, Kit::Align::Centre);
+      y += Kit::Measure(look, part).y;
+    }
+    y += GAP * unit;
+  };
+  const auto click = [&](ImVec2 min, ImVec2 max, std::size_t item) {
+    using Orca::UX::DialogInput::Pointer;
+    switch (Orca::UX::DialogInput::PointerOn(min.x, min.y, max.x, max.y))
+    {
+    case Pointer::Click:
+      *clicked = item;
+      break;
+    case Pointer::Hover:
+      *hovered = item;
+      break;
+    case Pointer::None:
+      break;
+    }
+  };
+
+  const std::string_view title = YouGame::Started() ? "Play online" : "Play by Join Code";
+  if (dl)
+    Kit::Title(dl, ImVec2(centre, y), unit, title, TITLE_SIZE, Kit::Align::Centre);
+  y += Kit::Measure(Kit::TitleLook(unit, TITLE_SIZE), title).y + GAP * unit;
+  if (!state.message.empty())
+    line(state.message, TEXT_SIZE);
+  for (const Seat& seat : state.seats)
+  {
+    if (dl)
+    {
+      const std::string label = "P" + std::to_string(seat.port + 1) + (seat.local ? " (you)" : "");
+      Kit::LabelPlate(dl, ImVec2(centre - inner * 0.4f, y), unit, label, TEXT_SIZE,
+                      Kit::Align::Left, Kit::PortTone(seat.colour));
+      Kit::Label(dl, ImVec2(centre + inner * 0.4f, y), unit, seat.ready ? "Ready" : "Waiting",
+                 TEXT_SIZE, Kit::Align::Right);
+    }
+    y += (FIELD_HEIGHT + GAP) * unit;
+  }
+  if (no_controller)
+    line("No controller found. Wii Remotes don't work here", TEXT_SIZE);
+  if (!state.code.empty())
+  {
+    line("Send this code to the other player", TEXT_SIZE);
+    const std::size_t lines = (state.code.size() + CODE_LINE - 1) / CODE_LINE;
+    const std::size_t length = (state.code.size() + lines - 1) / lines;
+    for (std::size_t at = 0; at < state.code.size(); at += length)
+      line(std::string_view(state.code).substr(at, length), CODE_SIZE);
+    line("Waiting for them to join", TEXT_SIZE);
+  }
+
+  std::size_t item = 0;
+  for (const std::vector<Item>& row : RowsOf(state))
+  {
+    float height = 0;
+    if (row.front() == Item::Code)
+    {
+      height = FIELD_HEIGHT * unit;
+      const ImVec2 min(centre - inner / 2, y), max(centre + inner / 2, y + height);
+      if (dl)
+      {
+        const bool focused = item == s_focus;
+        dl->AddRectFilled(min, max, IM_COL32(8, 10, 18, 235), 0.8f * unit);
+        dl->AddRect(min, max, focused ? Kit::Accent() : IM_COL32(255, 255, 255, 90), 0.8f * unit, 0,
+                    0.3f * unit);
+        if (s_field.Length() == 0 && !focused)
+          Kit::Label(dl, ImVec2(centre, y + height * 0.2f), unit, LabelOf(Item::Code, state),
+                     TEXT_SIZE, Kit::Align::Centre, IM_COL32(200, 202, 212, 255));
+        const ImGuiStyle& style = ImGui::GetStyle();
+        ImGui::PushFont(nullptr, height * 0.5f /
+                                     std::max(0.01f, style.FontScaleMain * style.FontScaleDpi));
+        const bool active = TextEntry::Input("##omc-code", s_field.text, sizeof(s_field.text), min.x,
+                                             y, inner, height, false, focused && s_focus_changed);
+        ImGui::PopFont();
+        if (focused)
+          s_focus_changed = !active;
+        click(min, max, item);
+      }
+      ++item;
+    }
+    else
+    {
+      const auto size = [&](Item i) {
+        const ImVec2 text = Kit::Measure(Kit::LabelLook(unit, TEXT_SIZE), LabelOf(i, state));
+        return ImVec2(text.x + 2.8f * unit, text.y + 1.1f * unit);
+      };
+      float x = -GAP * unit;
+      for (const Item i : row)
+        x += size(i).x + GAP * unit;
+      x = centre - x / 2;
+      for (const Item i : row)
+      {
+        if (dl)
+        {
+          const Kit::Box box =
+              Kit::LabelPlate(dl, ImVec2(x, y), unit, LabelOf(i, state), TEXT_SIZE, Kit::Align::Left,
+                              item == s_focus ? Kit::Tone::Gold : Kit::Tone::Blue);
+          click(box.min, box.max, item);
+        }
+        x += size(i).x + GAP * unit;
+        height = size(i).y;
+        ++item;
+      }
+    }
+    y += height + GAP * unit;
+  }
+  return y - top + (PAD - GAP) * unit;
+}
+}  // namespace
+
+bool CanShowHint(bool online, std::string_view scene, std::string_view sequence)
+{
+  return !online && Orca::UX::MenusScene(scene, sequence);
+}
+
+void Ask(std::string message, std::string close, bool connected)
+{
+  Show(Page::Ask, std::move(message), {}, std::move(close), connected);
+}
+
+void AskRetry(std::string message)
+{
+  Show(Page::Ask, std::move(message), {}, "Play offline", false, true);
+}
+
+void AskLobby(std::string message, std::string close, bool connected)
+{
+  Show(Page::Ask, std::move(message), {}, std::move(close), connected, false, true);
+}
+
+std::vector<Seat> Seats(const Peers& peers, u8 ready_mask)
+{
+  std::vector<Seat> seats;
+  const auto& r = peers.Roster();
+  for (const auto& row : std::span(r.ports, r.n_ports))
+  {
+    // Team IDs are opaque. Assign colours by first appearance, not by peer.
+    u8 colour = row.port;
+    if (row.team_id != OMC_TEAM_NONE)
+    {
+      for (size_t i = 0; i < seats.size(); ++i)
+      {
+        if (r.ports[i].team_id == row.team_id)
+        {
+          colour = seats[i].colour;
+          break;
+        }
+      }
+    }
+    seats.push_back({row.port, colour, row.peer_id == peers.LocalPeer(),
+                     (ready_mask & (1u << row.peer_id)) != 0});
+  }
+  return seats;
+}
+
+void WaitRoster(const Peers& peers, u8 ready_mask)
+{
+  const char* mode = peers.IsFriends() ? "Friends" : peers.IsRanked() ? "Ranked" : "Unranked";
+  const bool picking = (ready_mask & (1u << peers.LocalPeer())) == 0;
+  Show(Page::Wait, mode, {}, {}, false, false, false, picking, Seats(peers, ready_mask));
+}
+
+void ReachMenus()
+{
+  std::lock_guard lock(s_lock);
+  if (s_state.seats.empty())
+    TextEntry::SetPadToGame(false);
+}
+
+void WaitLobby(std::string status)
+{
+  Show(Page::Wait, std::move(status), {}, {}, false, false, true);
+}
+
+void Wait(std::string code, std::string status, bool pad_to_game)
+{
+  if (!code.empty())
+    status.clear();
+  Show(Page::Wait, std::move(status), std::move(code), {}, false, false, false, pad_to_game);
+}
+
+void Close()
+{
+  Show(Page::Closed, {}, {});
+}
+
+void Arm()
+{
+  std::lock_guard lock(s_lock);
+  s_used = true;
+}
+
+bool Reopen()
+{
+  std::lock_guard lock(s_lock);
+  if (!s_used)
+    return false;
+  NOTICE_LOG_FMT(ROLLBACK, "omc: join panel asked open (Escape or Z+Start)");
+  s_state.answer = {Choice::Open, {}};
+  return true;
+}
+
+void PlayOnline()
+{
+  {
+    std::lock_guard lock(s_lock);
+    if (!s_used || s_state.page != Page::Closed || s_state.answer.choice != Choice::None)
+      return;
+    s_state = {.page = Page::Wait,
+               .message = "Looking for an opponent...",
+               .answer = {Choice::Find, {}, true},
+               .from_game = true};
+  }
+  TextEntry::SetCapturing(true);
+}
+
+Answer Take()
+{
+  std::lock_guard lock(s_lock);
+  return std::exchange(s_state.answer, {});
+}
+
+bool WantsMappedA()
+{
+  std::lock_guard lock(s_lock);
+  return s_state.page != Page::Closed && !s_state.typing;
+}
+
+constexpr std::chrono::milliseconds CONFIRM_DELAY{1000};
+
+void Draw()
+{
+  Draw(YouGame::StartedByApp());
+}
+
+void Draw(bool by_app)
+{
+  State state;
+  {
+    std::lock_guard lock(s_lock);
+    state = s_state;
+  }
+  state.signed_in = YouGame::CanSignOut();
+  state.by_app = by_app;
+  // A departure can replace Keep playing with a fresh Ask without a Closed frame in between.
+  if (std::exchange(s_shown, state.page) != state.page ||
+      (state.page == Page::Ask && state.shown != s_shown_at))
+  {
+    s_shown_at = state.shown;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: join panel {}",
+                   state.page == Page::Closed ? "closed" :
+                   state.page == Page::Ask    ? "open (ask)" :
+                                                "open (wait)");
+    // Past the end: clamped to the last item below, which is the close item on an Ask page.
+    s_focus = state.connected ? SIZE_MAX : 0;
+    s_focus_changed = true;
+    s_copied = false;
+    if (state.page != Page::Ask)
+      TextEntry::ForgetImGuiText();
+  }
+  if (state.page == Page::Closed)
+    return;
+
+  std::vector<Item> items;
+  for (const std::vector<Item>& row : RowsOf(state))
+    items.insert(items.end(), row.begin(), row.end());
+  s_focus = std::min(s_focus, items.size() - 1);
+  const auto focus = [&](std::size_t item) {
+    s_focus_changed = s_focus_changed || item != s_focus;
+    s_focus = item;
+    const bool typing = items[item] == Item::Code;
+    if (std::exchange(state.typing, typing) != typing)
+    {
+      std::lock_guard lock(s_lock);
+      if (s_state.shown == state.shown)
+      {
+        s_state.typing = typing;
+        // The keyboard's letters type the code: none is a mapped A or B (UX/DialogInput.h).
+        TextEntry::SetTyping(typing);
+      }
+    }
+  };
+  for (const TextEntry::Event& event : TextEntry::Drain())
+  {
+    const bool typing = items[s_focus] == Item::Code;
+    // A waiting page's lone Cancel (searching). While the game still has the pads (PadCaptured), A
+    // and B answer its own questions, so only the keyboard's Escape or a click cancels. Once the
+    // panel keeps the pads, nothing else takes them: A, B or Enter cancels too, after the panel's
+    // first second, the pad's only once that pad let go of every button.
+    const bool lone_cancel = state.page == Page::Wait && state.code.empty();
+    // Waiting in the lobby (WaitLobby): no select under it, and the game reads no pad while it is
+    // open. Its lone Leave stops the game: A or Enter presses it; B or Escape only hides the panel.
+    const bool lobby_wait = state.page == Page::Wait && state.lobby;
+    // Which pad presses reach the lobby's Leave, and whether it takes them: tests that press it with
+    // a scripted pad read this line (a press that never shows here never reached the panel).
+    if (lobby_wait && event.pad)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: join panel pad {} (let go first: {}, up {} ms)",
+                     event.key == Key::Enter  ? "A" :
+                     event.key == Key::Escape ? "B" :
+                                                "move",
+                     event.pad_released ? "yes" : "no",
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - state.shown)
+                         .count());
+    }
+    // Over SELECT MODE a fresh pad press can cancel, once the opening press is up.
+    if (state.from_game && event.pad && !event.pad_released)
+      continue;
+    // A click outside the panel while the page's menu is open (TextEntry::PressOutside) closes an
+    // Ask page or the lobby's wait, as Escape does, but never cancels a search or a hosted game.
+    if (event.outside && state.page == Page::Wait && !lobby_wait)
+      continue;
+    if (lone_cancel && !lobby_wait && !state.from_game && (event.pad || event.key == Key::Enter) &&
+        (!TextEntry::PadCaptured() || (event.pad && !event.pad_released) ||
+         std::chrono::steady_clock::now() - state.shown < CONFIRM_DELAY))
+    {
+      continue;
+    }
+    // Its Leave stops the game, and it opens the moment the other player leaves, often over the
+    // results while this player mashes A through them: a pad press counts only once the panel has
+    // been up a second and that pad has let go of every button. Enter and a click work at once.
+    if (lobby_wait && event.pad &&
+        (!event.pad_released || std::chrono::steady_clock::now() - state.shown < CONFIRM_DELAY))
+    {
+      continue;
+    }
+    // An Ask page with a message opened by itself (the other player left, a search failed), often
+    // over the results or in place of Keep playing: the A or Enter already on its way was meant for
+    // what was there before, and would start a new search. A click works at once.
+    if (state.page == Page::Ask && !state.message.empty() && event.key == Key::Enter &&
+        ((event.pad && !event.pad_released) ||
+         std::chrono::steady_clock::now() - state.shown < CONFIRM_DELAY))
+    {
+      continue;
+    }
+    if (event.key == Key::Escape && lobby_wait)
+      Choose(Choice::Offline);
+    else if (event.key == Key::Escape)
+      Press(items.back(), state);
+    else if (event.key == Key::Enter)
+      Press(items[s_focus], state);
+    else if (event.key == Key::Up || (event.key == Key::Tab && event.shift) ||
+             (event.key == Key::Left && !typing))
+      focus((s_focus + items.size() - 1) % items.size());
+    else if (event.key == Key::Down || event.key == Key::Tab || (event.key == Key::Right && !typing))
+      focus((s_focus + 1) % items.size());
+    else if (typing)
+      TextEntry::FeedImGui(event);
+  }
+
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const float unit = Orca::UX::OverlayUnit(display.y);
+  if (unit <= 0 || display.x < 1)
+    return;
+  const float width = std::min(display.x - 4 * unit, WIDTH * unit);
+  const float centre = display.x / 2;
+  std::optional<std::size_t> clicked, hovered;
+  const bool no_controller = !HasController();
+  const float height =
+      Layout(nullptr, state, no_controller, unit, centre, 0, width, &clicked, &hovered);
+  // Before its menus the game is still booting and may ask its own question (its first start's
+  // "Create save file?"), answered with the pad that reaches it under this page: the page keeps to
+  // the top edge with no dimming, so the question shows through.
+  const bool booting = TextEntry::Capturing() && !TextEntry::PadCaptured();
+  const float top = booting ? unit : std::max(0.0f, (display.y - height) / 2);
+  const ImVec2 min(centre - width / 2, top), max(centre + width / 2, top + height);
+
+  if (s_focus_changed && items[s_focus] == Item::Code)
+  {
+    ImGui::SetNextWindowFocus();
+  }
+  else if (s_focus_changed)
+  {
+    ImGui::SetWindowFocus(nullptr);
+    s_focus_changed = false;
+  }
+  ImGui::SetNextWindowPos(ImVec2(0, 0));
+  ImGui::SetNextWindowSize(display);
+  constexpr ImGuiWindowFlags FLAGS = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+                                     ImGuiWindowFlags_NoScrollWithMouse;
+  if (ImGui::Begin("##omc-join", nullptr, FLAGS))
+  {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (!booting)
+      dl->AddRectFilled(ImVec2(0, 0), display, IM_COL32(0, 0, 0, 150));
+    Kit::Plate(dl, min, max, unit, Kit::Tone::Panel);
+    Layout(dl, state, no_controller, unit, centre, top, width, &clicked, &hovered);
+  }
+  ImGui::End();
+  TextEntry::SetFormRect(min.x, min.y, max.x, max.y);
+  if (clicked)
+  {
+    focus(*clicked);
+    if (items[*clicked] != Item::Code)
+      Press(items[*clicked], state);
+  }
+  // The pointer moving onto a button takes the focus there, as the D-pad would; the join code's
+  // field takes it on a click only, and keeps it while it is being typed into.
+  else if (hovered && items[*hovered] != Item::Code && items[s_focus] != Item::Code)
+  {
+    focus(*hovered);
+  }
+}
+}  // namespace Omc::JoinPanel
