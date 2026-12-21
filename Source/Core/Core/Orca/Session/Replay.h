@@ -19,15 +19,12 @@
 
 namespace Orca::Net
 {
-// Network joins contain only controller inputs and typed Orca UI events. They never contain
+// Replays contain only controller inputs and typed Orca UI events. They never contain
 // Dolphin device state, RAM images, NAND files, host addresses or arbitrary memory writes.
 constexpr size_t MAX_REPLAY_FRAMES = 60 * 60 * 60;
 
-inline bool ValidReplayId(std::string_view id)
+inline bool ValidStoredSuffix(std::string_view id)
 {
-  if (!id.starts_with("replay-"))
-    return false;
-  id.remove_prefix(7);
   const auto dash = id.find('-');
   if (dash == std::string_view::npos || dash == 0 || dash > 6 || id.size() != dash + 9 ||
       (dash > 1 && id.front() == '0'))
@@ -42,6 +39,16 @@ inline bool ValidReplayId(std::string_view id)
       return false;
   }
   return true;
+}
+
+inline bool ValidReplayId(std::string_view id)
+{
+  return id.starts_with("replay-") && ValidStoredSuffix(id.substr(7));
+}
+
+inline bool ValidStateId(std::string_view id)
+{
+  return id.starts_with("state-") && ValidStoredSuffix(id.substr(6));
 }
 
 // Only persisted recordings use seat labels. Live play and live join histories keep the synced
@@ -125,7 +132,15 @@ inline bool ValidRoomTeams(u32 teams)
 
 struct ReplayArchive
 {
-  // Local verification state, deliberately absent from every wire/file codec.
+  // First verified checkpoint sample. A reader recognizes the unverified
+  // prefix by the absence of earlier samples, including after repacking.
+  void VerifiedJoin(int frame, u64 value)
+  {
+    checksums.clear();
+    checksums.emplace(frame, value);
+  }
+
+  // Local verification state, deliberately absent from the drop-in archive.
   std::map<int, u64> checksums;
   u64 origin_hash = 0;
   u64 target_hash = 0;

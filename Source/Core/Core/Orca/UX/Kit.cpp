@@ -45,6 +45,7 @@ std::string s_disc;
 bool s_started = false;
 std::thread s_reader;
 std::atomic<bool> s_read{false};
+std::atomic<u64> s_font_version{1};
 std::array<std::optional<GameFont::Atlas>, FACES> s_read_atlases;  // under s_lock
 
 // Video thread only: each face's atlas on the GPU, freed by ReleaseGpu as the backend shuts down.
@@ -81,6 +82,7 @@ void ReadFonts(std::string path)
   {
     std::lock_guard lk(s_lock);
     s_read_atlases = std::move(atlases);
+    ++s_font_version;
   }
   s_read = true;
 }
@@ -472,6 +474,45 @@ void Shutdown()
 bool HasGameFont(Face face)
 {
   return (s_faces_ready.load(std::memory_order_relaxed) >> static_cast<int>(face)) & 1;
+}
+
+u64 FighterTagFontVersion()
+{
+  return s_font_version.load();
+}
+
+Common::UniqueBuffer<u8> FighterTagPixels(std::string_view tag, u64 version)
+{
+  std::lock_guard lk(s_lock);
+  if (version != FighterTagFontVersion())
+    return {};  // Published between lookup and rasterization. Retry on the next bind.
+  const auto& face = s_read_atlases[static_cast<int>(Face::Heavy)];
+  if (!face || face->levels.empty() || face->cell_height <= 0 || tag.empty())
+    return {};
+
+  // The game downsamples its 40px text into a 20px-high I4 copy. Use the same left
+  // bearing and pen advance as the disc font, clipping at the end of the plate.
+  constexpr int width = 100, height = 20;
+  Common::UniqueBuffer<u8> pixels(width * height * 4);
+  std::fill(pixels.begin(), pixels.end(), 0);
+  const float scale = height / face->cell_height;
+  LayOut(*face, 0, 0, tag, [&](const GameFont::Atlas::Glyph& g, float x) {
+    const int left = static_cast<int>(std::round((x + g.left) * scale));
+    const int right = static_cast<int>(std::round((x + g.left + g.width) * scale));
+    for (int row = 0; row < height; ++row)
+    {
+      const float v = g.v0 + (g.v1 - g.v0) * (row + 0.5f) / height;
+      const int sy = static_cast<int>(v * face->height);
+      for (int col = std::max(0, left); col < std::min(width, right); ++col)
+      {
+        const float u = g.u0 + (g.u1 - g.u0) * (col - left + 0.5f) / (right - left);
+        const int sx = static_cast<int>(u * face->width);
+        const u8 alpha = face->levels.front()[(sy * face->width + sx) * 4 + 3];
+        std::fill_n(pixels.data() + (row * width + col) * 4, 4, alpha);
+      }
+    }
+  });
+  return pixels;
 }
 
 ImVec2 Measure(const TextLook& look, std::string_view text)
@@ -1560,6 +1601,7 @@ void UseFontsForTests(const GameFont::Atlas* body, const GameFont::Atlas* heavy)
     s_read_atlases[static_cast<int>(Face::Body)] = *body;
   if (heavy)
     s_read_atlases[static_cast<int>(Face::Heavy)] = *heavy;
+  ++s_font_version;
   s_started = body || heavy;
   s_read = body || heavy;
 }

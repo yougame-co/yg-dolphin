@@ -41,6 +41,8 @@ struct FreshSeen
   bool menu_built = false;
   // A character select is up: its task and panels can be read.
   bool css = false;
+  // Local Versus, including stage select and fights, outside the online menu's picks.
+  bool local_versus = false;
   bool operator==(const FreshSeen&) const = default;
 };
 

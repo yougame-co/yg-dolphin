@@ -68,6 +68,7 @@ public:
   // Orca rollback: rollback snapshots keep no NAND contents. Each records a journal mark instead
   // (DoState), and loading one undoes every NAND change journaled after its mark. Journaling starts
   // with the first snapshot. The snapshot ring forgets changes older than its oldest snapshot.
+  u64 MutationCount() const { return m_mutations; }
   u64 LastJournalMark() const { return m_journal_mark; }
   void JournalTrim(u64 mark);
   // Stops journaling and forgets every change (no snapshot remains to undo to).
@@ -204,6 +205,7 @@ private:
   FstEntry m_redirect_fst{};
   std::vector<NandRedirect> m_nand_redirects;
 
+  u64 m_mutations = 0;
   bool m_journal_active = false;
   bool m_journal_has_fst = false;  // the FST was journaled since the last mark or undo
   bool m_journal_error = false;

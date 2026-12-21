@@ -149,7 +149,9 @@ void CEXIIPL::DoState(PointerWrap& p)
 {
   auto& sram = m_system.GetSRAM();
 
+  const auto start = p.Position();
   p.Do(sram);
+  p.JoinRange(Common::JoinField::Local, start);
   p.Do(g_rtc_flags);
   p.Do(m_command);
   p.Do(m_command_bytes_received);

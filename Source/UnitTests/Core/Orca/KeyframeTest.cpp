@@ -31,12 +31,15 @@
 
 #include "Common/Crypto/SHA1.h"
 #include "Common/FileUtil.h"
+#include "Common/HttpRequest.h"
 #include "Common/IOFile.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/SafeJson.h"
+#include "Common/ChunkFile.h"
+#include "Core/IOS/IOSC.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Session/YouGameRoom.h"
@@ -547,6 +550,18 @@ TEST(OrcaKeyframe, RejectsLegacyAndRedirectingDownloadIds)
                                "replay-216001-01234567", "replay-1-0123456g",
                                "replay-1-01234567?u=host", "replay-1-01234567/../x"})
     EXPECT_FALSE(ValidReplayId(id)) << id;
+}
+
+TEST(OrcaKeyframe, JoinStateIdsAreDistinctFromReplays)
+{
+  EXPECT_EQ(StateId(20760, "fedcba9876543210"), "state-20760-fedcba98");
+  EXPECT_EQ(StateId(1, "00001234abcdefab"), "state-1-00001234");
+  EXPECT_TRUE(ValidStateId("state-0-00000000"));
+  EXPECT_TRUE(ValidStateId("state-216000-abcdef01"));
+  EXPECT_FALSE(ValidReplayId("state-20760-fedcba98"));
+  for (const auto* id : {"replay-1-01234567", "kf-1-01234567", "state-01-01234567",
+                         "state-216001-01234567", "state-1-0123456F", "state-1-01234567/.."})
+    EXPECT_FALSE(ValidStateId(id)) << id;
 }
 
 TEST(OrcaKeyframe, EncryptionRoundTripsAndRefusesTampering)
@@ -1905,40 +1920,55 @@ TEST(OrcaReplayStream, WatchSourcesMatchTheExplicitRoomsOrigin)
 {
   using Rollback::ReplayStream::WatchSourceAllowed;
   std::string error;
-  for (const auto* origin : {"https://rooms.example", "https://staging-rooms.example:8443/"})
+  const std::string origin = "https://rooms.yougame.co";
+  const std::string source = "wss://rooms.yougame.co/watch/abc123";
+  EXPECT_TRUE(WatchSourceAllowed(source, origin, false, &error));
+  EXPECT_TRUE(WatchSourceAllowed("wss://rooms.yougame.co:443/watch/abc123", origin, false, &error));
+  for (const auto* host : {"rooms-staging.yougame.co", "rooms-staging-1.yougame.co",
+                           "rooms-staging-4.yougame.co"})
   {
-    const std::string host = std::string(origin).substr(8);
-    const std::string authority = host.substr(0, host.find('/'));
-    EXPECT_TRUE(WatchSourceAllowed("wss://" + authority + "/watch/test", origin, false, &error))
-        << error;
+    const auto link = std::string("wss://") + host + "/watch/abc123";
+    EXPECT_TRUE(WatchSourceAllowed(link, std::string("https://") + host, false, &error));
+    EXPECT_FALSE(WatchSourceAllowed(link, origin, false, &error));
   }
-  EXPECT_TRUE(WatchSourceAllowed("wss://ROOMS.example:443/watch/test", "https://rooms.example",
-                                false, &error));
-  EXPECT_TRUE(WatchSourceAllowed("wss://rooms.example/watch/test", "https://rooms.example:8443",
-                                false, &error));
-  for (const auto* source : {"wss://other.example/watch/test",
-                             "wss://rooms.example.other.example/watch/test",
-                             "wss://user@rooms.example/watch/test",
-                             "wss://user:pass@rooms.example/watch/test",
-                             "ws://rooms.example/watch/test",
-                             "wss://rooms.example:8443/watch/test",
-                             "wss://rooms.example:0/watch/test",
-                             "wss://rooms.example:65536/watch/test",
-                             "wss://rooms.example:/watch/test",
-                             "wss://rooms.example:443:8443/watch/test",
-                             "wss://rooms%2eexample/watch/test",
-                             "wss://rooms.example\\other.example/watch/test",
-                             "wss://rooms.example/watch/test#fragment",
-                             "wss://rooms.example\n/watch/test",
-                             "https://rooms.example/watch/test"})
+  for (const auto* host : {"rooms.example", "rooms.yougame.co.evil.com", "yougame.co",
+                           "staging.yougame.co", "rooms-staging-5.yougame.co", "ROOMS.yougame.co",
+                           "rooms.yougame.co:8443", "rooms.yougame.co.", "user@rooms.yougame.co"})
+  {
+    EXPECT_FALSE(WatchSourceAllowed(std::string("wss://") + host + "/watch/abc123",
+                                    std::string("https://") + host, true, &error)) << host;
+  }
+  for (const auto* bad : {"wss://user@rooms.yougame.co/watch/test",
+                          "wss://user:pass@rooms.yougame.co/watch/test",
+                          "ws://rooms.yougame.co/watch/test", "wss://rooms.yougame.co:8443/watch/test",
+                          "wss://rooms.yougame.co:0/watch/test", "wss://rooms.yougame.co:65536/watch/test",
+                          "wss://rooms.yougame.co:/watch/test", "wss://rooms.yougame.co:443:8443/watch/test",
+                          "wss://rooms%2eyougame.co/watch/test", "wss://rooms.yougame.co\\other/watch/test",
+                          "wss://rooms.yougame.co/watch/test#fragment", "wss://rooms.yougame.co\n/watch/test",
+                          "https://rooms.yougame.co/watch/test"})
   {
     error.clear();
-    EXPECT_FALSE(WatchSourceAllowed(source, "https://rooms.example", false, &error)) << source;
+    EXPECT_FALSE(WatchSourceAllowed(bad, origin, false, &error)) << bad;
     EXPECT_FALSE(error.empty());
   }
-  for (const auto* origin : {"", "https://", "https://rooms.example/path",
-                             "https://user@rooms.example", "http://rooms.example"})
-    EXPECT_FALSE(WatchSourceAllowed("wss://rooms.example/watch/test", origin, false, &error));
+  for (const auto* bad : {"", "https://", "https://rooms.yougame.co/path",
+                          "https://user@rooms.yougame.co", "http://rooms.yougame.co",
+                          "https://rooms-staging.yougame.co", "https://rooms.yougame.co:8443"})
+    EXPECT_FALSE(WatchSourceAllowed(source, bad, false, &error)) << bad;
+}
+
+TEST(OrcaReplayStream, WatchTicketUsesOnlyTheRequestedPathAndEscapesTheTicket)
+{
+  using Rollback::ReplayStream::WatchTicketUrl;
+  const std::string site = "https://staging.yougame.co";
+  const std::string worker = "https://rooms-staging.yougame.co/branch";
+  EXPECT_EQ(WatchTicketUrl(site, "abc123", worker, "/watch/abc123", "a&b=#/?"),
+            "wss://rooms-staging.yougame.co/branch/watch/abc123?ticket=a%26b%3D%23%2F%3F");
+  for (const auto* path : {"/watch/abc123?", "/watch/other1", "/watch/abc123/..", "/watch/abc123#"})
+    EXPECT_TRUE(WatchTicketUrl(site, "abc123", worker, path, "test").empty());
+  EXPECT_TRUE(WatchTicketUrl(site, "../bad", worker, "/watch/../bad", "test").empty());
+  EXPECT_TRUE(WatchTicketUrl(site, "abc123", worker + "?x", "/watch/abc123", "test").empty());
+  EXPECT_TRUE(WatchTicketUrl(site, "abc123", "https://rooms.yougame.co", "/watch/abc123", "test").empty());
 }
 
 TEST(OrcaReplayStream, PlainWatchSourcesRequireBothLoopbackAndTestKnobs)
@@ -2306,4 +2336,1050 @@ TEST(OrcaReplaySeekPoints, MenusSkipUntilTheFirstFight)
   EXPECT_FALSE(StillSkippingMenus(std::nullopt, 100, 100));
   EXPECT_TRUE(StillSkippingMenus(false, 100 + MENU_SKIP_MAX_FRAMES - 1, 100));
   EXPECT_FALSE(StillSkippingMenus(false, 100 + MENU_SKIP_MAX_FRAMES, 100));
+}
+
+namespace
+{
+std::vector<u8> PendingEvent(std::string_view name)
+{
+  std::vector<u8> data(32);
+  data[0] = 1;
+  data[28] = static_cast<u8>(name.size());
+  data.insert(data.end(), name.begin(), name.end());
+  return data;
+}
+
+// A tiny device fixture, including the real synthetic IOSC serializer. Keep
+// all sentinel bytes local to this test's disposable in-memory profile.
+Rollback::MachineImage JoinFixture()
+{
+  Rollback::MachineImage image;
+  image.layout.disc = "RSBE01/RSBE01-2-0";
+  image.nand = 123;
+  image.video = {1};
+  const auto add = [&](Common::JoinField field, const std::vector<u8>& bytes) {
+    image.layout.spans[image.layout.count++] = {
+        field, static_cast<u32>(image.state.size()), static_cast<u32>(bytes.size())};
+    image.state.insert(image.state.end(), bytes.begin(), bytes.end());
+  };
+  for (int i = 0; i < 30; ++i)
+    add(Common::JoinField::Selector, {static_cast<u8>(i)});
+  for (int i = 0; i < 11; ++i)
+    add(Common::JoinField::Local, {0});
+  for (int i = 0; i < 3; ++i)
+    add(Common::JoinField::Handles, {0});
+  add(Common::JoinField::Inactive, {0});
+  add(Common::JoinField::Events, PendingEvent("VICallback"));
+  add(Common::JoinField::Gather, {31, 0, 0, 0});
+  IOS::HLE::IOSC synthetic(IOS::HLE::IOSC::ConsoleType::Retail, false);
+  const size_t start = image.state.size();
+  image.state.resize(65536);
+  u8* ptr = image.state.data();
+  PointerWrap writer(&ptr, image.state.size(), PointerWrap::Mode::Write);
+  writer.TrackJoin(&image.layout);
+  auto prefix = image.state;
+  writer.DoArray(prefix.data(), static_cast<u32>(start));
+  synthetic.DoState(writer);
+  image.state.resize(writer.Position());
+  return image;
+}
+}
+
+TEST(OrcaKeyframe, JoinStateCountsBoundedBeforeResizeAndNestedWork)
+{
+  for (u32 count : {0xffffffffu, 0x40000001u, 1024u})
+  {
+    std::array<u8, 8> raw{};
+    std::memcpy(raw.data(), &count, 4);
+    const auto refuse = [&]<class T>(T& value) {
+      u8* ptr = raw.data();
+      PointerWrap p(&ptr, raw.size(), PointerWrap::Mode::Read);
+      p.NetworkRead();
+      p.Do(value);
+      EXPECT_FALSE(p.IsReadMode());
+      EXPECT_TRUE(value.empty());
+    };
+    std::vector<u64> words;
+    std::string name;
+    std::map<u32, std::vector<u8>> entries;
+    std::deque<u64> queue;
+    std::set<int> keys;
+    refuse(words);
+    refuse(name);
+    refuse(entries);
+    refuse(queue);
+    refuse(keys);
+  }
+  std::vector<u8> raw(5u << 20);
+  const u32 count = 2200000;
+  std::memcpy(raw.data(), &count, 4);
+  std::memcpy(raw.data() + 4 + count, &count, 4);
+  u8* ptr = raw.data();
+  PointerWrap p(&ptr, raw.size(), PointerWrap::Mode::Read);
+  p.NetworkRead();
+  std::vector<u8> a, b;
+  p.Do(a);
+  ASSERT_TRUE(p.IsReadMode());
+  p.Do(b);
+  EXPECT_FALSE(p.IsReadMode());
+  EXPECT_TRUE(b.empty());
+}
+
+TEST(OrcaKeyframe, JoinStateTopologyBeforeLoadAndNoDiscSwap)
+{
+  const auto origin = JoinFixture();
+  ASSERT_TRUE(origin.layout.synthetic);
+  auto candidate = origin;
+  candidate.network = true;
+  candidate.header = StateBuild() + candidate.layout.disc;
+  for (u32 i = 0; i < candidate.layout.count; ++i)
+  {
+    const auto& s = candidate.layout.spans[i];
+    if (s.field == Common::JoinField::Local)
+      std::fill_n(candidate.state.begin() + s.offset, s.size, 0);
+  }
+  auto valid = candidate;
+  ASSERT_TRUE(PrepareJoinState(valid, origin, origin));
+  EXPECT_EQ(valid.state, origin.state);
+  for (u32 i = 0; i < candidate.layout.count; ++i)
+  {
+    auto corrupt = candidate;
+    const auto& s = corrupt.layout.spans[i];
+    corrupt.state[s.offset] = 255;
+    EXPECT_FALSE(PrepareJoinState(corrupt, origin, origin)) << i;
+  }
+  auto other = origin;
+  other.layout.disc.back() = '1';
+  EXPECT_FALSE(PrepareJoinState(candidate, origin, other));
+  candidate.header += "/incompatible";
+  EXPECT_FALSE(PrepareJoinState(candidate, origin, origin));
+  bool present = true;
+  u8 absent = 0;
+  u8* ptr = &absent;
+  PointerWrap p(&ptr, 1, PointerWrap::Mode::Read);
+  p.NetworkRead();
+  p.DoSelector(present, true);
+  EXPECT_TRUE(present);
+  EXPECT_FALSE(p.IsReadMode());
+}
+
+TEST(OrcaKeyframe, JoinStatePendingEventsAndLengths)
+{
+  EXPECT_TRUE(ValidJoinEvents(PendingEvent("VICallback")));
+  for (auto name : {"ChangeEXIDevice", "ChangeSIDevice", "EjectDisc", "AutoChangeDisc",
+                    "InsertDisc", "FinishReadDVDThread", "GBPmGBAUpdate", "Unknown"})
+    EXPECT_FALSE(ValidJoinEvents(PendingEvent(name)));
+  auto bad = PendingEvent("VICallback");
+  bad[29] = 255;
+  EXPECT_FALSE(ValidJoinEvents(bad));
+  bad[29] = 0;
+  bad[1] = 1;
+  EXPECT_FALSE(ValidJoinEvents(bad));
+}
+
+TEST(OrcaKeyframe, JoinStateNandMutationAndHandleChangesInvalidate)
+{
+  auto origin = JoinFixture();
+  std::vector<NandEntry> entries{{"tmp/data", false, {1, 2}}};
+  origin.nand = OriginCommitment(entries, origin);
+  ASSERT_NE(origin.nand, 0u);
+  entries[0].data[0]++;
+  EXPECT_NE(OriginCommitment(entries, origin), origin.nand);
+  auto snap = std::make_shared<Rollback::DeviceSnapshot>();
+  snap->state_size = origin.state.size();
+  snap->state.reset(snap->state_size);
+  std::copy(origin.state.begin(), origin.state.end(), snap->state.data());
+  auto pinned = origin;
+  pinned.pin = snap;
+  EXPECT_TRUE(SameOrigin(pinned, origin));
+  ++pinned.layout.mutations;
+  EXPECT_FALSE(SameOrigin(pinned, origin));
+  --pinned.layout.mutations;
+  const auto handles = std::ranges::find(origin.layout.spans, Common::JoinField::Handles,
+                                         &Common::JoinSpan::field);
+  ASSERT_NE(handles, origin.layout.spans.end());
+  snap->state.data()[handles->offset]++;
+  EXPECT_FALSE(SameOrigin(pinned, origin));
+}
+
+TEST(OrcaKeyframe, JoinStateBudgetTracksReplayAndChargesTheHostTimeOnce)
+{
+  using namespace std::chrono_literals;
+  using Direction = StateTransfer::Direction;
+  EXPECT_EQ(StateTransfer::Limit(600, Direction::Put), 0s);
+  EXPECT_EQ(StateTransfer::Limit(600, Direction::Get, 1500ms), 0s);
+  EXPECT_EQ(StateTransfer::Limit(6000 - 229, Direction::Put), 9427ms);
+  EXPECT_EQ(StateTransfer::Limit(17000, Direction::Put), 37500ms);
+  EXPECT_EQ(StateTransfer::Limit(17000, Direction::Get, 12s), 29500ms);
+  EXPECT_EQ(StateTransfer::Limit(50000, Direction::Put), 60s);
+  EXPECT_EQ(StateTransfer::Limit(50000, Direction::Get, 60s), 15s);
+  EXPECT_EQ(StateTransfer::Limit(50000, Direction::Get, 76s), 0s);
+}
+
+TEST(OrcaKeyframe, JoinStateRateMustPayForBothLegsAndVerification)
+{
+  using namespace std::chrono_literals;
+  using Direction = StateTransfer::Direction;
+  constexpr u64 size = 22878693;
+  for (const int k : {6000, 16980, 49980})
+  {
+    for (const int rate : {2, 5})
+    {
+      auto now = StateTransfer::Clock::time_point{};
+      StateTransfer::Progress progress;
+      const auto start = now;
+      StateTransfer put(now, StateTransfer::Limit(k - 229, Direction::Put), [] { return true; },
+                        [&] { return now; });
+      now += 600ms;  // Pin, encode and encrypt.
+      put.Track(progress, Direction::Put, size);
+      now += 33ms;
+      const bool wins = k > 6000 || rate == 5;
+      EXPECT_TRUE(StateTransfer::Advance(33000 * rate));
+      now += 117ms;
+      EXPECT_TRUE(StateTransfer::Advance(150000 * rate));
+      now += 450ms;
+      EXPECT_EQ(StateTransfer::Advance(600000 * rate), wins);
+      if (!wins)
+      {
+        EXPECT_TRUE(put.Stop());
+        EXPECT_LT(now - start, 1300ms);
+        continue;
+      }
+      now = start + 600ms + std::chrono::milliseconds(size / (rate * 1000) + 1);
+      EXPECT_TRUE(StateTransfer::Advance(size));
+      const auto elapsed = std::chrono::duration_cast<StateTransfer::Duration>(now - start);
+      StateTransfer get(now, StateTransfer::Limit(k - 229, Direction::Get, elapsed),
+                        [] { return true; }, [&] { return now; });
+      get.Track(progress, Direction::Get, size);
+      now += 150ms;
+      EXPECT_TRUE(StateTransfer::Advance(150000 * rate));
+      if (k == 6000)
+      {
+        now += 850ms;
+        EXPECT_FALSE(StateTransfer::Advance(1900000));  // Only the GET slowed down.
+      }
+    }
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateRateAtStagingCallbackSizes)
+{
+  using namespace std::chrono_literals;
+  using Direction = StateTransfer::Direction;
+  const auto completes = [](int frame, u64 size, int bytes_per_us, StateTransfer::Duration wait) {
+    const auto start = StateTransfer::Clock::time_point{};
+    auto now = start + 600ms + wait;
+    StateTransfer::Progress progress;
+    StateTransfer put(start, StateTransfer::Limit(frame - 229, Direction::Put),
+                      [] { return true; }, [&] { return now; });
+    put.Track(progress, Direction::Put, size);
+    for (u64 sent = 16384; ; sent = std::min(size, sent + 16384))
+    {
+      now = start + 600ms + wait + std::chrono::microseconds((sent - 16384) / bytes_per_us);
+      if (!StateTransfer::Advance(sent))
+        return false;
+      if (sent == size)
+        return true;
+    }
+  };
+  EXPECT_TRUE(completes(9600, 2522325, 9, 757ms));
+  EXPECT_FALSE(completes(6000, 13511936, 2, 128ms));
+  EXPECT_TRUE(completes(6000, 13511936, 5, 128ms));
+  EXPECT_TRUE(completes(20760, 13511936, 2, 128ms));
+}
+
+TEST(OrcaKeyframe, JoinStateBorderlineFirstSampleGetsTimeToRecover)
+{
+  using namespace std::chrono_literals;
+  using Direction = StateTransfer::Direction;
+  for (const bool recover : {false, true})
+  {
+    auto now = StateTransfer::Clock::time_point{};
+    StateTransfer::Progress progress;
+    StateTransfer put(now, StateTransfer::Limit(6000 - 229, Direction::Put),
+                      [] { return true; }, [&] { return now; });
+    now += 600ms;
+    put.Track(progress, Direction::Put, 22878693);
+    now += 33ms;
+    EXPECT_TRUE(StateTransfer::Advance(99000));
+    now += 117ms;
+    EXPECT_TRUE(StateTransfer::Advance(recover ? 750000 : 450000));
+    now += 250ms;
+    EXPECT_EQ(StateTransfer::Advance(recover ? 2000000 : 1200000), recover);
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateContinueDelayAndSlowStartDoNotPredictALoss)
+{
+  using namespace std::chrono_literals;
+  for (auto wait : {128ms, 2000ms})
+  {
+    auto now = StateTransfer::Clock::time_point{};
+    StateTransfer::Progress progress;
+    StateTransfer put(now, 18s, [] { return true; }, [&] { return now; });
+    const u64 size = wait == 128ms ? 2500000 : 13511936;
+    put.Track(progress, StateTransfer::Direction::Put, size);
+    now += wait;
+    ASSERT_TRUE(StateTransfer::Advance(0));
+    ASSERT_TRUE(StateTransfer::Advance(16384));  // First post-continue callback on staging.
+    now += 200ms;
+    ASSERT_TRUE(StateTransfer::Advance(32768));
+    now += 100ms;
+    ASSERT_TRUE(StateTransfer::Advance(1200000));
+    now += 1500ms;
+    EXPECT_TRUE(StateTransfer::Advance(size));
+    EXPECT_EQ(StateTransfer::RemainingMs(), (18s - wait - 1800ms).count());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateSlowBodyYieldsAfterOneSecondAndRetryResetsSample)
+{
+  using namespace std::chrono_literals;
+  auto now = StateTransfer::Clock::time_point{};
+  StateTransfer::Progress progress;
+  StateTransfer put(now, 18s, [] { return true; }, [&] { return now; });
+  put.Track(progress, StateTransfer::Direction::Put, 13511936);
+  EXPECT_TRUE(StateTransfer::Advance(16384));
+  now += 800ms;
+  ASSERT_TRUE(StateTransfer::Advance(65536));
+  StateTransfer::BeginAttempt();
+  now += 2s;
+  ASSERT_TRUE(StateTransfer::Advance(16384));
+  now += 999ms;
+  EXPECT_TRUE(StateTransfer::Advance(65536));
+  now += 1ms;
+  EXPECT_FALSE(StateTransfer::Advance(81920));
+  EXPECT_TRUE(put.Stop());
+  EXPECT_EQ(StateTransfer::RemainingMs(), 14200);
+}
+
+TEST(OrcaKeyframe, JoinStateReadyReplayStopsWaitingWithoutProgress)
+{
+  using namespace std::chrono_literals;
+  auto now = StateTransfer::Clock::time_point{} + 10s;
+  StateTransfer::Progress progress;
+  StateTransfer put(now, 60s, [] { return true; }, [&] { return now; });
+  put.Track(progress, StateTransfer::Direction::Put, 20000000);
+  const auto ready = now;
+  now += 82ms;  // Probe still pending when the replay becomes ready.
+  EXPECT_TRUE(StateTransfer::Advance(0));
+  EXPECT_FALSE(progress.Stalled(ready, now));
+  now += 318ms;
+  EXPECT_TRUE(StateTransfer::Advance(0));
+  EXPECT_TRUE(progress.Stalled(ready, now));
+  ASSERT_TRUE(StateTransfer::Advance(2000000));
+  EXPECT_FALSE(progress.Stalled(ready, now));
+  now += 400ms;
+  ASSERT_TRUE(StateTransfer::Advance(2000000));  // Repeated callbacks are not new bytes.
+  EXPECT_TRUE(progress.Stalled(ready, now));
+}
+
+namespace
+{
+class OrcaKeyframeHttp : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    const char* fixture = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+    if (!fixture || !*fixture)
+      GTEST_SKIP() << "requires room-fix-tests.py";
+    server = fixture;
+    base = server + "/api/orca/keyframes/trace-join";
+  }
+
+  std::unique_ptr<KeyframeStore> Store(std::vector<std::string> replies)
+  {
+    attempts = renewals = 0;
+    return MakeHttpKeyframeStore([this, replies = std::move(replies)](
+        bool fresh, std::string* t, std::string* url, std::string*) {
+      renewals += fresh;
+      *t = replies[std::min(attempts++, replies.size() - 1)];
+      *url = base;
+      return true;
+    });
+  }
+
+  std::string Trace()
+  {
+    auto result = Common::HttpRequest().Get(server + "/trace/trace-join");
+    return result ? std::string(result->begin(), result->end()) : "fixture unavailable";
+  }
+
+  std::string server, base, error;
+  size_t attempts = 0;
+  int renewals = 0;
+};
+}  // namespace
+
+TEST_F(OrcaKeyframeHttp, ReplayLastAttemptAuthIsRetryable)
+{
+  const std::vector<u8> data(50000);
+  ASSERT_FALSE(InlineKeyframe(data.size()));
+  const auto hash = KeyframeHash(data);
+  KeyframeInfo info{6000, "replay-6000-" + hash.substr(0, 8), data.size(), hash, ""};
+  for (const auto* auth : {"stale", "guest"})
+  {
+    auto store = Store({"busy", "busy", "busy", auth});
+    EXPECT_FALSE(store->Put(info, data, &error));
+    EXPECT_EQ(Trace(), "PUT PUT PUT PUT");
+    EXPECT_TRUE(error.starts_with(std::string_view(auth) == "stale" ? "HTTP 401" : "HTTP 403"));
+    EXPECT_EQ(attempts, 4u);
+    EXPECT_EQ(renewals, 0);
+    EXPECT_TRUE(LastRefusal().empty());
+  }
+}
+
+TEST_F(OrcaKeyframeHttp, JoinStateStoreInconclusiveProbeAllowsNextCandidate)
+{
+  for (const auto* mode : {"bare", "lost", "busy", "exhausted", "refuse-auth"})
+  {
+    SCOPED_TRACE(mode);
+    const std::string test = mode;
+    std::vector<u8> data;
+    auto state = Sealed(600, &data);
+    state.id = StateId(state.frame, state.hash);
+    auto first = test == "exhausted" ? Store({"busy", "busy", "busy", "stale"}) :
+                                      Store({test == "refuse-auth" ? "good" : mode});
+    if (test == "refuse-auth")
+      base = server + "/api/orca/keyframes/refuse-auth";
+    EXPECT_FALSE(first->Put(state, data, &error));
+    EXPECT_EQ(attempts, test == "busy" || test == "exhausted" ? 4u : 1u);
+    EXPECT_EQ(renewals, 0);
+    EXPECT_TRUE(LastRefusal().empty());
+    EXPECT_EQ(first->StateSupport(), StateStoreSupport::Unknown);
+    if (test != "refuse-auth")
+      EXPECT_EQ(Trace(), attempts == 4 ? "GET GET GET GET" : "GET");
+    base = server + "/api/orca/keyframes/trace-join";
+    auto next = Store({"good"});
+    next->ShareStateSupport(*first);
+    ASSERT_TRUE(next->CanPutState());
+    ASSERT_TRUE(next->Put(state, data, &error)) << error;
+    EXPECT_EQ(Trace(), "GET PUT body");
+    next->Delete(state.id);
+  }
+}
+
+TEST_F(OrcaKeyframeHttp, JoinStateStoreReplacementMustPassProbeBeforeResend)
+{
+  using namespace std::chrono_literals;
+  const std::vector<u8> data(13511936, 17);
+  const auto hash = KeyframeHash(data);
+  KeyframeInfo state{5940, StateId(5940, hash), data.size(), hash, ""};
+  StateTransfer budget(StateTransfer::Clock::now(), 30s, [] { return true; });
+  auto refused = Store({"slow-stale", "stale"});
+  EXPECT_FALSE(refused->Put(state, data, &error));
+  EXPECT_EQ(Trace(), "GET PUT GET");  // No bytes before the delayed 401, no second PUT.
+  EXPECT_EQ(renewals, 1);
+  EXPECT_FALSE(refused->CanPutState());
+  EXPECT_EQ(LastRefusal(), "store_unsupported");
+
+  auto no_continue = Store({"reject-expect"});
+  EXPECT_FALSE(no_continue->Put(state, data, &error));
+  EXPECT_EQ(Trace(), "GET PUT");  // No automatic retry without Expect after 417.
+  EXPECT_TRUE(no_continue->CanPutState());
+
+  auto same = Store({"put-stale"});
+  EXPECT_FALSE(same->Put(state, data, &error));
+  EXPECT_EQ(Trace(), "GET PUT GET PUT");
+  EXPECT_EQ(renewals, 1);
+  EXPECT_FALSE(same->CanPutState());
+
+  auto accepted = Store({"put-stale", "good"});
+  ASSERT_TRUE(accepted->Put(state, data, &error)) << error;
+  EXPECT_EQ(Trace(), "GET PUT GET PUT body");
+  EXPECT_EQ(renewals, 1);
+  accepted->Delete(state.id);
+}
+
+TEST_F(OrcaKeyframeHttp, JoinStateStoreReusesOnlyUnchangedProbe)
+{
+  const std::vector<u8> data(13511936, 17);
+  const auto hash = KeyframeHash(data);
+  int frame = 6000;
+  auto put = [&](KeyframeStore& store) {
+    frame += 60;
+    KeyframeInfo state{frame, StateId(frame, hash), data.size(), hash, ""};
+    EXPECT_TRUE(store.Put(state, data, &error)) << error;
+    store.Delete(state.id);
+  };
+  auto host = Store({"stale", "good"});
+  put(*host);
+  EXPECT_EQ(Trace(), "GET GET PUT body");
+  EXPECT_EQ(renewals, 1);
+  auto next = Store({"good"});
+  next->ShareStateSupport(*host);
+  put(*next);
+  EXPECT_EQ(Trace(), "PUT body");
+  auto renewed = Store({"renewed"});
+  renewed->ShareStateSupport(*host);
+  put(*renewed);
+  EXPECT_EQ(Trace(), "GET PUT body");
+  ASSERT_NE(base.find("127.0.0.1"), std::string::npos);
+  base.replace(base.find("127.0.0.1"), 9, "localhost");
+  put(*renewed);
+  EXPECT_EQ(Trace(), "GET PUT body");
+
+  // A previously accepted ticket expires on the next join. Its replacement
+  // fails the GET, so this second candidate attempts exactly one PUT.
+  auto first = Store({"once"});
+  put(*first);
+  auto later = Store({"once", "stale"});
+  later->ShareStateSupport(*first);
+  frame += 60;
+  EXPECT_FALSE(later->Put({frame, StateId(frame, hash), data.size(), hash, ""}, data, &error));
+  EXPECT_EQ(Trace(), "GET PUT body PUT GET");
+  EXPECT_EQ(renewals, 1);
+  EXPECT_FALSE(first->CanPutState());
+}
+
+TEST_F(OrcaKeyframeHttp, JoinStateStoreWireLimitIncludesEncryption)
+{
+  static_assert(MAX_STATE_WIRE == 48u << 20);
+  static_assert(MAX_STATE_PACKED + 28 == MAX_STATE_WIRE);
+  std::vector<u8> data(MAX_STATE_WIRE + 1);
+  auto host = Store({"good"});
+  auto put = [&] {
+    const auto hash = KeyframeHash(data);
+    KeyframeInfo state{6000, StateId(6000, hash), data.size(), hash, ""};
+    const bool ok = host->Put(state, data, &error);
+    if (ok)
+      host->Delete(state.id);
+    return ok;
+  };
+  EXPECT_FALSE(put());
+  EXPECT_EQ(attempts, 0u);
+  EXPECT_EQ(host->StateSupport(), StateStoreSupport::Unknown);
+  data.pop_back();
+  EXPECT_TRUE(put()) << error;
+  EXPECT_EQ(Trace(), "GET PUT body");
+}
+
+TEST_F(OrcaKeyframeHttp, JoinStateStoreGuestRenewsOnceAcross503WithoutClosingHostGate)
+{
+  std::vector<u8> data;
+  auto state = Sealed(600, &data);
+  state.id = StateId(state.frame, state.hash);
+  auto host = Store({"good"});
+  ASSERT_TRUE(host->Put(state, data, &error)) << error;
+  EXPECT_EQ(Trace(), "GET PUT body");
+
+  // Attempt four would succeed if a 503 incorrectly reset the one-renewal limit.
+  auto guest = Store({"stale", "busy", "stale", "good"});
+  guest->ShareStateSupport(*host);
+  EXPECT_FALSE(guest->Get(state, [](u64, u64) { return true; }, &error));
+  EXPECT_EQ(attempts, 3u);
+  EXPECT_EQ(renewals, 1);
+  EXPECT_EQ(Trace(), "GET GET GET");
+  EXPECT_EQ(LastRefusal(), "ticket");
+  EXPECT_EQ(host->StateSupport(), StateStoreSupport::Available);
+  host->Delete(state.id);
+}
+
+TEST(OrcaKeyframe, JoinStateStoreRoundTripsMidFightSizeAboveReplayCap)
+{
+  using namespace std::chrono_literals;
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  const auto tickets = [server](bool, std::string* t, std::string* url, std::string*) {
+    *t = "good";
+    *url = std::string(server) + "/api/orca/keyframes/mid-fight";
+    return true;
+  };
+  const std::vector<u8> data(13511936, 17);
+  const auto hash = KeyframeHash(data);
+  KeyframeInfo state{20760, StateId(20760, hash), data.size(), hash, ""};
+  std::string error;
+  {
+    auto host = MakeHttpKeyframeStore(tickets);
+    StateTransfer::Progress progress;
+    StateTransfer put(StateTransfer::Clock::now(), 45s, [] { return true; });
+    put.Track(progress, StateTransfer::Direction::Put, data.size());
+    ASSERT_TRUE(host->Put(state, data, &error)) << error;
+    EXPECT_EQ(host->StateSupport(), StateStoreSupport::Available);
+  }
+  const auto receive = [](u64, u64) { return true; };
+  {
+    auto guest = MakeHttpKeyframeStore(tickets);
+    const auto got = guest->Get(state, receive, &error);
+    ASSERT_TRUE(got) << error;
+    EXPECT_EQ(*got, data);
+    guest->Delete(state.id);
+  }  // Drain the asynchronous DELETE before checking for expiry.
+  EXPECT_FALSE(MakeHttpKeyframeStore(tickets)->Get(state, receive, &error));
+  EXPECT_EQ(LastRefusal(), "gone");
+}
+
+TEST(OrcaKeyframe, JoinStateStoreRefusalsSkipLaterCandidatesButKeepReplay)
+{
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  std::vector<u8> data;
+  const auto replay = Sealed(600, &data);
+  auto state = replay;
+  state.id = StateId(state.frame, state.hash);
+  for (const std::string room : {"legacy", "refuse-id", "refuse-size"})
+  {
+    SCOPED_TRACE(room);
+    int requests = 0;
+    const auto tickets = [&](bool fresh, std::string* t, std::string* url, std::string*) {
+      ++requests;
+      EXPECT_FALSE(fresh);
+      *t = "good";
+      *url = std::string(server) + "/api/orca/keyframes/" + room;
+      return true;
+    };
+    auto store = MakeHttpKeyframeStore(tickets);
+    std::string error;
+    EXPECT_FALSE(store->Put(state, data, &error));
+    EXPECT_EQ(LastRefusal(), room == "refuse-size" ? "too_big" : "store_unsupported");
+    EXPECT_FALSE(store->CanPutState());
+    auto next = MakeHttpKeyframeStore(tickets);
+    next->ShareStateSupport(*store);
+    EXPECT_FALSE(next->CanPutState());
+    EXPECT_FALSE(next->Put(state, data, &error));
+    EXPECT_EQ(requests, 1);
+    ASSERT_TRUE(next->Put(replay, data, &error)) << error;
+    EXPECT_EQ(requests, 2);
+    next->Delete(replay.id);
+    EXPECT_TRUE(MakeHttpKeyframeStore(tickets)->CanPutState());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateStoreTicketRefreshOnceWithinOriginalBudget)
+{
+  using namespace std::chrono_literals;
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  for (const std::string mode : {"ok", "still-stale", "expired"})
+  {
+    SCOPED_TRACE(mode);
+    std::vector<u8> data;
+    auto state = Sealed(600, &data);
+    state.id = StateId(state.frame, state.hash);
+    auto now = StateTransfer::Clock::time_point{};
+    int requests = 0;
+    auto store = MakeHttpKeyframeStore([&](bool fresh, std::string* t, std::string* url,
+                                           std::string*) {
+      ++requests;
+      EXPECT_EQ(fresh, requests == 2);
+      if (fresh && mode == "expired")
+        now += 10s;
+      *t = (fresh && mode != "still-stale") || requests > 2 ? "good" : "put-stale";
+      *url = std::string(server) + "/api/orca/keyframes/state-refresh";
+      return true;
+    });
+    std::string error;
+    {
+      StateTransfer put(now, 10s, [] { return true; }, [&] { return now; });
+      EXPECT_EQ(store->Put(state, data, &error), mode == "ok") << error;
+      EXPECT_EQ(requests, 2);
+      EXPECT_EQ(put.Stop(), mode == "expired");
+      EXPECT_EQ(store->CanPutState(), mode != "still-stale");
+    }
+    const auto got = store->Get(state, [](u64, u64) { return true; }, &error);
+    EXPECT_EQ(got.has_value(), mode == "ok");
+    if (got)
+    {
+      EXPECT_EQ(*got, data);
+      store->Delete(state.id);
+    }
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateSlowStoreBeatsLongReplayButExhaustsShortReplay)
+{
+  using namespace std::chrono_literals;
+  using Direction = StateTransfer::Direction;
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  auto now = StateTransfer::Clock::time_point{};
+  auto store = MakeHttpKeyframeStore([&](bool, std::string* t, std::string* url, std::string*) {
+    *url = std::string(server) + "/api/orca/keyframes/state-slow";
+    *t = "good";
+    now += 6s;
+    return true;
+  });
+  const std::vector<u8> payload(1024, 17);
+  const auto hash = KeyframeHash(payload);
+  KeyframeInfo info{17000, StateId(17000, hash), payload.size(), hash, ""};
+  std::string error;
+  {
+    StateTransfer put(now, StateTransfer::Limit(17000, Direction::Put), [] { return true; },
+                      [&] { return now; });
+    ASSERT_TRUE(store->Put(info, payload, &error)) << error;
+    EXPECT_FALSE(put.Stop());
+  }
+  for (const int frames : {6000, 17000})
+  {
+    StateTransfer get(now, StateTransfer::Limit(frames, Direction::Get, 6s), [] { return true; },
+                      [&] { return now; });
+    const auto bytes = store->Get(info, [&](u64, u64) {
+      now += 3s;
+      return !get.Stop();
+    }, &error);
+    EXPECT_EQ(bytes.has_value(), frames == 17000);
+    EXPECT_EQ(get.Stop(), frames == 6000);
+  }
+  store->Delete(info.id);
+}
+
+TEST(OrcaKeyframe, JoinStateSlowPutAndGetStopAtOneDeadlineIncludingTickets)
+{
+  using namespace std::chrono_literals;
+  for (bool upload : {false, true})
+  {
+    auto now = StateTransfer::Clock::time_point{};
+    bool valid = true;
+    unsigned requests = 0;
+    auto store = MakeHttpKeyframeStore([&](bool, std::string*, std::string*, std::string*) {
+      ++requests;
+      now += 10s;
+      return true;
+    });
+    const auto info = Sealed(600);
+    std::string error;
+    {
+      StateTransfer budget(now, 10s, [&] { return valid; }, [&] { return now; });
+      EXPECT_EQ(StateTransfer::RemainingMs(), 10000);
+      if (upload)
+        EXPECT_FALSE(store->Put(info, std::vector<u8>(info.size), &error));
+      else
+        EXPECT_FALSE(store->Get(info, [](u64, u64) { return true; }, &error));
+      EXPECT_EQ(requests, 1u);
+      EXPECT_TRUE(StateTransfer::Stop());
+    }
+    EXPECT_FALSE(StateTransfer::Stop());
+    StateTransfer next(now, 10s, [&] { return valid; }, [&] { return now; });
+    now += 9999ms;
+    EXPECT_EQ(StateTransfer::RemainingMs(), 1);
+    valid = false;
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateRetryOnlyOnceWhileUnseatedAndRoomAlive)
+{
+  EXPECT_TRUE(RetryJoin(true, false, false));
+  EXPECT_FALSE(RetryJoin(true, false, true));
+  EXPECT_FALSE(RetryJoin(true, true, false));
+  EXPECT_FALSE(RetryJoin(false, false, false));
+  EXPECT_TRUE(PinAllowed(0.9, 1024));
+  EXPECT_FALSE(PinAllowed(1.0, 1024));
+  EXPECT_FALSE(PinAllowed(0.1, (8u << 20) + 1));
+}
+
+TEST(OrcaKeyframe, JoinStateBoundedDiagnostics)
+{
+  std::set<std::string_view> codes;
+  for (int i = 0; i <= static_cast<int>(JoinReason::Stale); ++i)
+  {
+    const auto code = JoinReasonName(static_cast<JoinReason>(i));
+    EXPECT_TRUE(codes.insert(code).second);
+    EXPECT_LE(code.size(), 16u);
+    EXPECT_EQ(code.find_first_not_of("abcdefghijklmnopqrstuvwxyz"), std::string_view::npos);
+  }
+  EXPECT_EQ(JoinReasonName(static_cast<JoinReason>(255)), "unknown");
+}
+
+TEST(OrcaReplayStream, JoinStateVerifiedBoundarySurvivesRecordWatchAndRepack)
+{
+  auto replay = Replay(180, 500);
+  replay.VerifiedJoin(600, 12345);
+  auto bytes = PackReplayStream(StreamInfo(), replay, replay.checksums);
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    ReplayStreamReader reader;
+    std::string error;
+    ASSERT_TRUE(reader.Feed(bytes.data(), bytes.size(), &error)) << error;
+    ASSERT_TRUE(reader.Complete());
+    ASSERT_EQ(reader.Checksums().size(), 1u);
+    EXPECT_EQ(reader.Checksums().at(600), 12345u);
+    EXPECT_EQ(reader.UnverifiedBefore(), 600);
+    bytes = PackReplayStream(*reader.Info(), reader.Archive(), reader.Checksums());
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateStrictSingleFrameAndLocalVersion)
+{
+  ASSERT_FALSE(StateBuild().empty());
+  auto image = JoinFixture();
+  image.mem1.resize(32u << 20);
+  image.mem2.resize(64u << 20);
+  image.l1_cache.resize(256u << 10);
+  image.mem2.back() = 42;
+  const auto& identity = image.layout.spans[image.layout.count - 1];
+  const std::string sentinel = "synthetic-disposable-private-identity";
+  ASSERT_GE(identity.size, sentinel.size());
+  std::copy(sentinel.begin(), sentinel.end(), image.state.begin() + identity.offset);
+  const auto buffer = std::ranges::find(image.layout.spans, Common::JoinField::Inactive,
+                                        &Common::JoinSpan::field);
+  ASSERT_NE(buffer, image.layout.spans.end());
+  image.state[buffer->offset] = 0xab;
+  image.layout.synthetic = false;
+  EXPECT_TRUE(PackJoinState(image).empty());
+  image.layout.synthetic = true;
+  auto packed = PackJoinState(image);
+  ASSERT_FALSE(packed.empty());
+  {
+    const auto result = UnpackJoinState(packed);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(std::search(result->state.begin(), result->state.end(), sentinel.begin(),
+                          sentinel.end()), result->state.end());
+    EXPECT_TRUE(std::all_of(result->state.begin() + identity.offset, result->state.end(),
+                            [](u8 b) { return b == 0; }));
+    EXPECT_EQ(result->state[buffer->offset], 0);
+    EXPECT_EQ(result->mem2.back(), 42);
+  }
+  image = {};
+  {
+    auto raw = Raw(packed);
+    raw[StateBuild().size() - 1] ^= 1;
+    EXPECT_FALSE(UnpackJoinState(Compressed(raw)));
+  }
+  {
+    auto two = packed;
+    two.insert(two.end(), packed.begin(), packed.end());
+    EXPECT_FALSE(UnpackJoinState(two));
+  }
+  packed.push_back(0);
+  EXPECT_FALSE(UnpackJoinState(packed));
+  packed.pop_back();
+  packed.pop_back();
+  EXPECT_FALSE(UnpackJoinState(packed));
+  packed.front() ^= 1;
+  EXPECT_FALSE(UnpackJoinState(packed));
+  EXPECT_FALSE(UnpackJoinState(std::vector<u8>(MAX_STATE_PACKED + 1)));
+  EXPECT_FALSE(UnpackJoinState(Compressed(std::vector<u8>(MAX_STATE_RAW + 1))));
+}
+
+TEST(OrcaKeyframe, JoinStateDeltaRequiresExactOriginAndMatchesFull)
+{
+  auto base = std::make_shared<Rollback::MachineImage>(JoinFixture());
+  base->mem1.resize(32u << 20);
+  base->mem2.resize(64u << 20);
+  // A small incompressible region makes reusing the baseline worthwhile.
+  std::mt19937 random(229);
+  std::generate_n(base->mem1.begin(), 1u << 20, [&] { return static_cast<u8>(random()); });
+  base->mem2.back() = 7;
+  const JoinStateOrigin origin(base, 229, "PPLUS321");
+  ASSERT_EQ(origin.Digest().size(), 64u);
+  auto image = *base;
+  image.mem1.front() ^= 1;
+  image.mem1.back() = 3;
+  image.mem2[256] = 4;
+  image.mem2.back() = 5;
+  image.l1_cache.resize(256u << 10);
+  image.l1_cache.back() = 6;
+  image.video.push_back(42);
+  const auto packed = PackJoinState(image, &origin);
+  const auto full = PackJoinState(image);
+  ASSERT_FALSE(packed.empty());
+  ASSERT_LT(packed.size(), full.size());
+  EXPECT_FALSE(UnpackJoinState(packed));
+  {
+    const auto result = UnpackJoinState(packed, &origin);
+    const auto control = UnpackJoinState(full, &origin);
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(control);
+    EXPECT_EQ(result->mem1, control->mem1);
+    EXPECT_EQ(result->mem2, control->mem2);
+    EXPECT_EQ(result->l1_cache, control->l1_cache);
+    EXPECT_EQ(result->state, control->state);
+    EXPECT_EQ(result->video, control->video);
+    EXPECT_EQ(result->header, control->header);
+    EXPECT_EQ(result->nand, control->nand);
+    EXPECT_EQ(result->layout.count, control->layout.count);
+    EXPECT_TRUE(result->network);
+  }
+  const JoinStateOrigin other_frame(base, 230, "PPLUS321");
+  const JoinStateOrigin other_profile(base, 229, "PPLUS32");
+  EXPECT_FALSE(UnpackJoinState(packed, &other_frame));
+  EXPECT_FALSE(UnpackJoinState(packed, &other_profile));
+  auto other = std::make_shared<Rollback::MachineImage>(*base);
+  other->mem2.back() ^= 1;  // Different even where the block will be overwritten.
+  const JoinStateOrigin other_ram(other, 229, "PPLUS321");
+  EXPECT_FALSE(UnpackJoinState(packed, &other_ram));
+  other->mem2.back() ^= 1;
+  other->mem1[1000] ^= 1;
+  EXPECT_NE(JoinStateOrigin(other, 229, "PPLUS321").Digest(), origin.Digest());
+  other->mem1[1000] ^= 1;
+  other->layout.disc += "X";
+  EXPECT_NE(JoinStateOrigin(other, 229, "PPLUS321").Digest(), origin.Digest());
+
+  auto raw = Raw(packed);
+  constexpr size_t first = 16384, second = 32768;
+  const size_t literals = raw.size() - sizeof(u64) - image.l1_cache.size() - 4 * 256;
+  ASSERT_GT(literals, first + second + 8);
+  const size_t maps = literals - first - second;
+  EXPECT_EQ(raw[maps], 1);
+  EXPECT_EQ(raw[maps + first - 1], 128);
+  EXPECT_EQ(raw[maps + first], 2);
+  EXPECT_EQ(raw[literals - 1], 128);
+  auto corrupt = raw;
+  corrupt[literals] ^= 1;  // Only this case should fail the checksum.
+  EXPECT_FALSE(UnpackJoinState(Compressed(corrupt), &origin));
+
+  raw.resize(raw.size() - sizeof(u64));
+  const auto sealed = [&](std::vector<u8> payload) {
+    const u64 checksum = NandHash(payload);  // XXH3 over everything before the trailer.
+    payload.resize(payload.size() + sizeof(checksum));
+    std::memcpy(payload.data() + payload.size() - sizeof(checksum), &checksum, sizeof(checksum));
+    return Compressed(payload);
+  };
+  ASSERT_TRUE(UnpackJoinState(sealed(raw), &origin));
+  auto bad = raw;
+  U32(bad, maps - 8, first - 1);
+  EXPECT_FALSE(UnpackJoinState(sealed(bad), &origin));
+  bad = raw;
+  U32(bad, maps - 4, second + 1);
+  EXPECT_FALSE(UnpackJoinState(sealed(bad), &origin));
+  bad = raw;
+  bad[maps + 2] |= 1;  // Claims one more literal than supplied.
+  EXPECT_FALSE(UnpackJoinState(sealed(bad), &origin));
+  bad = raw;
+  bad.erase(bad.begin() + literals);
+  EXPECT_FALSE(UnpackJoinState(sealed(bad), &origin));
+  raw.push_back(0);
+  EXPECT_FALSE(UnpackJoinState(sealed(raw), &origin));
+  auto two = packed;
+  two.insert(two.end(), packed.begin(), packed.end());
+  EXPECT_FALSE(UnpackJoinState(two, &origin));
+}
+
+TEST(OrcaKeyframe, JoinStateDeltaStartsPutWithoutWaitingForSmallerFull)
+{
+  using namespace std::chrono_literals;
+  auto image = JoinFixture();
+  image.mem1.resize(32u << 20);
+  image.mem2.resize(64u << 20);
+  image.l1_cache.resize(256u << 10);
+  // A noisy map but zero literals: full would compress better. Once a negotiated
+  // delta is ready we must not wait to find that out.
+  auto base = std::make_shared<Rollback::MachineImage>(image);
+  std::mt19937 random(229);
+  for (size_t i = 0; i < base->mem2.size(); i += 256)
+    base->mem2[i] = static_cast<u8>(random() & 1);
+  const JoinStateOrigin origin(base, 229, "PPLUS321");
+  const auto full = PackJoinState(image);
+  ASSERT_FALSE(full.empty());
+  auto now = StateTransfer::Clock::time_point{};
+  auto replay = Replay(0, 229);
+  replay.frames.assign(50040 - 229, replay.boundary);
+  auto blob = PackKeyframe(50040, replay);
+  ASSERT_FALSE(blob.empty());
+  std::string key;
+  ASSERT_TRUE(EncryptKeyframe(50040, &blob, &key));
+  ASSERT_TRUE(InlineKeyframe(blob.size()));
+  const auto ready = now + 1s;  // K+60 inline replay.
+  StateTransfer::Progress progress;
+  StateTransfer put(now, 60s, [&] { return !progress.Stalled(ready, now); }, [&] { return now; });
+  const auto delta = PackJoinState(image, &origin);
+  ASSERT_GT(delta.size(), full.size());
+  EXPECT_FALSE(UnpackJoinState(delta));
+  ASSERT_TRUE(UnpackJoinState(delta, &origin));
+  now += 985ms;
+  put.Track(progress, StateTransfer::Direction::Put, delta.size() + 28);
+  now += 95ms;
+  ASSERT_TRUE(StateTransfer::Advance(delta.size() / 2));
+  now = ready + 400ms;
+  EXPECT_FALSE(put.Stop());  // The first bytes bought more time.
+  now += 80ms;
+  EXPECT_TRUE(put.Stop());  // A genuinely stalled PUT must yield to replay.
+  EXPECT_TRUE(PackJoinState(image, &origin).empty());
+}
+
+TEST(OrcaKeyframe, JoinStateDeltaUsesFullForDenseMaps)
+{
+  auto image = JoinFixture();
+  image.mem1.resize(32u << 20);
+  image.mem2.resize(64u << 20);
+  image.l1_cache.resize(256u << 10);
+  auto base = std::make_shared<Rollback::MachineImage>(image);
+  std::fill(base->mem1.begin(), base->mem1.end(), 1);
+  std::fill(base->mem2.begin(), base->mem2.end(), 1);
+  const JoinStateOrigin origin(base, 229, "PPLUS321");
+  const auto packed = PackJoinState(image, &origin);
+  ASSERT_FALSE(packed.empty());
+  EXPECT_EQ(packed, PackJoinState(image));
+}
+
+TEST(OrcaKeyframe, JoinStateBadOfferLeavesFallbackReplay)
+{
+  std::vector<u8> replay;
+  auto info = Sealed(360, &replay);
+  info.inline_blob = replay;
+  auto state = std::make_shared<KeyframeInfo>(Sealed(300));
+  state->id = StateId(state->frame, state->hash);
+  state->attempt = std::string(48, 'a');
+  info.checkpoint = state;
+  auto msg = KeyframeOfferToJson(info);
+  auto offer = OverTheWire(msg);
+  ASSERT_TRUE(offer && offer->checkpoint);
+  EXPECT_EQ(offer->checkpoint->id, state->id);
+  for (const bool version : {false, true})
+  {
+    msg = KeyframeOfferToJson(info);
+    if (version)
+      msg["sv"] = picojson::value("another-build");
+    else
+      msg["sn"] = picojson::value(static_cast<double>(MAX_STATE_WIRE + 1));
+    offer = OverTheWire(msg);
+    ASSERT_TRUE(offer);
+    EXPECT_FALSE(offer->checkpoint);
+    ReplayArchive history;
+    std::string error;
+    int frame = 0;
+    ASSERT_TRUE(OpenKeyframe(*offer, offer->inline_blob, &frame, &history, &error));
+    EXPECT_EQ(frame, 360);
+  }
+}
+
+TEST(OrcaKeyframe, JoinStateSlowTransferAbortsWithoutCancellingReplayStore)
+{
+  const char* server = std::getenv("ORCA_TEST_KEYFRAME_SERVER");
+  if (!server || !*server)
+    GTEST_SKIP() << "requires room-fix-tests.py";
+  using namespace std::chrono_literals;
+  auto now = StateTransfer::Clock::time_point{};
+  auto store = MakeHttpKeyframeStore([&](bool, std::string* t, std::string* url, std::string*) {
+    *url = std::string(server) + "/api/orca/keyframes/state-transfer";
+    *t = "good";
+    return true;
+  });
+  std::vector<u8> payload(2u << 20, 17);
+  const auto hash = KeyframeHash(payload);
+  KeyframeInfo info{600, "replay-600-" + hash.substr(0, 8), payload.size(), hash, ""};
+  std::string error;
+  {
+    // Each successive curl progress callback spends another second.
+    StateTransfer slow(now, 10s, [] { return true; }, [&] {
+      now += 1s;
+      return now;
+    });
+    EXPECT_FALSE(store->Put(info, payload, &error));
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+  // A partial upload can leave a partial file in the intentionally simple
+  // fixture. Use a second id for an independent successful transfer.
+  info.id.replace(7, 3, "660");
+  info.frame = 660;
+  ASSERT_TRUE(store->Put(info, payload, &error)) << error;
+  {
+    StateTransfer slow(now, 10s, [] { return true; }, [&] { return now; });
+    EXPECT_FALSE(store->Get(info, [&](u64, u64) {
+      now += 4s;
+      return !StateTransfer::Stop();
+    }, &error));
+    EXPECT_TRUE(StateTransfer::Stop());
+  }
+  const auto fallback = store->Get(info, [](u64, u64) { return true; }, &error);
+  ASSERT_TRUE(fallback);
+  EXPECT_EQ(*fallback, payload);
+  store->Delete(info.id);
+  store->Delete("replay-600-" + hash.substr(0, 8));
 }

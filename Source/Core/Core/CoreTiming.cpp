@@ -190,7 +190,9 @@ void CoreTimingManager::DoState(PointerWrap& p)
   p.DoMarker("CoreTimingData");
 
   MoveEvents();
-  p.DoEachElement(m_event_queue, [this](PointerWrap& pw, Event& ev) {
+  const auto events = p.Position();
+  std::vector<Event> candidate;
+  p.DoEachElement(p.Network() ? candidate : m_event_queue, [this](PointerWrap& pw, Event& ev) {
     pw.Do(ev.time);
     pw.Do(ev.fifo_order);
 
@@ -201,10 +203,23 @@ void CoreTimingManager::DoState(PointerWrap& p)
     // order (or at all) every time.
     // so, we savestate the event's type's name, and derive ev.type from that when loading.
     std::string name;
-    if (!pw.IsReadMode())
-      name = *ev.type->name;
-
-    pw.Do(name);
+    if (pw.Network())
+    {
+      u32 length = 0;
+      pw.Do(length);
+      if (!pw.IsReadMode() || !length || length > 64)
+        return pw.SetMeasureMode();
+      name.resize(length);
+      pw.DoArray(name.data(), length);
+    }
+    else
+    {
+      if (!pw.IsReadMode())
+        name = *ev.type->name;
+      pw.Do(name);
+    }
+    if (pw.Network() && (!pw.IsReadMode() || !m_event_types.contains(name)))
+      return pw.SetMeasureMode();
     if (pw.IsReadMode())
     {
       auto itr = m_event_types.find(name);
@@ -220,11 +235,16 @@ void CoreTimingManager::DoState(PointerWrap& p)
         ev.type = m_ev_lost;
       }
     }
-  });
+  }, 256);
+  p.JoinRange(Common::JoinField::Events, events);
+  if (p.Network() && !p.IsReadMode())
+    return;
   p.DoMarker("CoreTimingEvents");
 
   if (p.IsReadMode())
   {
+    if (p.Network())
+      m_event_queue = std::move(candidate);
     // When loading from a save state, we must assume the Event order is random and meaningless.
     // The exact layout of the heap in memory is implementation defined, therefore it is platform
     // and library version specific.

@@ -166,6 +166,7 @@ void HostFileSystem::UndoJournalEntry(const JournalEntry& entry)
 
 void HostFileSystem::JournalFst()
 {
+  ++m_mutations;
   if (!m_journal_active || m_journal_has_fst)
     return;
   m_journal_has_fst = true;
@@ -178,6 +179,7 @@ void HostFileSystem::JournalFst()
 
 void HostFileSystem::JournalCreated(const std::string& host_path)
 {
+  ++m_mutations;
   if (!m_journal_active)
     return;
   JournalEntry& entry = m_journal.emplace_back();
@@ -188,6 +190,7 @@ void HostFileSystem::JournalCreated(const std::string& host_path)
 
 void HostFileSystem::JournalRemoved(const std::string& host_path)
 {
+  ++m_mutations;
   if (!m_journal_active)
     return;
   JournalEntry& entry = m_journal.emplace_back();
@@ -221,6 +224,7 @@ void HostFileSystem::JournalRemoved(const std::string& host_path)
 void HostFileSystem::JournalWritten(const std::string& host_path, File::IOFile& file, u64 offset,
                                     u64 count)
 {
+  ++m_mutations;
   if (!m_journal_active)
     return;
   JournalEntry& entry = m_journal.emplace_back();
@@ -250,6 +254,7 @@ void HostFileSystem::JournalWritten(const std::string& host_path, File::IOFile& 
 void HostFileSystem::JournalRenamed(const std::string& old_host_path,
                                     const std::string& new_host_path)
 {
+  ++m_mutations;
   if (!m_journal_active)
     return;
   JournalEntry& entry = m_journal.emplace_back();

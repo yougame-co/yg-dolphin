@@ -40,13 +40,16 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/ProcessorInterface.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "UICommon/UICommon.h"
+#include "VideoCommon/Fifo.h"
 
 #include <gtest/gtest.h>
 
@@ -1010,3 +1013,156 @@ TEST_F(JitFloatSemantics, PairedRa0FallsBack)
   };
   Check(store);
 }
+
+#if defined(_M_X86_64)
+TEST_F(JitFloatSemantics, GatherPipePairedBursts)
+{
+  auto& system = Core::System::GetInstance();
+  auto& ppc = system.GetPPCState();
+  auto& fifo = system.GetGPFifo();
+  auto& pi = system.GetProcessorInterface();
+  auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore());
+  const auto old_base = pi.m_fifo_cpu_base;
+  const auto old_end = pi.m_fifo_cpu_end;
+  const auto old_write = pi.m_fifo_cpu_write_pointer;
+  // Bursts can schedule SyncGPUCallback. Register it with this fixture's CoreTiming
+  // because a previous video test may have shut down the one that owned it.
+  system.GetFifo().Prepare();
+  ppc.spr[SPR_DBAT1U] = 0xc000'1fff;
+  ppc.spr[SPR_DBAT1L] = 2;
+  fifo.Init();
+
+  Case c;
+  c.name = "paired FIFO burst";
+  c.fprs = {{1, ONE, TWO}};
+  c.code = {D_FORM(15, 5, 0, 0xcc01), D_FORM(14, 5, 5, 0x8000), PSQ_ST(1, 0)};
+  const u32 address = CODE_BASE + s_next_program++ * CODE_STRIDE;
+  const u32 store = address + 8;
+  Run(c, address, true);
+  EXPECT_FALSE(jit->js.fifoWriteAddresses.contains(store));
+
+  constexpr u32 size = GPFifo::GATHER_PIPE_SIZE;
+  const auto run = [&](u32 fill, bool compiled) {
+    // Start at the last slot to exercise wrap. Deferred stores can leave a full
+    // burst pending, so also test pairs which burst on both words.
+    pi.m_fifo_cpu_base = DATA_BASE;
+    pi.m_fifo_cpu_end = DATA_BASE + size;
+    pi.m_fifo_cpu_write_pointer = pi.m_fifo_cpu_end;
+    for (u32 i = 0; i < 2 * size; ++i)
+      system.GetMemory().Write_U8(0xcd, DATA_BASE + i);
+    for (u32 i = 0; i < GPFifo::GATHER_PIPE_EXTRA_SIZE; ++i)
+      ppc.gather_pipe_base_ptr[i] = static_cast<u8>(i + 1);
+    ppc.gather_pipe_ptr = ppc.gather_pipe_base_ptr + fill;
+    if (compiled)
+    {
+      ppc.pc = address;
+      ppc.npc = address + 4;
+      system.GetPowerPC().SingleStep();
+    }
+    else
+    {
+      ppc.pc = 0;  // The reference writes must not train the JIT.
+      fifo.Write32(0x3f800000);
+      fifo.Write32(0x40000000);
+    }
+    std::array<u8, 2 * size> copied;
+    system.GetMemory().CopyFromEmu(copied.data(), DATA_BASE, copied.size());
+    const auto* base = ppc.gather_pipe_base_ptr;
+    return std::make_tuple(copied, pi.m_fifo_cpu_write_pointer, ppc.gather_pipe_ptr - base,
+                           std::vector<u8>(base, base + GPFifo::GATHER_PIPE_EXTRA_SIZE));
+  };
+
+  // Discover the site, then exercise the recompiled block and both word boundaries.
+  const auto first = run(28, false);
+  EXPECT_EQ(run(28, true), first);
+  EXPECT_TRUE(jit->js.fifoWriteAddresses.contains(store));
+  for (u32 fill = 0; fill < 2 * size; ++fill)
+  {
+    SCOPED_TRACE(fill);
+    const auto expected = run(fill, false);
+    EXPECT_EQ(run(fill, true), expected);
+  }
+  // A retained block must rediscover a forgotten site after a generation change.
+  jit->js.fifoWriteAddresses.erase(store);
+  JitBaseBlockCache::NoteCodeChanged();
+  EXPECT_EQ(run(28, true), first);
+  EXPECT_TRUE(jit->js.fifoWriteAddresses.contains(store));
+
+  pi.m_fifo_cpu_base = old_base;
+  pi.m_fifo_cpu_end = old_end;
+  pi.m_fifo_cpu_write_pointer = old_write;
+  fifo.ResetGatherPipe();
+  ppc.spr[SPR_DBAT1U] = 0;
+  ppc.spr[SPR_DBAT1L] = 0;
+  system.GetMMU().DBATUpdated();
+}
+
+TEST_F(JitFloatSemantics, GatherPipeStores)
+{
+  auto& system = Core::System::GetInstance();
+  auto& ppc = system.GetPPCState();
+  auto& fifo = system.GetGPFifo();
+  fifo.Init();
+  // DBAT1 maps 0xcc008000 to the gather pipe. Stay below the first burst so
+  // this test can inspect the exact bytes without initializing a GPU.
+  ppc.spr[SPR_DBAT1U] = 0xc000'1fff;
+  ppc.spr[SPR_DBAT1L] = 2;
+  for (const u32 gqr : {0u, 0x105u})  // floats, then unsigned halfwords scaled by two
+  {
+    Case c;
+    c.name = "gather pipe";
+    c.gqr0 = gqr;
+    c.fprs = {{1, ONE, TWO}};
+    c.code = {
+        D_FORM(15, 5, 0, 0xcc01),  // lis r5, 0xcc01
+        D_FORM(14, 5, 5, 0x8000),  // addi r5, r5, -32768
+        D_FORM(14, 6, 5, 4),       // addi r6, r5, 4
+        D_FORM(14, 7, 0, 0xfffc),  // li r7, -4
+        D_FORM(14, 8, 5, 4),       // addi r8, r5, 4
+        PSQ_ST(1, 0),
+        X_FORM(4, 39, 1, 6, 7),    // psq_stux f1, r6, r7
+        X_FORM(31, 695, 1, 8, 7),  // stfsux f1, r8, r7
+        PSQ_ST(1, 0, 1),
+    };
+    const u32 address = CODE_BASE + s_next_program++ * CODE_STRIDE;
+    const auto run = [&](bool jit) {
+      fifo.ResetGatherPipe();
+      Run(c, address, jit);
+      EXPECT_EQ(ppc.gpr[6], 0xcc008000u);
+      EXPECT_EQ(ppc.gpr[8], 0xcc008000u);
+      return std::vector<u8>(ppc.gather_pipe_base_ptr, ppc.gather_pipe_ptr);
+    };
+    const auto expected = run(false);
+    EXPECT_EQ(expected.size(), gqr ? 14u : 24u);
+    EXPECT_EQ(run(true), expected);
+  }
+  // The same profiled indexed store can target RAM on the next visit.
+  fifo.ResetGatherPipe();
+  Case indexed;
+  indexed.name = "variable gather address";
+  indexed.code = {X_FORM(4, 7, 1, 5, 9)};  // psq_stx f1, r5, r9
+  indexed.fprs = {{1, ONE, TWO}};
+  const u32 pc = CODE_BASE + s_next_program++ * CODE_STRIDE;
+  ppc.gpr[9] = 0;
+  Run(indexed, pc, false);
+  auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore());
+  jit->js.fifoWriteAddresses.insert(pc);
+  system.GetPowerPC().SetMode(PowerPC::CoreMode::JIT);
+  for (const u32 target : {0xcc008000u, DATA_BASE})
+  {
+    system.GetMemory().Write_U64(0, DATA_BASE);
+    ppc.gpr[9] = target - DATA_BASE;
+    ppc.pc = pc;
+    ppc.npc = pc + 4;
+    system.GetPowerPC().SingleStep();
+    EXPECT_EQ(ppc.gather_pipe_ptr - ppc.gather_pipe_base_ptr, 8);
+    EXPECT_EQ(system.GetMemory().Read_U64(DATA_BASE),
+              target == DATA_BASE ? 0x3f800000'40000000ull : 0ull);
+  }
+  jit->js.fifoWriteAddresses.erase(pc);
+  fifo.ResetGatherPipe();
+  ppc.spr[SPR_DBAT1U] = 0;
+  ppc.spr[SPR_DBAT1L] = 0;
+  system.GetMMU().DBATUpdated();
+}
+#endif

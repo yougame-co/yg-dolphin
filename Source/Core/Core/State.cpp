@@ -106,6 +106,34 @@ static Common::WorkQueueThreadSP<CompressAndDumpStateArgs> s_compress_and_dump_t
 // Don't forget to increase this after doing changes on the savestate system
 constexpr u32 STATE_VERSION = 192;  // Last changed in PR 14646
 
+u32 SavestateVersion()
+{
+  return STATE_VERSION;
+}
+
+// In-memory format only. A disk state can never satisfy this header.
+// Include the stream serializer and ABI even on builds sharing a source release.
+std::string JoinFormat()
+{
+  std::string features;
+#if defined(_WIN64) && defined(_M_X64) && !defined(_M_ARM64EC)
+  features = "win-x64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+  features = "mac-arm64";
+#elif defined(__linux__) && defined(__x86_64__)
+  features = "linux-x64";
+#else
+  return {};
+#endif
+#ifdef USE_RETRO_ACHIEVEMENTS
+  return {};
+#endif
+#ifdef HAS_LIBMGBA
+  features += "-mgba";
+#endif
+  return fmt::format("pplus2/{}/wii-stream-hle/{}/{}/", STATE_VERSION, features, sizeof(size_t));
+}
+
 // Increase this if the StateExtendedHeader definition changes
 constexpr u32 EXTENDED_HEADER_VERSION = 1;  // Last changed in PR 12217
 
@@ -177,29 +205,43 @@ static void DoState(Core::System& system, PointerWrap& p)
   // state load, and the frame number must be up-to-date.
   system.GetMovie().DoState(p);
   p.DoMarker("Movie");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // Begin with video backend, so that it gets a chance to clear its caches and writeback modified
   // things to RAM
   g_video_backend->DoState(p);
   p.DoMarker("video_backend");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // CoreTiming needs to be restored before restoring Hardware because
   // the controller code might need to schedule an event if the controller has changed.
   system.GetCoreTiming().DoState(p);
   p.DoMarker("CoreTiming");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // HW needs to be restored before PowerPC because the data cache might need to be flushed.
   HW::DoState(system, p);
   p.DoMarker("HW");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   system.GetPowerPC().DoState(p);
   p.DoMarker("PowerPC");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   if (system.IsWii())
     Wiimote::DoState(p);
   p.DoMarker("Wiimote");
+  if (p.Network() && !p.IsReadMode())
+    return;
   Gecko::DoState(p);
   p.DoMarker("Gecko");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().DoState(p);
@@ -234,23 +276,40 @@ static bool CheckIfStateLoadIsAllowed(Core::System& system, bool at_boot = false
   return true;
 }
 
-static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer)
+static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer, bool exact = false,
+                           Common::JoinLayout* layout = nullptr)
 {
   u8* ptr = buffer.data();
   PointerWrap p(&ptr, buffer.size(), PointerWrap::Mode::Read);
+  if (layout)
+    p.NetworkRead(layout);
   DoState(system, p);
-  return p.IsReadMode();
+  return p.IsReadMode() && (!exact || p.Complete());
 }
 
 // Returns the required size, or 0 on failure.
-static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& buffer)
+static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                Common::JoinLayout* layout = nullptr)
 {
   // Attempt to save to our provided buffer as-is.
   // If buffer isn't large enough, PointerWrap transitions to MeasureMode,
   //  and then we have our measurement for a second attempt.
   u8* ptr = buffer.data();
   PointerWrap pointer_wrap(&ptr, buffer.size(), PointerWrap::Mode::Write);
+  if (layout)
+  {
+    *layout = {};
+    pointer_wrap.TrackJoin(layout);
+  }
   DoState(system, pointer_wrap);
+  if (layout && pointer_wrap.IsWriteMode())
+  {
+    const auto& game = SConfig::GetInstance().GetGameID();
+    if (game.empty() || game.size() > 12 || layout->disc.empty() || !system.IsWii() ||
+        !Orca::SessionActive())
+      layout->safe = false;
+    layout->disc = fmt::format("{}/{}", game, layout->disc);
+  }
   const auto measured_size = pointer_wrap.GetOffsetFromPreviousPosition(buffer.data());
 
   if (pointer_wrap.IsWriteMode())
@@ -264,21 +323,23 @@ static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& 
     DEBUG_LOG_FMT(CORE, "SaveToBuffer: Growing buffer from size {} to measured size {}",
                   buffer.size(), measured_size);
     buffer.reset(measured_size);
-    return SaveToBuffer(system, buffer);
+    return SaveToBuffer(system, buffer, layout);
   }
 
   // Buffer was large enough but we still failed for some other reason.
   return 0;
 }
 
-std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer)
+std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                    Common::JoinLayout* layout)
 {
-  return SaveToBuffer(system, buffer);
+  return SaveToBuffer(system, buffer, layout);
 }
 
-bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer)
+bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer,
+                               Common::JoinLayout* layout)
 {
-  return LoadFromBuffer(system, buffer);
+  return LoadFromBuffer(system, buffer, true, layout);
 }
 
 namespace

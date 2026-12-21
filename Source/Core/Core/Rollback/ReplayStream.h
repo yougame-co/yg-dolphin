@@ -81,6 +81,9 @@ using Common::OfflineReplay;
 // selected environment, in ORCA_REPLAY_ROOMS_ORIGIN (https://host[:port]). No implicit hosts.
 bool WatchSourceAllowed(std::string_view source, std::string_view rooms_origin, bool test_knobs,
                         std::string* error);
+std::string WatchTicketUrl(const std::string& site, const std::string& room,
+                           const std::string& url, const std::string& path,
+                           const std::string& ticket);
 std::unique_ptr<File::IOFile> OpenReplayFile(const std::string& path, std::string* error);
 
 // Pending socket data and reset offsets share one budget, including resets without data.
@@ -149,6 +152,8 @@ public:
   // `gated`: records only while Online::RecordWanted() and the session runs (the product switch).
   explicit Writer(std::string base, bool to_room = false, bool gated = false);
   ~Writer();
+  // Test writers always record. Product writers follow the current room's choice.
+  bool RecordingWanted() const;
   // Appends `replay`'s frames before `end` (all final) with the checksums among `checksums`
   // (frame: full-RAM checksum after its hook) that they cover,
   // at most every 6 frames or 100 ms. `live`

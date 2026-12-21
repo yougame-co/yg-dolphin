@@ -275,6 +275,9 @@ public:
   void eieio(UGeckoInstruction inst);
 
 private:
+  GatherPipeStore GetGatherPipeStore(int a, int b, bool indexed, s32 offset) const;
+  bool m_fifo_fastpath = true;
+
   void CompileInstruction(PPCAnalyst::CodeOp& op);
 
   bool HandleFunctionHooking(u32 address);
