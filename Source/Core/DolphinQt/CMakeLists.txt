@@ -697,6 +697,10 @@ if(APPLE)
     source_group("Resources" FILES "${CMAKE_SOURCE_DIR}/Data/${res}")
   endforeach()
 
+  if(ORCA_BRAWL_ONLINE)
+    orca_bo_copy_resources(dolphin-emu)
+  endif()
+
   include(DolphinInjectVersionInfo)
   dolphin_inject_version_info(dolphin-emu)
 
