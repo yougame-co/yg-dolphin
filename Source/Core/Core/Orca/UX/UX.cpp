@@ -72,8 +72,9 @@ void Init()
     ApplyToggledGamePatches(guard);
   });
   // While the game waits for a friend, re-present the last frame with "Waiting for <name>...".
-  Orca::Events::SetStallCallback([](int stalled_ms) {
-    RepresentDuringStall(stalled_ms);
+  Orca::Events::SetStallCallback([](int stalled_ms, bool waiting_screen) {
+    if (!waiting_screen)
+      RepresentDuringStall(stalled_ms);
     Rumble::Stall(stalled_ms);
   });
   Orca::Events::SetBoundaryCallback([](bool shown, double game_held_ms, int game_held_frames) {

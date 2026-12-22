@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -58,6 +59,21 @@ struct RoomOptions
   // Dolphin's own netplay (Orca/Netplay.h): the room only finds the players and carries their ENet
   // datagrams (SendNetplay, TakeNetplay). No rollback session, keyframes or drop-in.
   bool netplay = false;
+  // Only enabled for the P+ rollback profile. A private welcome is still required.
+  bool pplus = false;
+};
+
+struct StateProbeTicket
+{
+  u64 generation = 0;  // Zero disables even the warm probe.
+  bool refresh = false;
+};
+
+struct JoinEligibility
+{
+  bool mid_fight_replay = false;
+  bool share_state = false;
+  StateProbeTicket probe;
 };
 
 // Where the host's keyframe is, for a joining friend (Orca::Net::KeyframeStore).
@@ -93,6 +109,9 @@ struct KeyframeInfo
   // INLINE_KEYFRAME_MAX) instead of through YouGame's store; empty otherwise. The joiner checks it
   // exactly as a download: size, hash, then decryption and unpacking.
   std::vector<u8> inline_blob;
+  // The companion precedes the replay target by one verification interval.
+  std::string attempt;
+  std::shared_ptr<const KeyframeInfo> checkpoint;
 };
 
 // A small replay travels inline in the room's `kf` offer instead of through YouGame's keyframe
@@ -246,6 +265,9 @@ public:
   // Whether the room marks the player at `seat` away: their room connection dropped and they aren't back yet
   // (as of the room's last tick). Read only; the classic netplay host drops such a friend once their inputs stop too.
   bool PeerAway(int seat) const;
+  // Host: friends whose game is in the room but hasn't said hello yet (no Arrived), not counting
+  // away ones (as of the room's last tick or arrival). Any thread.
+  int JoinersOnTheWay() const;
   // Whether a recovery input hold is alive for this room id (tests).
   bool InputHoldFor(const std::string& id) const;
   // The latest host-away hold deadline, including a back that raced the session's timeout.
@@ -264,19 +286,37 @@ public:
   bool HostLeftPending() const;
   // Seats of players whose leaving is among the untaken events. Any thread.
   std::vector<int> LeftSeatsPending() const;
+  // A checkpoint belongs to one authenticated roster. Every connection responds for
+  // its own seats, including a second newcomer who has no session yet.
+  // A friends host can probe before the third machine arrives. Replay needs no probe.
+  JoinEligibility GetJoinEligibility() const;
+  void AdvertiseStateOrigin(const std::string& digest);
+  bool CanDeltaState(int frame, const std::string& attempt, const std::string& digest) const;
+  bool RequestState(int frame);
+  int RequestedState() const;
+  std::string StateAttempt(int frame) const;
+  void VoteState(int frame, const std::string& attempt, const std::string& digest);
+  std::string AgreedState(int frame, const std::string& attempt,
+                          std::chrono::steady_clock::time_point* started = nullptr) const;
+
   // Host: offer `seat`'s player the keyframe (resent every second until its first packet arrives).
   void OfferKeyframe(int seat, const KeyframeInfo& info);
+  // Upgrade only the replay already offered to this roster. No second join event.
+  void OfferCheckpoint(const std::string& replay_id, std::shared_ptr<const KeyframeInfo> state);
+  std::shared_ptr<const KeyframeInfo> TakeCheckpoint(const std::string& replay_id);
   // Host: send every port's values so far (KeyframeInfo::names) and their version to every player.
   void BroadcastNames(const std::vector<KeyframeInfo::Name>& names, int version);
   // Host: tell `seat`'s player it was unplugged and why ("desync", "stalled", "network"), so its
   // own report matches. Its room ends with that code.
   void DropPeer(int seat, const std::string& reason);
   // Host: whether to hold every join without a keyframe yet (its game is in a single-player mode).
-  // Joiners hear it at once, every second while held, and once when it ends.
-  void HoldJoins(bool holding, bool fight = false);
+  // Joiners hear it at once, every second while held, and once when it ends; with why "fight"
+  // while the host plays a match, "batch" while it only gathers friends arriving together.
+  void HoldJoins(bool holding, bool fight = false, bool gathering = false);
   // A ticket for this room (`fresh`: a newly minted one, after the store refused the last) and the
   // keyframe store's URL (".../api/orca/keyframes/<room>"). Any thread; minting blocks on HTTP.
-  bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error);
+  bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error,
+                   u64* probe_generation = nullptr);
   // The room code in use (for showing and sharing), once known.
   std::string Code() const;
   // Process-wide generation of this room connection. Reopening creates a new room/socket, even
@@ -287,6 +327,8 @@ public:
   u64 ReplayEpoch() const;
   // The roster's name for a seat (this player's included); "" when nobody holds it.
   std::string SeatName(int seat) const;
+  // For local status only. Co-seats share the owning connection's players[].id.
+  std::string RoomPlayerId(int seat) const;
   // A joiner's own controls and queue identity exactly as its hello carries them (none past their
   // wire bounds): what an honest host puts in this player's port.
   std::vector<u8> HelloControls() const;
@@ -318,6 +360,10 @@ public:
   // A cup match whose ticket carries rules (CupSetWins): it plays under the locked online rules.
   bool CupRules() const;
   bool Doubles() const;
+  // More than two machines including this one. Co-seats share their lead's connection.
+  bool MultiPeerDoubles() const;
+  // A download worker subscribes once. The CPU can follow this room's roster without locking.
+  std::shared_ptr<const std::atomic<bool>> WatchMultiPeerDoubles();
   // Complete seat-to-team assignment from the room, otherwise empty. No guest writes.
   std::map<int, int> Teams() const;
   // Friends policy before welcome, or a casual/ranked welcome with room.recovery:true.
@@ -505,6 +551,14 @@ std::optional<KeyframeInfo> KeyframeOfferFromJson(const picojson::object& messag
 // A packet from a direct link to the player at `slot`: as through the relay, only for that player's
 // own seat, and never with drop-in history (only the relay carries that, in order).
 bool DecodeDirectPacket(const std::string& payload, int slot, Packet* packet);
+// Room ticket destinations. Only explicit anonymous dev runs may configure a loopback site.
+// TicketSite pins the first ticket's origin and checks later replies against that site.
+std::string ConfiguredRoomSite(std::string site, bool dev);
+bool ValidRoomCode(const std::string& code);
+std::string RoomWorkerSite(const std::string& origin);
+std::string TicketSite(const std::string& configured, std::string url,
+                       std::string* socket_base = nullptr);
+std::string KeyframesUrl(const std::string& site, const std::string& named);
 // YouGame's direct-link switch in a ticket reply: top-level `direct`, false turning links off.
 // Absent or not a boolean: on.
 bool TicketAllowsDirect(const picojson::object& reply);

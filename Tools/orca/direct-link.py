@@ -78,11 +78,11 @@ def log(text):
     print(f"[{time.time() - T0:6.1f}] {text}", flush=True)
 
 
-SITE = "https://yougame.co"
+SITE = ENV["both"].setdefault("ORCA_SITE", os.environ.get("ORCA_SITE") or "https://staging.yougame.co")
 
 
 class TicketProxy(http.server.BaseHTTPRequestHandler):
-    """The site, as the Orcas see it with --ticket-direct: each request goes to yougame.co, and a
+    """The site, as the Orcas see it with --ticket-direct: each request goes to SITE, and a
     ticket reply gets YouGame's switch for direct links."""
 
     def log_message(self, *a):

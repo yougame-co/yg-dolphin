@@ -105,9 +105,6 @@ std::optional<WatchOrigin> ParseWatchOrigin(std::string_view url, bool origin_on
                  (c >= '0' && c <= '9') || c == '.' || c == '-');
       }))
     return std::nullopt;
-  for (char& c : host)
-    if (c >= 'A' && c <= 'Z')
-      c = static_cast<char>(c - 'A' + 'a');
   unsigned port = scheme == "wss" || scheme == "https" ? 443 : 80;
   if (colon != std::string_view::npos)
   {
@@ -125,19 +122,19 @@ bool WatchSourceAllowed(std::string_view source, std::string_view rooms_origin, 
 {
   const auto target = ParseWatchOrigin(source, false);
   const auto rooms = ParseWatchOrigin(rooms_origin, true);
-  const auto local_test = [test_knobs](const WatchOrigin& origin) {
-    return test_knobs && (origin.host == "localhost" || origin.host == "127.0.0.1");
-  };
-  if (!target || (target->scheme != "wss" &&
-                  !(target->scheme == "ws" && local_test(*target))))
+  // A supplied URL has its own watch ticket. It can name production even in a staging
+  // app, but only the exact Worker selected for that link may receive the ticket.
+  const bool local = test_knobs && target && target->scheme == "ws" &&
+                     (target->host == "localhost" || target->host == "127.0.0.1");
+  if (!target || (!local && (target->scheme != "wss" || target->port != 443 ||
+                             Orca::Net::RoomWorkerSite("https://" + target->host).empty())))
     *error = "the replay watch source must use an approved wss URL";
-  else if (!rooms || (rooms->scheme != "https" && rooms->scheme != "wss" &&
-                     !((rooms->scheme == "http" || rooms->scheme == "ws") && local_test(*rooms))))
+  else if (!rooms || (local ? (rooms->scheme != "http" && rooms->scheme != "ws") :
+                             (rooms->scheme != "https" && rooms->scheme != "wss")))
     *error = "the replay rooms origin is missing or invalid";
   else if (target->host != rooms->host)
     *error = "the replay watch host does not match the rooms origin";
-  else if (target->port != (target->scheme == "wss" ? 443u : 80u) &&
-           target->port != rooms->port)
+  else if (target->port != rooms->port)
     *error = "the replay watch port does not match the rooms origin";
   else
     return true;
@@ -462,6 +459,11 @@ bool Writer::StartRoom(const Orca::Net::ReplayArchive& replay, int live)
   return emitted;
 }
 
+bool Writer::RecordingWanted() const
+{
+  return !m_gated || Orca::Online::RecordWanted();
+}
+
 void Writer::SendPacked()
 {
   if (!m_to_room || !m_room_started || m_written_over || m_written_end <= m_first ||
@@ -469,7 +471,7 @@ void Writer::SendPacked()
   {
     return;
   }
-  if (m_gated && !Orca::Online::RecordWanted())
+  if (!RecordingWanted())
     return;
   // This history's copy already packed past 1 MiB: later ones only grow.
   if (m_packer && m_packer->TooBig(m_segment))
@@ -523,7 +525,7 @@ bool Writer::Pump(const Orca::Net::ReplayArchive& replay, int end, int live,
       return true;
     if (m_record_checked < 0 || live < m_record_checked || live - m_record_checked >= 30)
     {
-      m_record_wanted = Orca::Online::RecordWanted();
+      m_record_wanted = RecordingWanted();
       m_record_checked = live;
     }
     if (!m_record_wanted)
@@ -688,6 +690,18 @@ Player::~Player()
   }
 }
 
+std::string WatchTicketUrl(const std::string& site, const std::string& room,
+                           const std::string& url, const std::string& path,
+                           const std::string& ticket)
+{
+  std::string base;
+  if (site.empty() || !Orca::Net::ValidRoomCode(room) || path != "/watch/" + room ||
+      ticket.empty() || Orca::Net::TicketSite(site, url, &base).empty())
+    return {};
+  Common::HttpRequest escape;
+  return base + path + "?ticket=" + escape.EscapeComponent(ticket);
+}
+
 // The URL to watch on, with a ticket good now. A `watch:<room>` source gets a watch ticket from the
 // site for the dev game, as the app's page would get one for a real listing, so every reconnect
 // has a fresh one; a ws(s):// URL is used as given (its ticket expires).
@@ -695,20 +709,22 @@ static std::string WatchTarget(const std::string& source, std::string* error)
 {
   if (!source.starts_with("watch:"))
     return source;
-  std::string site = Orca::GetEnv("ORCA_SITE");
-  if (site.empty())
-    site = "https://yougame.co";
-  while (site.ends_with('/'))
-    site.pop_back();
+  const auto site = Orca::Net::ConfiguredRoomSite(Orca::GetEnv("ORCA_SITE"), true);
+  const std::string room = source.substr(6);
+  if (site.empty() || !Orca::Net::ValidRoomCode(room))
+  {
+    *error = site.empty() ? "No trusted YouGame watch ticket site" : "no watch ticket";
+    return {};
+  }
   picojson::object request;
   request["dev"] = picojson::value(Orca::GetEnv("ORCA_TEST_DEV_GAME"));
-  request["watch"] = picojson::value(source.substr(6));
+  request["watch"] = picojson::value(room);
   Common::HttpRequest http(std::chrono::seconds(10));
   const Common::HttpRequest::Response response =
       http.Post(site + "/api/multiplayer/ticket", picojson::value(request).serialize(),
                 {{"Content-Type", "application/json"}}, Common::HttpRequest::AllowedReturnCodes::All);
   picojson::value json;
-  if (!response ||
+  if (!response || http.GetLastResponseCode() != 200 ||
       !Orca::Json::ParseJson(std::string(response->begin(), response->end()), &json) ||
       !json.is<picojson::object>())
   {
@@ -721,26 +737,10 @@ static std::string WatchTarget(const std::string& source, std::string* error)
     return it != reply.end() && it->second.is<std::string>() ? it->second.get<std::string>() :
                                                                 std::string();
   };
-  std::string url = str("url");
-  const std::string ticket = str("ticket");
-  const std::string path = str("watch");
-  if (url.empty() || ticket.empty() || !path.starts_with("/watch/"))
-  {
-    *error = str("error").empty() ? std::string("no watch ticket") : str("error");
-    return {};
-  }
-  if (url.starts_with("https://"))
-    url = "wss://" + url.substr(8);
-  else if (url.starts_with("http://"))
-    url = "ws://" + url.substr(7);
-  else
-  {
-    *error = "the watch ticket's room URL isn't http(s)";
-    return {};
-  }
-  while (url.ends_with('/'))
-    url.pop_back();
-  return url + path + "?ticket=" + ticket;
+  const auto url = WatchTicketUrl(site, room, str("url"), str("watch"), str("ticket"));
+  if (url.empty())
+    *error = "no watch ticket";
+  return url;
 }
 
 void Player::WatchThread(std::string source)
@@ -774,7 +774,7 @@ void Player::WatchThread(std::string source)
   {
     // A busy room may take a while to answer: a few tries, a moment apart, before giving up; a
     // dropped connection gets about half a minute to come back.
-    Common::WebSocket socket;
+    std::optional<Common::WebSocket> socket;
     std::string error;
     bool connected = false;
     const int tries = connections == 0 ? 5 : 15;
@@ -798,13 +798,15 @@ void Player::WatchThread(std::string source)
         watch.auditing = false;
       }
       const std::string url = WatchTarget(source, &error);
-      if (m_product && !WatchSourceAllowed(url, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
-                                           Orca::UX::TestKnobsAllowed(), &error))
+      if (!source.starts_with("watch:") &&
+          !WatchSourceAllowed(url, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
+                              Orca::UX::TestKnobsAllowed(), &error))
       {
         fail(error, true);
         return;
       }
-      connected = !url.empty() && socket.Connect(url, std::chrono::seconds(10), &error);
+      if (!url.empty())
+        connected = socket.emplace().Connect(url, std::chrono::seconds(10), &error);
     }
     if (watch.stop)
       return;
@@ -833,22 +835,22 @@ void Player::WatchThread(std::string source)
       {
         dropped = true;
         WARN_LOG_FMT(ROLLBACK, "Replay: test: the watch connection drops");
-        socket.Close(4000);
+        socket->Close(4000);
         lost = true;
         break;
       }
       if (Clock::now() - last_ping > std::chrono::seconds(15))
       {
-        socket.SendText(R"({"t":"ping"})", std::chrono::seconds(2));
+        socket->SendText(R"({"t":"ping"})", std::chrono::seconds(2));
         last_ping = Clock::now();
       }
-      const std::optional<std::string> text = socket.ReceiveText(std::chrono::milliseconds(100));
+      const std::optional<std::string> text = socket->ReceiveText(std::chrono::milliseconds(100));
       if (!text)
       {
-        if (!socket.IsOpen())
+        if (!socket->IsOpen())
         {
           WARN_LOG_FMT(ROLLBACK, "Replay: the watch connection closed ({}, code {})",
-                       socket.Error(), socket.CloseCode());
+                       socket->Error(), socket->CloseCode());
           lost = true;
           break;
         }
@@ -941,14 +943,14 @@ void Player::WatchThread(std::string source)
           std::lock_guard lock(watch.mutex);
           watch.ended = true;
         }
-        socket.SendText(R"({"t":"leave"})", std::chrono::seconds(1));
-        socket.Close();
+        socket->SendText(R"({"t":"leave"})", std::chrono::seconds(1));
+        socket->Close();
         return;
       }
     }
     if (!lost)
     {
-      socket.Close();
+      socket->Close();
       return;
     }
     fruitless = received == received_before ? fruitless + 1 : 0;
@@ -1215,8 +1217,9 @@ bool Player::Poll(std::string* error)
   if (m_path.starts_with("ws://") || m_path.starts_with("wss://") ||
       (!m_product && m_path.starts_with("watch:")))
   {
-    if (m_product && !WatchSourceAllowed(m_path, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
-                                        Orca::UX::TestKnobsAllowed(), error))
+    if (!m_path.starts_with("watch:") &&
+        !WatchSourceAllowed(m_path, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
+                            Orca::UX::TestKnobsAllowed(), error))
       return false;
     if (!m_watch)
     {
@@ -1337,6 +1340,8 @@ void Player::Finish(const PlayerHost& host, bool ok, const std::string& why)
   const double avg = m_behind_samples ? static_cast<double>(m_behind_sum) / m_behind_samples : 0.0;
   const double live_avg =
       m_behind_samples ? static_cast<double>(m_live_sum) / m_behind_samples : 0.0;
+  if (m_reader && m_reader->UnverifiedBefore() > m_reader->Archive().first_frame + 60)
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: unverified prefix before frame {}", m_reader->UnverifiedBefore());
   std::string_view comparison = "checksums compared";
   if (m_labeled_recording)
     comparison = "checksums not compared (labeled recording)";

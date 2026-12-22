@@ -124,7 +124,7 @@ bool RingPort::Save(int frame)
   // core captures the video thread's side in the command stream instead.
   if (m_system.IsDualCoreMode() && !m_system.GetFifo().DualCoreNG())
     m_system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other, true);
-  const bool allocated = m_ring.Save(m_system, frame);
+  const bool allocated = m_ring.Save(m_system, frame, frame == m_portable_frame);
   double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (Diag::SnapTime())

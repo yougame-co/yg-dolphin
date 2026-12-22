@@ -240,7 +240,7 @@ void DoState(PointerWrap& p)
         NetPlay::IsNetPlayRunning() ? NetPlay::NetPlay_GetLocalWiimoteForSlot(i) : i;
     const WiimoteSource source = GetSource(source_index);
     auto state_wiimote_source = u8(source);
-    p.Do(state_wiimote_source);
+    p.DoSelector(state_wiimote_source, source == WiimoteSource::None);
 
     if (WiimoteSource(state_wiimote_source) == WiimoteSource::Emulated)
     {
