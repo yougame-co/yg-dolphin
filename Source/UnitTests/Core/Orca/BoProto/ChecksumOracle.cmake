@@ -1,0 +1,32 @@
+# Compile just the pinned reference functions alongside the memory-image tests.
+# Neither the stock session nor its engine dependencies enter the executable.
+if(NOT PROJECT_NAME STREQUAL "BoProtoTests")
+  return()
+endif()
+get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
+set(rollback "${root}/Externals/BrawlOnlineCore/core/src/Rollback")
+function(extract file first last out)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+  file(READ "${file}" source)
+  string(FIND "${source}" "${first}" start)
+  if(start LESS 0)
+    message(FATAL_ERROR "Missing reference function ${first}")
+  endif()
+  string(SUBSTRING "${source}" ${start} -1 source)
+  string(FIND "${source}" "${last}" stop)
+  if(stop LESS 0)
+    message(FATAL_ERROR "Missing end marker ${last}")
+  endif()
+  string(SUBSTRING "${source}" 0 ${stop} section)
+  set(${out} "${section}" PARENT_SCOPE)
+endfunction()
+extract("${rollback}/GameplayRollback.cpp" "FighterFields ReadFighterFields(" "bool IsGameSet(" fighters)
+extract("${rollback}/GameplaySession.cpp" "u32 FrameChecksum(" "// -----" checksum)
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/StockChecksum.inc" CONTENT "@fighters@\n@checksum@" @ONLY)
+include_directories("${CMAKE_BINARY_DIR}")
+add_compile_definitions(BO_CHECKSUM_ORACLE)
+
+# Exercise the real GameCube conversion without linking the controller manager.
+extract("${root}/Source/Core/Core/Omc/LocalPad.cpp" "std::array<u8, PAD_BYTES> GamePad("
+        "std::optional<GCPadStatus> PeekPad(" converter)
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/GamePad.inc" CONTENT "@converter@" @ONLY)

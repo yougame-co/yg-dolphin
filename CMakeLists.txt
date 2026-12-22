@@ -104,6 +104,54 @@ if(APPROVED_VENDORED_DEPENDENCIES)
 endif()
 option(USE_UPNP "Enables UPnP port mapping support" ON)
 option(ENABLE_NOGUI "Enable NoGUI frontend" OFF)
+option(ORCA_BUILD_DISC_TOOLS "Build the standalone Orca disc layout/rebuild lab tool" OFF)
+option(ORCA_BRAWL_ONLINE "Build the Brawl Online core (Externals/BrawlOnlineCore) into Orca" OFF)
+# An engine for BO mode alone, which the YouGame app installs as one test build's own engine and
+# starts as any Orca: BO mode is on unless ORCA_BO_MODE=0, and it sets what a BO game package names
+# on its command line (BoMode.h ApplyEngineSettings).
+option(ORCA_BO_OWN_ENGINE "BO mode is on by default in this engine (needs ORCA_BRAWL_ONLINE)" OFF)
+if(ORCA_BO_OWN_ENGINE AND NOT ORCA_BRAWL_ONLINE)
+  message(FATAL_ERROR "ORCA_BO_OWN_ENGINE=ON needs ORCA_BRAWL_ONLINE=ON")
+endif()
+# BO mode's servers for accounts, rooms, spectating and friends (ORCA_BRAWL_ONLINE builds):
+#   yougame (the default): YouGame's. The core's rooms connection is left out (Orca's YgRooms.cpp in
+#     its place) and the player's YouGame identity is the core's user.json.
+#   hers: the Brawl Online core's own backend, as its own Dolphin tree reaches it: the core's
+#     Rooms.cpp (rooms, spectating, friends) and its User (accounts) at [Online] MatchmakingHost and
+#     AccountsUrl. brawlonline.net itself only on a machine with the opt-in file (BoMode.h
+#     HER_SERVERS_OPT_IN_FILE, made by the player by hand); otherwise BoMode.cpp's gate keeps such a
+#     boot offline.
+# Matchmaking is YouGame's either way (YouGame's queue, Orca's YgMatchmaking.cpp and YgIpv6.cpp):
+# the core's ENet tickets to its own matchmaking server and its IPv6 probe are never built.
+# hers-full: hers plus the core's own matchmaking (its ENet tickets to [Online] MatchmakingHost and its
+#   IPv6 probe) and the core's own "gameplay" rollback session, so the build meets stock Brawl Online
+#   players on her servers. Same opt-in file and the same refusals as hers (never packaged, pinned or
+#   staging-built); a hand test by a person on her servers, or an agent run against a stand-in only.
+set(ORCA_BO_SERVERS "yougame" CACHE STRING
+  "BO mode's servers: yougame (default), hers (the core's own backend; matchmaking stays YouGame's) or hers-full (the core's own backend, matchmaking and gameplay session)")
+set_property(CACHE ORCA_BO_SERVERS PROPERTY STRINGS yougame hers hers-full)
+if(NOT ORCA_BO_SERVERS MATCHES "^(yougame|hers|hers-full)$")
+  message(FATAL_ERROR "ORCA_BO_SERVERS must be yougame, hers or hers-full, not '${ORCA_BO_SERVERS}'")
+endif()
+if(ORCA_BRAWL_ONLINE)
+  # hers-full's appVersion: her release of the vendored core (Externals/BrawlOnlineCore/PIN.txt).
+  # Read from PIN.txt at every configure, never cached: a reused build tree must not keep an older
+  # release (it would build the new core but tell her matchmaker the old version, and be refused).
+  file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/Externals/BrawlOnlineCore/PIN.txt" _bo_pin REGEX "\\(release [0-9]+\\.[0-9]+\\.[0-9]+")
+  string(REGEX MATCH "release ([0-9]+\\.[0-9]+\\.[0-9]+)" _bo_pin_match "${_bo_pin}")
+  if(NOT CMAKE_MATCH_1)
+    message(FATAL_ERROR "Externals/BrawlOnlineCore/PIN.txt names no \"(release X.Y.Z\"")
+  endif()
+  unset(ORCA_BO_APP_VERSION CACHE)
+  set(ORCA_BO_APP_VERSION "${CMAKE_MATCH_1}")
+  message(STATUS "Brawl Online core release (appVersion): ${ORCA_BO_APP_VERSION}")
+endif()
+# ORCA_BO_YOUGAME is no longer a switch: every BO build's matchmaking is YouGame's (ORCA_BO_SERVERS
+# picks the rest). An old tree's ON is fine; OFF (the core's own matchmaking) is refused.
+if(DEFINED CACHE{ORCA_BO_YOUGAME} AND NOT ORCA_BO_YOUGAME)
+  message(FATAL_ERROR "ORCA_BO_YOUGAME=OFF (the core's own matchmaking) is gone: BO mode's "
+                      "matchmaking is always YouGame's. Use ORCA_BO_SERVERS=yougame|hers.")
+endif()
 option(ENABLE_QT "Enable Qt (Default)" ON)
 option(ENABLE_LTO "Enables Link Time Optimization" OFF)
 option(ENABLE_GENERIC "Enables generic build that should run on any little-endian host" OFF)
@@ -690,11 +738,18 @@ dolphin_find_optional_system_library_pkgconfig(SPNG spng spng::spng Externals/li
 message(STATUS "Using static FreeSurround from Externals")
 add_subdirectory(Externals/FreeSurround)
 
-if (APPLE OR WIN32)
-  message(STATUS "Using ed25519 from Externals")
-  add_subdirectory(Externals/ed25519)
-  include_directories(Externals/ed25519)
-endif()
+# The updater's (macOS and Windows), and Orca's flat bundle signatures (Core/Orca/Bundle.cpp).
+message(STATUS "Using ed25519 from Externals")
+add_subdirectory(Externals/ed25519)
+# libomc 0.1 at 8c7818c (yougame-co/omc), with its GPL P+ readers (omc-bpp0-ram) for this GPL program.
+set(OMC_COMMIT "8c7818c" CACHE STRING "Vendored libomc revision" FORCE)
+add_subdirectory(Externals/omc)
+dolphin_disable_warnings(omc)
+dolphin_disable_warnings(omc-bpp0-ram)
+add_subdirectory(Source/Core/Core/Omc/OMC0)
+dolphin_disable_warnings(orca-omc0)
+add_subdirectory(Externals/yougame)
+include_directories(Externals/ed25519)
 
 if(ENABLE_CUBEB)
   dolphin_find_optional_system_library(CUBEB Externals/cubeb)
@@ -720,6 +775,11 @@ endif()
 
 dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
 
+# Orca: the netcode needs libcurl's WebSocket support (7.86+), which macOS's system libcurl and some
+# distro builds lack, so default to the bundled curl on every platform.
+if(NOT DEFINED USE_SYSTEM_CURL)
+  set(USE_SYSTEM_CURL OFF CACHE STRING "Use the system libcurl (Orca needs WebSocket support)")
+endif()
 dolphin_find_optional_system_library(CURL Externals/curl)
 
 if(NOT ANDROID)
@@ -760,6 +820,9 @@ if (USE_RETRO_ACHIEVEMENTS)
 endif()
 
 add_subdirectory(Externals/watcher)
+
+# Orca's direct links between players (ICE: STUN and TURN).
+add_subdirectory(Externals/libjuice)
 
 # Any other platform or BSD is currently unsupported by cpp-ipc
 if(WIN32 OR LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD" OR CMAKE_SYSTEM_NAME STREQUAL "QNX")

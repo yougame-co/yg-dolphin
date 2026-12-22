@@ -18,6 +18,14 @@
 #include "InputCommon/ControllerEmu/ControlGroup/Buttons.h"
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include <optional>
+
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#include "Core/Orca/BrawlOnline/BoUi.h"
+#include "InputCommon/ControlReference/ControlReference.h"
+#include "InputCommon/ControllerEmu/Control/Control.h"
+#endif
 
 // clang-format off
 constexpr std::array<const char*, NUM_HOTKEYS> s_hotkey_labels{{
@@ -266,9 +274,33 @@ void Initialize()
   s_enabled = true;
 }
 
+#ifdef ORCA_BRAWL_ONLINE
+static ControlReference& ChatHotkey()
+{
+  auto* const manager = static_cast<HotkeyManager*>(s_config.GetController(0));
+  const int group = manager->FindGroupByID(HK_ACTIVATE_CHAT);
+  return *manager->GetHotkeyGroup(static_cast<HotkeyGroup>(group))
+              ->controls[manager->GetIndexForGroup(group, HK_ACTIVATE_CHAT)]
+              ->control_ref;
+}
+#endif
+
 void LoadConfig()
 {
   s_config.LoadConfig();
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the launcher's chat key replaces the chat hotkey's binding (the rest of Hotkeys.ini
+  // stays), and the chat window's title names it ("Chat (T)").
+  if (Orca::BoMode::Enabled())
+  {
+    if (const std::optional<std::string> chat_key = Orca::BoMode::ChatKeyOverride())
+    {
+      ChatHotkey().SetExpression(*chat_key);
+      s_config.GetController(0)->UpdateReferences(g_controller_interface);
+    }
+    Orca::BoMode::SetChatKeyLabel(ChatHotkey().GetExpression());
+  }
+#endif
 }
 
 ControllerEmu::ControlGroup* GetHotkeyGroup(HotkeyGroup group)
