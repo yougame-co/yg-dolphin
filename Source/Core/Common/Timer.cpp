@@ -4,6 +4,9 @@
 #include "Common/Timer.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <exception>
 #include <thread>
 #include "Common/CommonFuncs.h"
 
@@ -66,14 +69,9 @@ u64 Timer::ElapsedMs() const
   return end - m_start_ms;
 }
 
-u64 Timer::GetLocalTimeSinceJan1970()
+// Local time from the C runtime: the fallback on Windows, the only path elsewhere.
+u64 Timer::GetLocalTimeSinceJan1970FromCRuntime()
 {
-#ifdef _MSC_VER
-  std::chrono::zoned_seconds seconds(
-      std::chrono::current_zone(),
-      std::chrono::time_point_cast<std::chrono::seconds>(std::chrono::system_clock::now()));
-  return seconds.get_local_time().time_since_epoch().count();
-#else
   time_t sysTime, tzDiff, tzDST;
   time(&sysTime);
   tm* gmTime = localtime(&sysTime);
@@ -89,6 +87,27 @@ u64 Timer::GetLocalTimeSinceJan1970()
   tzDiff = sysTime - mktime(gmTime);
 
   return static_cast<u64>(sysTime + tzDiff + tzDST);
+}
+
+u64 Timer::GetLocalTimeSinceJan1970()
+{
+#ifdef _MSC_VER
+  // MSVC's time zone database throws std::runtime_error ("unable to locate time_zone with given
+  // name") on some machines (an unmapped Windows time zone, or no ICU), which closed Orca before
+  // its first frame. Fall back to the C runtime's local time there.
+  try
+  {
+    std::chrono::zoned_seconds seconds(
+        std::chrono::current_zone(),
+        std::chrono::time_point_cast<std::chrono::seconds>(std::chrono::system_clock::now()));
+    return seconds.get_local_time().time_since_epoch().count();
+  }
+  catch (const std::exception&)
+  {
+    return GetLocalTimeSinceJan1970FromCRuntime();
+  }
+#else
+  return GetLocalTimeSinceJan1970FromCRuntime();
 #endif
 }
 
@@ -152,10 +171,37 @@ PrecisionTimer::~PrecisionTimer()
 #endif
 }
 
+#if defined(_WIN32)
+// Orca: how long a precise sleep spins before its target. Dolphin spins a whole timer period plus
+// 20 us, which on Windows is the last millisecond of every throttle and present wait, a few hundred
+// times a second. Orca spins 0.25 ms after the high-resolution waitable timer instead; a timer that
+// wakes later only ends a host-side wait a little late. ORCA_PRECISE_SPIN_US sets it (1020 is
+// Dolphin's). Never changes what is emulated.
+static std::chrono::microseconds WindowsSpinTime()
+{
+  static const std::chrono::microseconds spin = [] {
+    constexpr long DEFAULT_US = 250;
+    const char* text = std::getenv("ORCA_PRECISE_SPIN_US");
+    if (text == nullptr || *text == '\0')
+      return std::chrono::microseconds{DEFAULT_US};
+    char* end = nullptr;
+    const long us = std::strtol(text, &end, 10);
+    if (end == text || us < 0 || us > 5000)
+      return std::chrono::microseconds{DEFAULT_US};
+    return std::chrono::microseconds{us};
+  }();
+  return spin;
+}
+#endif
+
 void PrecisionTimer::SleepUntil(Clock::time_point target)
 {
+#if defined(_WIN32)
+  const auto SPIN_TIME = WindowsSpinTime();
+#else
   constexpr auto SPIN_TIME =
       std::chrono::milliseconds{TIMER_RESOLUTION_MS} + std::chrono::microseconds{20};
+#endif
 
 #if defined(_WIN32)
   while (true)
@@ -179,6 +225,14 @@ void PrecisionTimer::SleepUntil(Clock::time_point target)
   }
 #else
   // Sleeping on Linux generally isn't as terrible as it is on Windows.
+#ifdef __APPLE__
+  // Orca: macOS lets a long sleep wake late, by about a millisecond in a session and several in a
+  // plain process (timer coalescing grows with the wait), which no spin can take back. Short sleeps
+  // keep their time, so long waits go in steps of the timer resolution.
+  constexpr auto STEP = std::chrono::milliseconds{TIMER_RESOLUTION_MS};
+  while (target - Clock::now() > SPIN_TIME + STEP)
+    std::this_thread::sleep_for(STEP);
+#endif
   std::this_thread::sleep_until(target - SPIN_TIME);
 #endif
 
