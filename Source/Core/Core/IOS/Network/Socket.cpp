@@ -1193,6 +1193,9 @@ void WiiSockMan::DoState(PointerWrap& p)
   bool saving = p.IsWriteMode() || p.IsMeasureMode();
   auto size = pending_polls.size();
   p.Do(size);
+  p.RequireLocal(size == 0);
+  if (p.Network() && !p.IsReadMode())
+    return;
   if (!saving)
     pending_polls.resize(size);
   for (auto& pcmd : pending_polls)

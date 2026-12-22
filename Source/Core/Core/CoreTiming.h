@@ -136,6 +136,7 @@ public:
 
   // Returns the event_type identifier. if name is not unique, an existing event_type will be
   // discarded.
+  bool HasEvent(const std::string& name) const { return m_event_types.contains(name); }
   EventType* RegisterEvent(const std::string& name, TimedCallback callback);
   void UnregisterAllEvents();
 

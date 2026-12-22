@@ -117,7 +117,8 @@ u64 Resyncs();
 
 // During a stall, every few milliseconds on the CPU thread: how long so far. The overlay redraws
 // the last frame from here, since nothing is presented during a stall.
-using StallCallback = std::function<void(int stalled_ms)>;
+// During join history waits the waiting screen owns presentation. Rumble still needs the stall.
+using StallCallback = std::function<void(int stalled_ms, bool waiting_screen)>;
 void SetStallCallback(StallCallback callback);
 
 // Every frame boundary, on the CPU thread: whether the frame that just ended was shown (a normal
@@ -145,6 +146,6 @@ void PublishLinkStats(const LinkStats& stats);
 void NotifyPlugIn(int frame, const std::vector<PortInfo>& ports);
 void NotifyFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
                  const std::vector<PortInfo>& ports, bool alone);
-void NotifyStall(int stalled_ms);
+void NotifyStall(int stalled_ms, bool waiting_screen);
 void NotifyBoundary(bool shown, double game_held_ms, int game_held_frames);
 }  // namespace Orca::Events

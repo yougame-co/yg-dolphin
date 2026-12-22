@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import replay_stream
@@ -115,7 +116,10 @@ def watch_url(dev, room):
                                  data=json.dumps({"dev": dev, "watch": room}).encode(), headers=headers)
     reply = json.loads(urllib.request.urlopen(req, timeout=10).read())
     base = reply["url"].replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
-    return f"{base}{reply['watch']}?ticket={reply['ticket']}"
+    path = f"/watch/{room}"
+    if reply.get("watch") != path or not reply.get("ticket"):
+        raise ValueError("invalid watch ticket reply")
+    return f"{base}{path}?{urllib.parse.urlencode({'ticket': reply['ticket']})}"
 
 
 # 1. The set, through queue-e2e.
@@ -188,6 +192,9 @@ def watcher(name):
                   "--env", f"ORCA_TEST_REPLAY_WATCH_DROP={WATCH_DROP}"]
     else:
         source = watch_url(state["dev"], room) if RELAY else set_file
+        if RELAY:
+            origin = urllib.parse.urlsplit(source)._replace(path="", query="", fragment="").geturl()
+            extra += ["--env", f"ORCA_REPLAY_ROOMS_ORIGIN={origin}"]
     watchers[name] = play(name, source, extra)
 
 

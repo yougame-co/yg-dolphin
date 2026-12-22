@@ -3,7 +3,38 @@
 
 #pragma once
 
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+
 class PointerWrap;
+
+// Only requested for a candidate ring save. Publication is by the video thread
+// when it naturally reaches that exact stream position. Never drain to obtain it.
+struct VideoPin
+{
+  using Data = std::shared_ptr<const std::vector<u8>>;
+
+  void Store(Data data)
+  {
+    std::lock_guard lock(m_mutex);
+    m_data = std::move(data);
+  }
+
+  Data Load() const
+  {
+    std::lock_guard lock(m_mutex);
+    return m_data;
+  }
+
+private:
+  mutable std::mutex m_mutex;
+  Data m_data;
+};
+void VideoCommon_SetJoinCapture(std::shared_ptr<VideoPin> pin, std::vector<u8>* restore);
 
 void VideoCommon_DoState(PointerWrap& p);
 

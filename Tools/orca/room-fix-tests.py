@@ -89,6 +89,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if self.path == "/sdk":
+            self.reply({"ok": True, "result": {"url": "https://unknown.invalid",
+                                               "ticket": "loopback-fixture"}})
+            return
         if self.path == "/api/multiplayer/ticket":
             watching = "watch" in body
             code = body["watch"] if watching else body["room"]
@@ -113,7 +117,9 @@ class Handler(BaseHTTPRequestHandler):
             if delay:
                 time.sleep(delay)
             try:
-                self.reply({"url": f"http://127.0.0.1:{self.server.server_port}",
+                host = "localhost" if cfg.get("other_host") else "127.0.0.1"
+                self.reply({"url": f"http://{host}:{self.server.server_port}" + cfg.get("prefix", ""),
+                            "keyframes": cfg.get("keyframes", ""),
                             "ticket": f"loopback-fixture-{ticket_number}", "direct": cfg.get("direct", False),
                             "ice": [{"urls": "stun:127.0.0.1:9"}],
                             **({"tourney": cfg["tourney"]} if "tourney" in cfg else {}),
@@ -125,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
         code = self.path.split("/")[-1]
         if self.path.startswith("/configure/"):
             with lock:
-                rooms[code] = dict(body, tickets=0, connects=0, probes=0, closes=0,
+                rooms[code] = dict(body, tickets=0, connects=0, probes=0, closes=0, upgrade_path="",
                                    messages=[], sockets=[], close_codes=[], ticket_uses=[], ticket_lobbies=[], ticket_local_seats=[], ticket_has_local_seats=[])
             self.reply({})
         elif self.path.startswith("/action/"):
@@ -139,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "upgrade_delay" in body:
                     cfg["upgrade_delay"] = body["upgrade_delay"]
                 for name in ("refuse", "refuse_status", "refuse_count", "reject_first_ticket",
-                             "ticket_fail_count"):
+                             "ticket_fail_count", "other_host", "keyframes"):
                     if name in body:
                         cfg[name] = body[name]
             if ws:
@@ -160,12 +166,13 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 cfg = rooms[code]
                 self.reply({k: cfg[k] for k in ("tickets", "connects", "probes", "closes",
-                                              "messages", "close_codes", "ticket_uses", "ticket_lobbies", "ticket_local_seats", "ticket_has_local_seats")})
+                                              "upgrade_path", "messages", "close_codes", "ticket_uses", "ticket_lobbies", "ticket_local_seats", "ticket_has_local_seats")})
             return
         with lock:
             cfg = rooms[code]
             probe = self.headers.get("Sec-WebSocket-Key") == "AAAAAAAAAAAAAAAAAAAAAA=="
             cfg["probes" if probe else "connects"] += 1
+            cfg["upgrade_path"] = urlsplit(self.path).path
             attempt = cfg["connects"]
             refuse = cfg.get("refuse")
             refuse_count = cfg.get("refuse_count", 100)
@@ -207,7 +214,9 @@ class Handler(BaseHTTPRequestHandler):
             send(ws, peer_hello(cfg))
             if cfg.get("peers") == 3:
                 for slot in (2, 3):
-                    send(ws, peer_hello(cfg, f"peer{slot}"))
+                    # "silent": peers in the roster whose game hasn't said hello yet.
+                    if f"peer{slot}" not in cfg.get("silent", []):
+                        send(ws, peer_hello(cfg, f"peer{slot}"))
             if attempt > 1 and cfg.get("recovery_packet"):
                 send(ws, cfg["recovery_packet"])
             while True:
@@ -236,7 +245,8 @@ class Handler(BaseHTTPRequestHandler):
                 message = json.loads(payload)
                 with lock:
                     cfg["messages"].append(message)
-                if message.get("d", {}).get("k") == "hello":
+                if message.get("d", {}).get("k") == "hello" and \
+                        message.get("to", "peer") not in cfg.get("silent", []):
                     send(ws, peer_hello(cfg, message.get("to", "peer"), True))
                 if message.get("t") == "ping":
                     send(ws, {"t": "pong", "at": message["at"]})
@@ -269,6 +279,8 @@ def main():
         # Explicit, minimal test environment; no inherited app credentials or live-test opt-ins.
         test_env = {"PATH": os.environ.get("PATH", "") if os.name == "nt" else
                     "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "TMPDIR": temp,
+                    # Windows temp folders (File::CreateTempDir) read TEMP/TMP, not TMPDIR.
+                    "TEMP": temp, "TMP": temp,
                     "ORCA_TEST_ROOM_SERVER": f"http://127.0.0.1:{room_server.server_port}",
                     "ORCA_TEST_KEYFRAME_SERVER": f"http://127.0.0.1:{keyframes.server_port}",
                     "ORCA_NO_LOCAL_INPUT": "1", "SDL_JOYSTICK_HIDAPI": "0",

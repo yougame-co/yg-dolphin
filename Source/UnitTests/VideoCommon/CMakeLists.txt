@@ -1,5 +1,6 @@
 add_dolphin_test(VertexLoaderTest VertexLoaderTest.cpp)
 add_dolphin_test(AsyncRequestsTest AsyncRequestsTest.cpp)
+add_dolphin_test(CustomTextureDataTest CustomTextureDataTest.cpp)
 add_dolphin_test(OrcaGpuBoundsTest GpuBoundsTest.cpp)
 add_dolphin_test(OrcaRenderStateTest RenderStateTest.cpp)
 add_dolphin_test(VideoConfigTest VideoConfigTest.cpp)

@@ -43,6 +43,8 @@ public:
   RingPort& operator=(const RingPort&) = delete;
 
   bool Save(int frame) override;
+  void RequestPortableSave(int frame) { m_portable_frame = frame; }
+  u64 BeginExport(int frame, MachineImage* image) const { return m_ring.BeginExport(frame, image); }
   bool Load(int frame) override;
   void SetPads(int frame, const Orca::Net::Pads& pads) override;
   void SetResimulating(bool resimulating) override;
@@ -76,6 +78,7 @@ private:
   // max_rollback frames past the confirmed one, so any frame it loads or checksums has at most
   // max_rollback newer saves. This also holds with sparse snapshots (Config::snapshot_every).
   SnapshotRing m_ring;
+  int m_portable_frame = -1;
   // The block maps of the newest checksummed frames. The snapshot itself is gone by the time a
   // peer's checksum shows a desync, so each map is made with its checksum.
   std::map<int, std::vector<u16>> m_block_maps;

@@ -574,7 +574,7 @@ void VertexManagerBase::Flush()
           continue;
         const float custom_tex_scale = cache_entry->GetWidth() / float(cache_entry->native_width);
         samplers[i] = TextureCacheBase::GetSamplerState(
-            i, custom_tex_scale, cache_entry->is_custom_tex, cache_entry->has_arbitrary_mips);
+            i, custom_tex_scale, cache_entry->UsesCustomLod(), cache_entry->has_arbitrary_mips);
       }
     }
     else
@@ -592,7 +592,7 @@ void VertexManagerBase::Flush()
 
           const float custom_tex_scale = cache_entry->GetWidth() / float(cache_entry->native_width);
           samplers[i] = TextureCacheBase::GetSamplerState(
-              i, custom_tex_scale, cache_entry->is_custom_tex, cache_entry->has_arbitrary_mips);
+              i, custom_tex_scale, cache_entry->UsesCustomLod(), cache_entry->has_arbitrary_mips);
         }
       }
     }

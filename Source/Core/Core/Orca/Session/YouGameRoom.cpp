@@ -176,13 +176,6 @@ int NetplayPlayers()
   return players;
 }
 
-bool ValidCode(const std::string& code)
-{
-  return code.size() >= 6 && code.size() <= 12 &&
-         std::all_of(code.begin(), code.end(),
-                     [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); });
-}
-
 // A player name safe for game memory and line-based output: printable ASCII and whole UTF-8
 // sequences only, at most 64 bytes, never a split character.
 std::string CleanName(const std::string& raw)
@@ -827,12 +820,11 @@ bool LoopbackBridge(std::string bridge)
          std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-// Room tickets travel only over TLS, except to a rooms Worker on this machine (tests).
-bool AcceptableRoomUrl(const std::string& url)
+void LogRoomTime(std::string_view event)
 {
-  return url.starts_with("https://") || url.starts_with("wss://") ||
-         url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") ||
-         url.starts_with("ws://127.0.0.1:") || url.starts_with("ws://localhost:");
+  const auto mono = std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now().time_since_epoch());
+  NOTICE_LOG_FMT(NETPLAY, "Orca room: {} mono_ms={} utc_ms={}", event, mono.count(), NowMs());
 }
 
 std::string WebSocketUrl(std::string url)
@@ -844,6 +836,102 @@ std::string WebSocketUrl(std::string url)
   return url;
 }
 }  // namespace
+
+bool ValidRoomCode(const std::string& code)
+{
+  return code.size() >= 6 && code.size() <= 12 &&
+         std::all_of(code.begin(), code.end(),
+                     [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); });
+}
+
+std::string ConfiguredRoomSite(std::string site, bool dev)
+{
+  if (site.ends_with('/'))
+    site.pop_back();
+  if (dev && LoopbackBridge(site))
+    return site;
+  if (site == "https://yougame.co")
+    return site;
+  // Match the entire authority, including the single optional DNS label. No URL decoding,
+  // userinfo, ports, extra labels or trailing dots.
+  constexpr std::string_view prefix = "https://", suffix = ".yougame.co";
+  if (!site.starts_with(prefix) || !site.ends_with(suffix))
+    return {};
+  const auto label = std::string_view(site).substr(prefix.size(),
+                                                  site.size() - prefix.size() - suffix.size());
+  if (label.empty() || label.size() > 63 || label.starts_with("xn--") ||
+      label.front() == '-' || label.back() == '-' ||
+      !std::all_of(label.begin(), label.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+      }))
+    return {};
+  return site;
+}
+
+// Only the desktop broker's named Workers can serve an app-supplied watch URL.
+std::string RoomWorkerSite(const std::string& origin)
+{
+  if (origin == "https://rooms.yougame.co")
+    return "https://yougame.co";
+  if (origin == "https://rooms-staging.yougame.co" ||
+      origin == "https://rooms-staging-1.yougame.co" ||
+      origin == "https://rooms-staging-2.yougame.co" ||
+      origin == "https://rooms-staging-3.yougame.co" ||
+      origin == "https://rooms-staging-4.yougame.co")
+    return "https://" + origin.substr(std::string_view("https://rooms-").size());
+  return {};
+}
+
+std::string TicketSite(const std::string& configured, std::string url, std::string* socket_base)
+{
+  if (socket_base)
+    socket_base->clear();
+  if (url.starts_with("wss://"))
+    url.replace(0, 6, "https://");
+  else if (url.starts_with("ws://"))
+    url.replace(0, 5, "http://");
+  if (!url.starts_with("https://") && !url.starts_with("http://"))
+    return {};
+
+  const auto path = url.find('/', url.find("://") + 3);
+  const std::string origin = url.substr(0, path);
+  std::string site = RoomWorkerSite(origin);
+  if (site.empty())
+    site = ConfiguredRoomSite(origin, !configured.empty());
+  else if (site == "https://yougame.co" && configured == "https://www.yougame.co")
+    site = configured;
+  if (site.empty() || (!configured.empty() && site != configured))
+    return {};
+
+  // Preserve prefixes such as /branch. Only literal, unreserved path segments can precede
+  // /room or /watch. Never append a ticket to an unchecked URL or decode escapes twice.
+  std::string base = WebSocketUrl(origin);
+  constexpr std::string_view unreserved =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+  for (auto pos = path; pos != std::string::npos && pos + 1 < url.size();)
+  {
+    const auto end = url.find('/', pos + 1);
+    const auto part = std::string_view(url).substr(pos + 1, end - pos - 1);
+    if (part.empty() || part == "." || part == ".." ||
+        part.find_first_not_of(unreserved) != std::string_view::npos)
+      return {};
+    base += '/';
+    base += part;
+    pos = end;
+  }
+  if (socket_base)
+    *socket_base = std::move(base);
+  return site;
+}
+
+std::string KeyframesUrl(const std::string& site, const std::string& named)
+{
+  if (site.empty())
+    return {};
+  if (named.starts_with(site + "/") && named.find_first_of("?#\\\r\n") == std::string::npos)
+    return named.ends_with('/') ? named.substr(0, named.size() - 1) : named;
+  return site + "/api/orca/keyframes";
+}
 
 // Why the rooms Worker refused the upgrade; only recognized body reasons reach this policy.
 std::string RefusalCode(const std::string& connect_error)
@@ -1043,6 +1131,16 @@ picojson::object KeyframeOfferToJson(const KeyframeInfo& info)
     d["shared"] = picojson::value(true);
   if (!info.inline_blob.empty())
     d["b"] = picojson::value(EncodeInlineKeyframe(info.inline_blob));
+  if (info.checkpoint)
+  {
+    const auto& state = *info.checkpoint;
+    d["sv"] = picojson::value(StateBuild());
+    d["sa"] = picojson::value(state.attempt);
+    d["sf"] = picojson::value(static_cast<double>(state.frame));
+    d["sn"] = picojson::value(static_cast<double>(state.size));
+    d["sx"] = picojson::value(state.hash);
+    d["sk"] = picojson::value(state.key);
+  }
   return d;
 }
 
@@ -1073,6 +1171,22 @@ std::optional<KeyframeInfo> KeyframeOfferFromJson(const picojson::object& d)
     if (!blob)
       return std::nullopt;
     info.inline_blob = std::move(*blob);
+  }
+  // An invalid optional state never invalidates the fallback replay.
+  if (const auto n = Int(d, "sn", 29, MAX_STATE_WIRE);
+      n && !StateBuild().empty() && Str(d, "sv") == StateBuild())
+  {
+    auto state = std::make_shared<KeyframeInfo>();
+    state->frame = Int(d, "sf", 1, MAX_FRAME).value_or(-1);
+    state->attempt = Str(d, "sa");
+    state->size = *n;
+    state->hash = Str(d, "sx");
+    state->key = Str(d, "sk");
+    state->id = StateId(state->frame, state->hash);
+    if (state->frame > 0 && info.frame - state->frame == 60 && state->attempt.size() == 48 &&
+        state->attempt.find_first_not_of("0123456789abcdef") == std::string::npos &&
+        state->hash.size() == 16 && state->key.size() == 64 && ValidStateId(state->id))
+      info.checkpoint = std::move(state);
   }
   info.names = NamesFromJson(d);
   info.shared = d.count("shared") && d.at("shared").is<bool>() && d.at("shared").get<bool>();
@@ -1235,12 +1349,15 @@ struct YouGameRoom::Impl
   std::vector<int> my_co_seats;
   std::array<int, MAX_SEATS> local_indices{-1, -1, -1, -1};
   std::array<std::vector<int>, MAX_SEATS> seat_groups;
+  int machine_count = 0;  // Connections with a lead seat, updated with seat_groups under mutex.
+  std::shared_ptr<std::atomic<bool>> multi_peer_watch;
   std::map<std::string, std::vector<int>> peer_co_slots;
   std::array<std::string, MAX_SEATS> last_co_owner{};
   std::array<std::set<std::string>, MAX_SEATS> former_co_owners{};
   bool co_malformed_logged = false;
   // Each seat's player name from the room's roster (the same bytes on every machine; under mutex).
   std::map<int, std::string> seat_names;
+  std::array<std::string, MAX_SEATS> room_player_ids;
   int rtt = -1;
   // Counts pongs, so a caller can tell a new measurement from a repeat read.
   u32 rtt_sequence = 0;
@@ -1254,7 +1371,7 @@ struct YouGameRoom::Impl
   std::map<int, std::optional<Packet>> outgoing_seats;
 
   // Owned by the I/O thread.
-  std::unique_ptr<Common::WebSocket> ws = std::make_unique<Common::WebSocket>();
+  std::unique_ptr<Common::WebSocket> ws;
   std::string room_url;
   // Test-only silent friends-room drops retain the old socket until recovery.
   decltype(ws) test_held_socket;
@@ -1346,6 +1463,7 @@ struct YouGameRoom::Impl
     bool announced = false;
     bool drop_in_host = false;
     bool sent_packet = false;
+    std::string sent_checkpoint;
     // When its last inputs came over the room relay (the direct link's are in direct_inputs).
     std::optional<Clock::time_point> relay_input;
     // A joiner's own controls from its hello ("ct"; empty: none).
@@ -1374,17 +1492,170 @@ struct YouGameRoom::Impl
     bool RoomAway() const { return presence.away_since && !local_room_away; }
   };
   std::map<std::string, Peer> peers;
+  // A seat after the host's whose game hasn't said hello yet (it is not Arrived), and isn't away.
+  int CountJoinersOnTheWay() const
+  {
+    return static_cast<int>(std::ranges::count_if(peers, [](const auto& entry) {
+      const Peer& peer = entry.second;
+      return peer.slot > 0 && !peer.announced && !peer.drop_in_host && !peer.RoomAway();
+    }));
+  }
   Clock::time_point last_send{}, last_ping{}, last_hello{};
   // Shared with the emulator thread (under mutex): what happened to other players, and the keyframe
   // the host offers each joining seat.
   std::vector<PeerEvent> events;
   // Seats of peers the room marks away (guarded by mutex; Tick refreshes it from peers).
   std::set<int> away_seats;
+  // Friends whose game is in the room but hasn't said hello yet (guarded by mutex; Tick and each
+  // arrival refresh it from peers).
+  int joiners_on_the_way = 0;
   std::map<int, KeyframeInfo> keyframe_offers;
   std::vector<std::pair<int, std::string>> pending_drops;
   std::vector<std::string> pending_retries;
   // Stable connection ids survive ResetPeer and back, unlike a peer's handshake slot.
   std::map<int, std::string> peer_ids;
+  // YouGame's authenticated friends-room service is trusted for membership and msg.from.
+  // A friend supplying device bytes is trusted to be honest. Ballots detect disagreement,
+  // not a malicious friend. Votes never arrive via the host roster packet,
+  // direct datagrams or a peer-supplied seat. All local co-seats share one authenticated link.
+  std::set<std::string> state_capable;
+  u64 roster_generation = 0;
+  u64 attempt_number = static_cast<u64>(Clock::now().time_since_epoch().count());
+  // Keep the host's high-water mark across roster invalidation. A delayed
+  // retransmission must never recreate a ballot if the same roster returns.
+  std::string last_state_request;
+  struct Ballot
+  {
+    std::string attempt;
+    int frame = -1;
+    Clock::time_point started{};
+    Clock::time_point deadline{};
+    bool Voting(Clock::time_point now) const { return now <= started + std::chrono::seconds(5); }
+    std::map<int, std::string> replies;
+    std::string replay_id;
+    std::shared_ptr<const KeyframeInfo> checkpoint;
+    // Separate from the gameplay vote. Missing/legacy peers only disable the delta.
+    std::map<int, std::string> origins;
+    std::vector<picojson::object> pending;
+    Clock::time_point next_send{};
+    int sends_left = 0;
+  };
+  Ballot ballot;
+
+  std::string RosterLocked() const
+  {
+    std::string ids;
+    for (int i = 0; i < MAX_SEATS; ++i)
+    {
+      const std::string id = seat_groups[i].empty() ? "" : peer_ids.contains(i) ? peer_ids.at(i) : me;
+      ids += fmt::format("{}:{};", id.size(), id);
+    }
+    return KeyframeHash(std::vector<u8>(ids.begin(), ids.end()));
+  }
+
+  void InvalidateStateLocked()
+  {
+    ++roster_generation;
+    ballot = {};
+    for (auto& [slot, offer] : keyframe_offers)
+      offer.checkpoint.reset();
+    for (auto& event : events)
+      event.keyframe.checkpoint.reset();
+  }
+
+  // The sv hello identifies compatible builds for mid-fight replay even without state opt-in.
+  bool PrivateDropInLocked() const
+  {
+    return options.pplus && !options.netplay && bridged && state_welcome && private_welcome &&
+           !ticket_tourney && doubles && state == RoomState::Waiting && !StateBuild().empty();
+  }
+
+  // Leave a full cooldown before the 240 s reconnect refresh threshold.
+  bool WarmRefreshDueLocked() const { return Now() - ticket_minted >= std::chrono::seconds(210); }
+
+  bool PrivateStateLocked() const { return state_friends && PrivateDropInLocked(); }
+
+  bool ReplayReadyLocked() const
+  {
+    return PrivateDropInLocked() && machine_count >= 3 && away_seats.empty() &&
+           seat >= 0 && seat < MAX_SEATS && !seat_groups[seat].empty() &&
+           std::ranges::all_of(peer_ids, [&](const auto& peer) {
+             return state_capable.contains(peer.second);
+           });
+  }
+
+  bool StateReadyLocked() const { return state_friends && ReplayReadyLocked(); }
+
+  bool ActiveLocked(int frame, const std::string& attempt) const
+  {
+    return frame >= 0 && frame == ballot.frame && !attempt.empty() && ballot.attempt == attempt &&
+           Now() < ballot.deadline && StateReadyLocked();
+  }
+
+  std::string AgreedStateLocked(int frame, const std::string& attempt) const
+  {
+    if (!ActiveLocked(frame, attempt) ||
+        !ballot.replies.contains(0) || ballot.replies.at(0).size() != 97)
+      return {};
+    const auto& host_vote = ballot.replies.at(0);
+    int mask = 0;
+    int voters = 0;
+    for (int slot = 0; slot < MAX_SEATS; ++slot)
+    {
+      const auto& group = seat_groups[slot];
+      if (group.empty() || group.front() != slot)
+        continue;
+      const auto reply = ballot.replies.find(slot);
+      if (reply == ballot.replies.end())
+        return {};
+      if (reply->second == "waiting")
+        continue;
+      if (reply->second != host_vote)
+        return {};
+      for (const int member : group)
+        mask |= 1 << member;
+      ++voters;
+    }
+    return voters >= 2 && HexDigit(host_vote.back()) == mask ? host_vote.substr(0, 96) : std::string{};
+  }
+
+  void QueueBallotLocked(const char* kind, const std::string& vote)
+  {
+    picojson::object msg;
+    msg["k"] = picojson::value(kind);
+    msg["a"] = picojson::value(ballot.attempt);
+    msg["f"] = picojson::value(static_cast<double>(ballot.frame));
+    msg["v"] = picojson::value(vote);
+    ballot.pending.push_back(std::move(msg));
+    ballot.next_send = {};
+    ballot.sends_left = 3;
+  }
+
+  void FilterStateLocked(KeyframeInfo& offer) const
+  {
+    const auto& companion = offer.checkpoint;
+    if (companion && AgreedStateLocked(companion->frame, companion->attempt).empty())
+      offer.checkpoint.reset();
+  }
+
+  void StartBallotLocked(int frame, const std::string& attempt)
+  {
+    InvalidateStateLocked();
+    ballot.attempt = attempt;
+    ballot.frame = frame;
+    ballot.started = Now();
+    // Votes still close after five seconds. Keep the roster-bound result through
+    // both transfers and the final K+60 check, inside the 90 s join limit.
+    ballot.deadline = ballot.started + StateTransfer::MAX_TOTAL + std::chrono::seconds(5);
+    if (!joining)
+      QueueBallotLocked("sc", StateBuild());
+    else if (!session_active)
+    {
+      ballot.replies[seat] = "waiting";
+      QueueBallotLocked("sv", "waiting");
+    }
+  }
+
   std::map<std::string, Clock::time_point> input_holds;
   // I/O-owned reconnect/presence state, published under mutex for the session thread.
   Clock::time_point room_recovery_until{};
@@ -1450,6 +1721,7 @@ struct YouGameRoom::Impl
   // Host: joins held (HoldJoins), and whether a change is still to be announced.
   bool holding = false;
   bool holding_for_fight = false;
+  bool holding_to_gather = false;
   bool hold_told = true;
   // Whether this Orca joins someone else's game (RoomOptions::joining, or the app's invite), known
   // once the ticket is in (role_known, under mutex).
@@ -1467,6 +1739,7 @@ struct YouGameRoom::Impl
   // the game's host ever said hello, and when the server last sent anything.
   std::optional<Clock::time_point> welcomed_at;
   bool host_seen = false;
+  bool hello_logged = false;
   bool hello_sent = false;  // I/O thread: P4 joiner adds stop at its first hello.
   std::atomic<bool> page_add_before_welcome{false};
   bool co_hello_pending = false;  // A held hello must still follow the co-seat roster.
@@ -1486,13 +1759,13 @@ struct YouGameRoom::Impl
   bool stdio = false;
   u64 push_token = 0;
   std::string bridge_url, bridge_token;
-  // How tickets were minted (set once, before role_known): the dev site and player, and the
-  // keyframe store's URL from the ticket reply.
-  std::string site, dev_player, keyframes_url;
-  std::string current_ticket;  // under mutex
+  // The pinned site and dev player are set once, before role_known.
+  std::string site, dev_player;
+  std::string current_ticket, keyframes_url;  // updated together under mutex
   // The original ticket/welcome lobby. Refreshes must reuse it even if build defaults change.
   picojson::object ticket_lobby;  // under mutex
   Clock::time_point ticket_minted{};  // under mutex
+  u64 ticket_generation = 0;  // under mutex
   std::thread bridge_thread, events_thread;
   std::atomic<bool> bridge_done{false};
   std::mutex bridge_mutex;
@@ -1503,6 +1776,7 @@ struct YouGameRoom::Impl
   std::string last_published;  // I/O thread only
   bool mirror_closed = false;  // under s_mirror_mutex: the emptied room went out
   std::atomic<bool> leave_requested{false};
+  std::atomic<bool> process_quit{false};  // LeaveNow, never the legacy page Leave.
   // Its host left the room, so this game leaves it too (and plays on alone).
   std::atomic<bool> host_left{false};
   std::atomic<bool> test_drop{false};
@@ -1513,6 +1787,9 @@ struct YouGameRoom::Impl
   // opponent plugged in, game reports, a desync.
   std::string queue = "private";
   bool queue_known = false;
+  bool state_friends = false;  // Explicit Rooms opt-in for checkpoints only.
+  bool state_welcome = false;  // Under mutex, after roster reconciliation.
+  bool private_welcome = false;  // Under mutex: explicit queue, not the default or a launch hint.
   bool welcome_recovery = false;  // Only the welcome room.recovery boolean can opt a queue in.
   bool ticket_tourney = false;
   // A cup match's rules from its ticket (CupSetWins): the wins a player needs, or none.
@@ -1796,11 +2073,6 @@ struct YouGameRoom::Impl
       return;
     }
     joining = options.joining;
-    site = Env("ORCA_SITE");
-    if (site.empty())
-      site = "https://yougame.co";
-    while (site.ends_with("/"))
-      site.pop_back();
     if (start_thread)
       thread = std::thread([this] { Run(); });
   }
@@ -1912,16 +2184,7 @@ struct YouGameRoom::Impl
                  const std::optional<ProbeReceipt>& probe = std::nullopt)
   {
     const auto start = probe ? Now() : Clock::time_point{};
-    bool sent;
-    if (test_now)
-    {
-      test_sent.push_back(text);
-      sent = true;
-    }
-    else
-    {
-      sent = ws->SendText(text, timeout);
-    }
+    const bool sent = test_now ? SendRaw(text) : ws->SendText(text, timeout);
     if (probe)
       LogProbe(*probe, std::chrono::duration_cast<std::chrono::microseconds>(Now() - start),
                sent ? "sent" : "send-failed");
@@ -1970,7 +2233,7 @@ struct YouGameRoom::Impl
   }
 
   // The room's ticket and code, from the desktop app's bridge or (tests) the site.
-  bool Ticket(std::string* url, std::string* ticket)
+  bool Ticket(std::string* ticket)
   {
     picojson::object lobby;
     lobby["version"] = picojson::value(1.0);
@@ -1993,6 +2256,14 @@ struct YouGameRoom::Impl
     if (use_bridge && !stdio && !LoopbackBridge(bridge))
     {
       End("Invalid YouGame app bridge address");
+      return false;
+    }
+    const std::string configured = Env("ORCA_SITE");
+    site = ConfiguredRoomSite(configured, !use_bridge);
+    if (site.empty() && (!configured.empty() || !use_bridge))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: site refused (invalid or missing ORCA_SITE)");
+      End("No trusted YouGame ticket site");
       return false;
     }
     if (use_bridge)
@@ -2105,7 +2376,7 @@ struct YouGameRoom::Impl
       }
       if (room.empty())
         room = RandomString(CODE_ALPHABET, 8);
-      if (!ValidCode(room))
+      if (!ValidRoomCode(room))
       {
         End("Room codes are 6 to 12 lowercase letters and digits");
         return false;
@@ -2120,7 +2391,7 @@ struct YouGameRoom::Impl
     {
       if (room.empty())
         room = RandomString(CODE_ALPHABET, 8);
-      if (!ValidCode(room))
+      if (!ValidRoomCode(room))
       {
         End("Room codes are 6 to 12 lowercase letters and digits");
         return false;
@@ -2139,14 +2410,21 @@ struct YouGameRoom::Impl
         return false;
       }
     }
-    *url = Str(reply, "url");
+    site = TicketSite(site, Str(reply, "url"), &room_url);
+    if (site.empty())
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: site refused (invalid or mismatched ticket origin)");
+      End("YouGame sent no usable room ticket");
+      return false;
+    }
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: site={} source={}", site,
+                   configured.empty() ? "ticket origin" : "env");
     *ticket = Str(reply, "ticket");
-    if (url->empty() || ticket->empty() || !AcceptableRoomUrl(*url))
+    if (ticket->empty())
     {
       End("YouGame sent no usable room ticket");
       return false;
     }
-    keyframes_url = KeyframesUrl(Str(reply, "keyframes"));
     std::lock_guard lock(mutex);
     mirror_dirty = true;
     code = room;
@@ -2158,7 +2436,9 @@ struct YouGameRoom::Impl
       ticket_lobby = original->second.get<picojson::object>();
     else if (ticket_tourney)
       ticket_lobby["maxLocalPlayers"] = picojson::value(1.0);  // The site forces tournament tickets to one.
+    keyframes_url = KeyframesUrl(site, Str(reply, "keyframes"));
     current_ticket = *ticket;
+    ++ticket_generation;
     ticket_minted = Now();
     role_known = true;
     if (const auto it = reply.find("ice"); it != reply.end())
@@ -2168,20 +2448,12 @@ struct YouGameRoom::Impl
     return true;
   }
 
-  // The keyframe store's base URL: what the ticket reply names, if it's on the site the tickets
-  // come from (ORCA_SITE, else yougame.co); otherwise the site's default.
-  std::string KeyframesUrl(const std::string& named) const
-  {
-    if (!named.empty() && named.starts_with(site + "/"))
-      return named.ends_with("/") ? named.substr(0, named.size() - 1) : named;
-    return site + "/api/orca/keyframes";
-  }
-
   // A fresh room/store ticket (tickets last five minutes; a keyframe goes out much
   // later). Any thread, once the room has its first ticket; no side effects.
   bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error,
                    const std::atomic<bool>* cancel = nullptr,
-                   std::optional<Clock::time_point> deadline = std::nullopt)
+                   std::optional<Clock::time_point> deadline = std::nullopt,
+                   u64* probe_generation = nullptr)
   {
     if (Common::OfflineReplay())
     {
@@ -2192,18 +2464,23 @@ struct YouGameRoom::Impl
     picojson::object lobby;
     {
       std::lock_guard lock(mutex);
-      if (!role_known)
+      if (!role_known || site.empty())
       {
         *error = "the room has no ticket yet";
         return false;
       }
       room = code;
       lobby = ticket_lobby;
-      // YouGame's keyframe store accepts a room ticket for hours past expiry, so only mint another
-      // when it refused this one. A reconnect must refresh before the five-minute expiry.
-      if (!fresh && !current_ticket.empty() &&
-          (!deadline || Now() - ticket_minted < std::chrono::seconds(240)))
+      // The store accepts a room ticket for hours past expiry. Refresh proactively
+      // on the warm worker only. Reconnect keeps its own five-minute safety margin.
+      if (probe_generation && !PrivateStateLocked())
+        return false;
+      const bool expired = probe_generation ? WarmRefreshDueLocked() :
+                           cancel && deadline && Now() - ticket_minted >= std::chrono::seconds(240);
+      if (!fresh && !current_ticket.empty() && !expired)
       {
+        if (probe_generation)
+          *probe_generation = ticket_generation;
         *ticket = current_ticket;
         *store_url = keyframes_url + "/" + room;
         return true;
@@ -2220,7 +2497,8 @@ struct YouGameRoom::Impl
       return false;
     }
     const auto cancelled = [this, cancel, deadline] {
-      return (cancel && (stop || leave_requested || *cancel)) || (deadline && Now() >= *deadline);
+      return (cancel && (stop || leave_requested || *cancel)) || (deadline && Now() >= *deadline) ||
+             StateTransfer::Stop();
     };
     Common::HttpRequest http(mint_cap, [cancelled](s64, s64, s64, s64) {
       return !cancelled();
@@ -2286,15 +2564,24 @@ struct YouGameRoom::Impl
       *error = Str(reply, "error").empty() ? "YouGame refused a ticket" : Str(reply, "error");
       return false;
     }
+    if (TicketSite(site, Str(reply, "url")).empty())
+    {
+      *error = "Unexpected YouGame ticket origin";
+      return false;
+    }
     *ticket = Str(reply, "ticket");
     if (ticket->empty())
     {
       *error = "YouGame sent no ticket";
       return false;
     }
-    *store_url = KeyframesUrl(Str(reply, "keyframes")) + "/" + room;
     std::lock_guard lock(mutex);
+    keyframes_url = KeyframesUrl(site, Str(reply, "keyframes"));
+    *store_url = keyframes_url + "/" + room;
     current_ticket = *ticket;
+    ++ticket_generation;
+    if (probe_generation)
+      *probe_generation = ticket_generation;
     ticket_minted = Now();
     if (const auto it = reply.find("ice"); it != reply.end() && ParseIce(it->second, &ice))
       ice_minted = Clock::now();
@@ -2999,6 +3286,13 @@ struct YouGameRoom::Impl
     }
     if (!reconnect.Start(now, close_code, ReconnectJitter()))
       return false;
+    {
+      // Direct inputs can survive our socket loss. The old roster cannot
+      // authorize a checkpoint while room updates are missing.
+      std::lock_guard lock(mutex);
+      state_welcome = false;
+      InvalidateStateLocked();
+    }
     dropped = true;
     if (QueueRecovery())
     {
@@ -3347,6 +3641,7 @@ struct YouGameRoom::Impl
     Common::HttpRequest escape;
     const std::string url = room_url + "/room/" + CodeForReconnect() + "?ticket=" +
                             escape.EscapeComponent(ticket);
+    LogRoomTime("upgrade start");
     // All recovery rooms cancel upgrades on quit/deadline and retain refusal details.
     if (socket.Connect(url, timeout, error,
                        RoomRecovery() ? cancelled : std::function<bool()>{}))
@@ -3365,9 +3660,17 @@ struct YouGameRoom::Impl
     return false;
   }
 
+  bool SoloHostQuit() const
+  {
+    // The welcome and roster must confirm our role. A reopened code can already be occupied.
+    std::lock_guard lock(mutex);
+    return process_quit && options.recovery_enabled && private_welcome && !ticket_tourney &&
+           !joining && !me.empty() && host == me && seat == 0 && machine_count == 1 && peers.empty();
+  }
+
   // Final recovery ends use only an open socket. A user quit may connect once with the
   // cached ticket; both paths share a two-second deadline and never refresh the ticket.
-  void BestEffortLeave(bool connect_on_quit)
+  void BestEffortLeave(bool connect_on_quit, bool solo_quit)
   {
     // All recovery rooms share this transport hold/notice/leave policy.
     if (!RoomRecovery())
@@ -3386,8 +3689,10 @@ struct YouGameRoom::Impl
       if (ticket.empty() || room.empty())
         return;
       std::string error;
-      if (!ConnectRoom(*ws, ticket, std::chrono::milliseconds(1400), &error,
-                       [&] { return Now() >= deadline; }))
+      // Even a solo host still owns a held seat. Allow a moderately slow upgrade to
+      // release it, leaving time for the send and close inside the app's quit grace.
+      const auto timeout = std::chrono::milliseconds(solo_quit ? 600 : 1400);
+      if (!ConnectRoom(*ws, ticket, timeout, &error, [&] { return Now() >= deadline; }))
         return;
     }
     picojson::object leave;
@@ -3434,8 +3739,8 @@ struct YouGameRoom::Impl
   {
     // Every input to and from friends passes through this thread (see PrioritizeThread).
     Orca::PrioritizeThread(Orca::LatencyThread::Room);
-    std::string url, ticket;
-    if (!Ticket(&url, &ticket))
+    std::string ticket;
+    if (!Ticket(&ticket))
       return;
     if (stop)
     {
@@ -3447,7 +3752,7 @@ struct YouGameRoom::Impl
       std::lock_guard lock(mutex);
       room = code;
     }
-    room_url = WebSocketUrl(url);
+    ws = std::make_unique<Common::WebSocket>();
     std::string error;
     if (!ConnectRoom(*ws, ticket,
                     std::chrono::seconds(8), &error, [this] { return stop.load(); }))
@@ -3608,6 +3913,7 @@ struct YouGameRoom::Impl
         ws = std::move(reconnect_job->socket);
       reconnect_job.reset();
     }
+    const bool solo_quit = SoloHostQuit();
     // All recovery rooms send a bounded best-effort leave after final teardown.
     if (dropped && RoomRecovery())
     {
@@ -3617,7 +3923,7 @@ struct YouGameRoom::Impl
         connect_on_quit = (stop || leave_requested) &&
                           (state != RoomState::Ended || error_code.empty());
       }
-      BestEffortLeave(connect_on_quit);
+      BestEffortLeave(connect_on_quit, solo_quit);
     }
     if (direct)
       direct->Stop();
@@ -3657,13 +3963,15 @@ struct YouGameRoom::Impl
         message["d"] = picojson::value(d);
         SendJson(message, std::chrono::milliseconds(500), false);
       }
+      // With nobody left in the friends room, use the same short send and
+      // close budgets as a recovery leave. Still allow the relay to drain.
       if (ws->IsOpen())
       {
         picojson::object leave;
         leave["t"] = picojson::value("leave");
-        SendJson(leave, std::chrono::milliseconds(500), false);
+        SendJson(leave, std::chrono::milliseconds(solo_quit ? 100 : 500), false);
       }
-      ws->Close();
+      ws->Close(1000, std::chrono::milliseconds(solo_quit ? 200 : 500));
     }
     test_held_socket.reset();
     StopBridge();
@@ -5168,8 +5476,10 @@ struct YouGameRoom::Impl
         if (peer.RoomAway() && peer.slot >= 0)
           away.insert(peer.slot);
       }
+      const int coming = CountJoinersOnTheWay();
       std::lock_guard lock(mutex);
       away_seats = std::move(away);
+      joiners_on_the_way = coming;
     }
     if (welcomed_at && MirrorNeedsPublish())
       Publish();
@@ -5288,11 +5598,12 @@ struct YouGameRoom::Impl
     // A held join (HoldJoins): every joiner without a keyframe hears it on change and every second
     // while held (for late arrivals and reconnects).
     {
-      bool hold_now, hold_changed, fight_now;
+      bool hold_now, hold_changed, fight_now, gather_now;
       {
         std::lock_guard lock(mutex);
         hold_now = holding;
         fight_now = holding_for_fight;
+        gather_now = holding_to_gather;
         hold_changed = !std::exchange(hold_told, true);
       }
       if (!joining && (hold_changed || (hold_now && now - last_hello >= HELLO_EVERY)))
@@ -5302,6 +5613,8 @@ struct YouGameRoom::Impl
         d["on"] = picojson::value(hold_now);
         if (hold_now && fight_now)
           d["why"] = picojson::value("fight");
+        else if (hold_now && gather_now)
+          d["why"] = picojson::value("batch");
         for (const auto& [id, peer] : peers)
         {
           if (peer.heard && !peer.drop_in_host && !peer.sent_packet)
@@ -5348,6 +5661,8 @@ struct YouGameRoom::Impl
       std::map<int, KeyframeInfo> offers;
       {
         std::lock_guard lock(mutex);
+        if (ballot.frame >= 0 && now >= ballot.deadline)
+          InvalidateStateLocked();
         offers = keyframe_offers;
       }
       for (auto& [id, peer] : peers)
@@ -5381,6 +5696,8 @@ struct YouGameRoom::Impl
             std::lock_guard lock(mutex);
             if (doubles)
               d["doubles"] = picojson::value(true);
+            if (PrivateDropInLocked())
+              d["sv"] = picojson::value(StateBuild());
             // Optional: a build without carried cup games sends none, so both seats play from 0-0.
             if (cup_carry && CupSet())
               d["played"] = picojson::value(cup_carry->digest);
@@ -5401,7 +5718,11 @@ struct YouGameRoom::Impl
           // And its queue identity (rating, pick), for the same port.
           if (joining && !options.queue.empty() && options.queue.size() <= MAX_QUEUE)
             d["qi"] = picojson::value(ToHex(options.queue.data(), options.queue.size()));
-          SendTo(id, d);
+          if (SendTo(id, d) && !hello_logged)
+          {
+            hello_logged = true;
+            LogRoomTime("hello sent");
+          }
           hello_sent = true;
           if (peer.resume_requested)
           {
@@ -5410,15 +5731,46 @@ struct YouGameRoom::Impl
           }
         }
         if (const auto offer = offers.find(peer.slot);
-            offer != offers.end() && peer.heard && !peer.sent_packet)
+            offer != offers.end() && peer.heard &&
+            (!peer.sent_packet || (offer->second.checkpoint &&
+                                   peer.sent_checkpoint != offer->second.checkpoint->attempt)))
         {
           // With a small replay inline (`b`), the offer is all a joiner needs
           // (KeyframeOfferToJson).
-          SendTo(id, KeyframeOfferToJson(offer->second));
+          {
+            std::lock_guard lock(mutex);
+            FilterStateLocked(offer->second);
+            // A simulated delay queue cannot revalidate a serialized secret at flush.
+            if (net_delay)
+              offer->second.checkpoint.reset();
+          }
+          // A replay heartbeat can arrive before PUT finishes. Send the upgraded
+          // offer once even then. Only the guest knows the final path after K+60.
+          const auto& checkpoint = offer->second.checkpoint;
+          if ((!peer.sent_packet || checkpoint) && SendTo(id, KeyframeOfferToJson(offer->second)) &&
+              checkpoint)
+            peer.sent_checkpoint = checkpoint->attempt;
         }
       }
       co_hello_pending = false;
     }
+
+    // Send after hello. The other links in a simultaneous arrival can still be
+    // handshaking, so repeat briefly. Duplicate votes never add weight or extend K.
+    std::vector<picojson::object> ballot_messages;
+    {
+      std::lock_guard lock(mutex);
+      if (ballot.sends_left && now >= ballot.next_send && now <= ballot.deadline)
+      {
+        ballot_messages = ballot.pending;
+        --ballot.sends_left;
+        ballot.next_send = now + std::chrono::milliseconds(400);
+      }
+    }
+    for (const auto& message : ballot_messages)
+      for (const auto& [id, peer] : peers)
+        if (peer.heard && !peer.RoomAway())
+          SendTo(id, message);
 
     LinkPeers();
     if (options.netplay)
@@ -5502,13 +5854,13 @@ struct YouGameRoom::Impl
     }
   }
 
-  void SendTo(const std::string& to, const picojson::object& d)
+  bool SendTo(const std::string& to, const picojson::object& d)
   {
     picojson::object message;
     message["t"] = picojson::value("msg");
     message["to"] = picojson::value(to);
     message["d"] = picojson::value(d);
-    SendJson(message);
+    return SendJson(message);
   }
 
   // A player left: drop its unread packets too.
@@ -5554,6 +5906,8 @@ struct YouGameRoom::Impl
     {
       std::lock_guard lock(mutex);
       keyframe_offers.erase(p->second.slot);
+      state_capable.erase(p->first);
+      InvalidateStateLocked();
       direct_inputs.erase(p->first);
       if (why == "room-resume")
       {
@@ -5747,6 +6101,14 @@ struct YouGameRoom::Impl
     End(line, "room_mismatch");
   }
 
+  void SetStateFriendsLocked(bool friends)
+  {
+    if (state_friends == friends)
+      return;
+    state_friends = friends;
+    InvalidateStateLocked();
+  }
+
   void ReadTeams(picojson::array& participants)
   {
     std::map<int, int> parsed;
@@ -5792,6 +6154,16 @@ struct YouGameRoom::Impl
     {
       RefuseRankedTeams();
       return;
+    }
+    // Friends Doubles also carries team assignments. Only Rooms knows whether a
+    // private room has been reused for matchmaking or is arming a fill.
+    const auto type = Str(m, "t");
+    if (type == "welcome" || type == "lobby")
+    {
+      const auto signal = m.find("stateFriends");
+      std::lock_guard lock(mutex);
+      SetStateFriendsLocked(signal != m.end() && signal->second.is<bool>() &&
+                            signal->second.get<bool>());
     }
     mirror_dirty = true;
     LobbyFields(m);
@@ -5874,21 +6246,33 @@ struct YouGameRoom::Impl
         }
       }
       seat_names = std::move(names);
+      const auto old_ids = peer_ids;
+      const auto old_groups = seat_groups;
       peer_ids.clear();
       peer_co_slots.clear();
       my_co_seats.clear();
       local_indices.fill(-1);
       seat_groups = {};
+      room_player_ids = {};
+      machine_count = 0;
       for (const auto& [id, participants] : connections)
       {
         const auto lead = participants.find(0);
         if (lead == participants.end())
           continue;
+        ++machine_count;
         Group group{lead->second.slot, lead->second.name, {}};
+        // Only expose a connection that the page can match in players. A participant's
+        // own id may instead identify a local controller.
+        const bool listed = std::ranges::any_of(room_players, [&](const picojson::value& player) {
+          return player.is<picojson::object>() && Str(player.get<picojson::object>(), "id") == id;
+        });
         std::vector<int> slots;
         for (const auto& [index, participant] : participants)
         {
           local_indices[participant.slot] = index;
+          if (listed)
+            room_player_ids[participant.slot] = id;
           // A removed co-seat can have packets in flight after another connection takes it.
           auto& previous = last_co_owner[participant.slot];
           const std::string current = index > 0 ? id : std::string{};
@@ -5914,6 +6298,10 @@ struct YouGameRoom::Impl
           present.emplace(id, std::move(group));
         }
       }
+      if (old_ids != peer_ids || old_groups != seat_groups)
+        InvalidateStateLocked();
+      if (multi_peer_watch)
+        multi_peer_watch->store(doubles && machine_count > 2, std::memory_order_relaxed);
       for (auto& owners : former_co_owners)
         std::erase_if(owners, [&](const std::string& id) { return !connections.contains(id); });
       if (!co_wait_expired && !my_co_seats.empty())
@@ -6149,6 +6537,7 @@ struct YouGameRoom::Impl
 
     if (t == "welcome")
     {
+      LogRoomTime("welcome received");
       // A new socket holds no grant of the old one's.
       if (np_bulk != NpBulk::None)
         EndNetplayBulk("reconnected");
@@ -6291,12 +6680,19 @@ struct YouGameRoom::Impl
         }
       }
 
+      {
+        std::lock_guard lock(mutex);
+        state_welcome = false;
+        private_welcome = false;
+        InvalidateStateLocked();
+      }
       bool refuse_ranked_doubles = false;
       if (const auto r = m.find("room"); r != m.end() && r->second.is<picojson::object>())
       {
         const auto& room = r->second.get<picojson::object>();
         const std::string q = Str(room, "queue");
         std::lock_guard lock(mutex);
+        private_welcome = q == "private";
         queue = q == "casual" || q == "ranked" ? q : "private";
         queue_known = true;
         if (const auto original = room.find("lobby");
@@ -6384,6 +6780,7 @@ struct YouGameRoom::Impl
       }
       {
         std::lock_guard lock(mutex);
+        state_welcome = private_welcome;
         probe_room = queue_known && !ticket_tourney && (!doubles || queue == "ranked") &&
                      (queue == "casual" || queue == "ranked");
         NOTICE_LOG_FMT(NETPLAY, "Orca room: in room {} on seat {}, {}", code, seat + 1,
@@ -6429,6 +6826,7 @@ struct YouGameRoom::Impl
               {
                 std::lock_guard lock(mutex);
                 away_seats.insert(p->second.slot);
+                InvalidateStateLocked();
               }
               if (p->second.drop_in_host)
               {
@@ -6832,6 +7230,14 @@ struct YouGameRoom::Impl
       const bool was_heard = peer.heard;
       peer.heard = true;
       peer.run = their_run;
+      {
+        std::lock_guard lock(mutex);
+        if (PrivateDropInLocked() && Str(d, "sv") == StateBuild() && !resume && !new_run)
+          state_capable.insert(id);
+        else
+          if (state_capable.erase(id))
+            InvalidateStateLocked();
+      }
       peer.resume_handled = peer.resume_handled || (!joining && resume);
       // It offers direct links (an Orca with ORCA_DIRECT=0 doesn't).
       peer.direct = d.count("dl") && d.at("dl").is<double>() && d.at("dl").get<double>() == 1;
@@ -6853,10 +7259,12 @@ struct YouGameRoom::Impl
       {
         mirror_dirty = true;
         peer.announced = true;
+        const int coming = CountJoinersOnTheWay();
         std::string room;
         {
           std::lock_guard lock(mutex);
           room = code;
+          joiners_on_the_way = coming;
         }
         SetStatus(fmt::format("Room {}: {} is here", room, peer.name.empty() ? "a friend" : peer.name));
         PeerEvent event{
@@ -6870,6 +7278,47 @@ struct YouGameRoom::Impl
       }
       return;
     }
+    if (kind == "sc" || kind == "sv" || kind == "sd1")
+    {
+      const auto frame = Int(d, "f", 1, static_cast<int>(MAX_REPLAY_FRAMES));
+      const auto value = Str(d, "v");
+      std::lock_guard lock(mutex);
+      if (!frame || !peer.announced || !PrivateStateLocked() || !state_capable.contains(id) ||
+          !peer_ids.contains(peer.slot) || peer_ids.at(peer.slot) != id)
+        return;
+      const std::string attempt = Str(d, "a");
+      if (attempt.size() != 48 || attempt.find_first_not_of("0123456789abcdef") != std::string::npos ||
+          !attempt.starts_with(RosterLocked()))
+        return;
+      if (kind == "sc")
+      {
+        const auto serial = attempt.substr(32);  // fixed-width, monotonically increasing hex
+        if (joining && peer.drop_in_host && value == StateBuild() && *frame > ballot.frame &&
+            serial > last_state_request && (ballot.frame < 0 || Now() >= ballot.deadline))
+        {
+          last_state_request = serial;
+          StartBallotLocked(*frame, attempt);
+        }
+        return;
+      }
+      if (!ActiveLocked(*frame, attempt) || !ballot.Voting(Now()))
+        return;
+      if (kind == "sd1")
+      {
+        if (value.size() != 64 || value.find_first_not_of("0123456789abcdef") != std::string::npos)
+          return;
+        const auto [it, fresh] = ballot.origins.emplace(peer.slot, value);
+        if (!fresh && it->second != value)
+          it->second.clear();
+        return;
+      }
+      const auto [it, fresh] = ballot.replies.emplace(peer.slot, value);
+      if ((!fresh && it->second != value) || (value == "waiting" && peer.drop_in_host) ||
+          (value != "waiting" && (value.size() != 97 ||
+                                 value.find_first_not_of("0123456789abcdef") != std::string::npos)))
+        it->second.clear();
+      return;
+    }
     if (kind == "hold")
     {
       // Only from the host, to a joiner.
@@ -6878,8 +7327,8 @@ struct YouGameRoom::Impl
       PeerEvent event{PeerEvent::Kind::Hold, peer.slot, true, peer.name, {}, {}};
       event.holding = d.count("on") && d.at("on").evaluate_as_boolean();
       if (event.holding && d.count("why") && d.at("why").is<std::string>() &&
-          d.at("why").get<std::string>() == "fight")
-        event.reason = "fight";
+          (d.at("why").get<std::string>() == "fight" || d.at("why").get<std::string>() == "batch"))
+        event.reason = d.at("why").get<std::string>();
       Emit(std::move(event));
       return;
     }
@@ -6902,8 +7351,9 @@ struct YouGameRoom::Impl
       // Only from the host, to a joiner.
       if (!peer.drop_in_host || !joining)
         return;
-      // The same offer comes every second until this player's first packet: once is enough.
-      if (peer.keyframe && peer.keyframe->id == Str(d, "id"))
+      // An in-flight replay can gain one companion after the store acknowledges PUT.
+      const bool repeat = peer.keyframe && peer.keyframe->id == Str(d, "id");
+      if (repeat && (peer.keyframe->checkpoint || !d.contains("sn")))
         return;
       // A malformed offer, or a replay inline that's too long or not what it says, is ignored.
       std::optional<KeyframeInfo> info = KeyframeOfferFromJson(d);
@@ -6912,6 +7362,22 @@ struct YouGameRoom::Impl
         WARN_LOG_FMT(NETPLAY, "Orca room: ignored a malformed keyframe offer from the host");
         return;
       }
+      if (info->checkpoint)
+      {
+        std::lock_guard lock(mutex);
+        FilterStateLocked(*info);
+        if (session_active || peer.resume_requested)
+          info->checkpoint.reset();
+        if (repeat && info->checkpoint && peer.keyframe->frame == info->frame &&
+            peer.keyframe->hash == info->hash && peer.keyframe->key == info->key &&
+            peer.keyframe->size == info->size)
+        {
+          ballot.replay_id = info->id;
+          ballot.checkpoint = peer.keyframe->checkpoint = info->checkpoint;
+        }
+      }
+      if (repeat)
+        return;
       peer.keyframe = *info;
       peer.resume_requested = false;
       Emit({PeerEvent::Kind::Keyframe, peer.slot, true, peer.name, {}, std::move(*info)});
@@ -7019,7 +7485,9 @@ std::vector<RoomTestSnapshot> TraceRoomForTest(const RoomOptions& options,
 {
   YouGameRoom owner(options, false);
   auto& room = *owner.m_impl;
+  room.ws = std::make_unique<Common::WebSocket>();
   room.code = options.room_code;
+  room.ticket_generation = 1;  // Simulate the ticket that admitted the test socket.
   room.bridged = true;  // Exercise publication without starting a bridge or making requests.
   // No code: the app's hello named the room, the ticket is in, and the first roster sets the role.
   if (options.room_code.empty() && options.ask_app_for_room && options.joining)
@@ -7278,6 +7746,12 @@ bool YouGameRoom::InputHoldFor(const std::string& id) const
   return m_impl->InputHoldAlive(id, std::chrono::steady_clock::now());
 }
 
+int YouGameRoom::JoinersOnTheWay() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->joiners_on_the_way;
+}
+
 bool YouGameRoom::PeerAway(int seat) const
 {
   std::lock_guard lock(m_impl->mutex);
@@ -7413,9 +7887,10 @@ bool YouGameRoom::RoomRecovering(Clock::time_point now) const
 }
 
 bool YouGameRoom::FreshTicket(bool fresh, std::string* ticket, std::string* store_url,
-                              std::string* error)
+                              std::string* error, u64* probe_generation)
 {
-  return m_impl->FreshTicket(fresh, ticket, store_url, error);
+  return m_impl->FreshTicket(fresh, ticket, store_url, error, nullptr, StateTransfer::Deadline(),
+                             probe_generation);
 }
 
 void YouGameRoom::DropPeer(int seat, const std::string& reason)
@@ -7425,14 +7900,17 @@ void YouGameRoom::DropPeer(int seat, const std::string& reason)
     m_impl->pending_drops.emplace_back(seat, reason);
 }
 
-void YouGameRoom::HoldJoins(bool holding, bool fight)
+void YouGameRoom::HoldJoins(bool holding, bool fight, bool gathering)
 {
   std::lock_guard lock(m_impl->mutex);
   fight = holding && fight;
-  if (m_impl->holding == holding && m_impl->holding_for_fight == fight)
+  gathering = holding && !fight && gathering;
+  if (m_impl->holding == holding && m_impl->holding_for_fight == fight &&
+      m_impl->holding_to_gather == gathering)
     return;
   m_impl->holding = holding;
   m_impl->holding_for_fight = fight;
+  m_impl->holding_to_gather = gathering;
   m_impl->hold_told = false;
 }
 
@@ -7443,12 +7921,125 @@ void YouGameRoom::BroadcastNames(const std::vector<KeyframeInfo::Name>& names, i
   m_impl->offer_now = true;
 }
 
+JoinEligibility YouGameRoom::GetJoinEligibility() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  JoinEligibility join;
+  join.mid_fight_replay = m_impl->ReplayReadyLocked();
+  join.share_state = join.mid_fight_replay && m_impl->state_friends;
+  if (m_impl->seat == 0 && !m_impl->joining && m_impl->PrivateStateLocked())
+    join.probe = {m_impl->ticket_generation, m_impl->WarmRefreshDueLocked()};
+  return join;
+}
+
+void YouGameRoom::AdvertiseStateOrigin(const std::string& digest)
+{
+  std::lock_guard lock(m_impl->mutex);
+  auto& ballot = m_impl->ballot;
+  if (digest.size() == 64 && !ballot.origins.contains(m_impl->seat) &&
+      m_impl->ActiveLocked(ballot.frame, ballot.attempt) && ballot.Voting(m_impl->Now()))
+  {
+    ballot.origins.emplace(m_impl->seat, digest);
+    m_impl->QueueBallotLocked("sd1", digest);
+  }
+}
+
+bool YouGameRoom::CanDeltaState(int frame, const std::string& attempt,
+                                const std::string& digest) const
+{
+  std::lock_guard lock(m_impl->mutex);
+  const auto& origins = m_impl->ballot.origins;
+  if (digest.size() != 64 || !m_impl->ActiveLocked(frame, attempt))
+    return false;
+  for (int slot = 0; slot < MAX_SEATS; ++slot)
+  {
+    const auto& group = m_impl->seat_groups[slot];
+    if (!group.empty() && group.front() == slot &&
+        (!origins.contains(slot) || origins.at(slot) != digest))
+      return false;
+  }
+  return true;
+}
+
+bool YouGameRoom::RequestState(int frame)
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (!m_impl->StateReadyLocked() || !m_impl->session_active || m_impl->seat != 0 ||
+      m_impl->joining || frame <= m_impl->ballot.frame || frame > static_cast<int>(MAX_REPLAY_FRAMES))
+    return false;
+  m_impl->StartBallotLocked(frame, fmt::format("{}{:016x}{:016x}", m_impl->RosterLocked(),
+                                               m_impl->roster_generation, ++m_impl->attempt_number));
+  return true;
+}
+
+int YouGameRoom::RequestedState() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  const auto& ballot = m_impl->ballot;
+  return ballot.frame >= 0 && m_impl->session_active && !ballot.replies.contains(m_impl->seat) &&
+                 ballot.Voting(m_impl->Now()) && m_impl->StateReadyLocked() ?
+             ballot.frame : -1;
+}
+
+std::string YouGameRoom::StateAttempt(int frame) const
+{
+  std::lock_guard lock(m_impl->mutex);
+  const auto& attempt = m_impl->ballot.attempt;
+  return m_impl->ActiveLocked(frame, attempt) ? attempt : std::string{};
+}
+
+void YouGameRoom::VoteState(int frame, const std::string& attempt, const std::string& digest)
+{
+  std::lock_guard lock(m_impl->mutex);
+  auto& ballot = m_impl->ballot;
+  if (!m_impl->session_active || !m_impl->ActiveLocked(frame, attempt) ||
+      !ballot.Voting(m_impl->Now()) || !ballot.replies.emplace(m_impl->seat, digest).second)
+    return;
+  m_impl->QueueBallotLocked("sv", digest);
+}
+
+std::string YouGameRoom::AgreedState(int frame, const std::string& attempt,
+                                    Clock::time_point* started) const
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (started)
+    *started = m_impl->ballot.started;
+  return m_impl->AgreedStateLocked(frame, attempt);
+}
+
 void YouGameRoom::OfferKeyframe(int seat, const KeyframeInfo& info)
 {
   std::lock_guard lock(m_impl->mutex);
   m_impl->keyframe_offers[seat] = info;
+  m_impl->FilterStateLocked(m_impl->keyframe_offers[seat]);
   // Sent on the I/O thread's next turn, not its next hello tick: a friend is waiting on it.
   m_impl->offer_now = true;
+}
+
+void YouGameRoom::OfferCheckpoint(const std::string& replay_id,
+                                  std::shared_ptr<const KeyframeInfo> state)
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (!state || m_impl->AgreedStateLocked(state->frame, state->attempt).empty())
+    return;
+  for (auto& [seat, offer] : m_impl->keyframe_offers)
+  {
+    if (offer.id == replay_id && offer.frame == state->frame + 60)
+    {
+      offer.checkpoint = state;
+      m_impl->offer_now = true;
+    }
+  }
+}
+
+std::shared_ptr<const KeyframeInfo> YouGameRoom::TakeCheckpoint(const std::string& replay_id)
+{
+  std::lock_guard lock(m_impl->mutex);
+  auto& ballot = m_impl->ballot;
+  if (m_impl->session_active || ballot.replay_id != replay_id || !ballot.checkpoint ||
+      m_impl->AgreedStateLocked(ballot.frame, ballot.attempt).empty())
+    return {};
+  return std::exchange(ballot.checkpoint, {});
 }
 
 std::string YouGameRoom::SeatName(int seat) const
@@ -7456,6 +8047,12 @@ std::string YouGameRoom::SeatName(int seat) const
   std::lock_guard lock(m_impl->mutex);
   const auto it = m_impl->seat_names.find(seat);
   return it == m_impl->seat_names.end() ? std::string() : it->second;
+}
+
+std::string YouGameRoom::RoomPlayerId(int seat) const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return seat >= 0 && seat < MAX_SEATS ? m_impl->room_player_ids[seat] : "";
 }
 
 std::vector<u8> YouGameRoom::HelloControls() const
@@ -7838,7 +8435,25 @@ void CoalesceToSeats(std::optional<Packet>* outgoing,
   }
   std::erase_if(*addressed, [&](const auto& entry) { return !packets.contains(entry.first); });
   for (const auto& [recipient, packet] : packets)
-    CoalescePacket(&(*addressed)[recipient], packet);
+  {
+    auto& pending = (*addressed)[recipient];
+    // A rollback can enqueue several chunks of a joiner's backlog before one relay flush.
+    // Keep the earliest full chunk (including its aligned co-seats) and the latest metadata.
+    // Otherwise every trip around the receive window can evict the same missing input.
+    if (pending && pending->pads.size() == MAX_PADS_IN_PACKET &&
+        pending->first_frame < packet.first_frame)
+    {
+      Packet next = packet;
+      next.first_frame = pending->first_frame;
+      next.pads = std::move(pending->pads);
+      next.co = std::move(pending->co);
+      CoalescePacket(&pending, next);
+    }
+    else
+    {
+      CoalescePacket(&pending, packet);
+    }
+  }
 }
 
 bool YouGameRoom::RoomRecovery() const
@@ -7875,6 +8490,21 @@ bool YouGameRoom::Doubles() const
 {
   std::lock_guard lock(m_impl->mutex);
   return m_impl->doubles;
+}
+
+bool YouGameRoom::MultiPeerDoubles() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->doubles && m_impl->machine_count > 2;
+}
+
+std::shared_ptr<const std::atomic<bool>> YouGameRoom::WatchMultiPeerDoubles()
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (!m_impl->multi_peer_watch)
+    m_impl->multi_peer_watch = std::make_shared<std::atomic<bool>>(
+        m_impl->doubles && m_impl->machine_count > 2);
+  return m_impl->multi_peer_watch;
 }
 
 bool YouGameRoom::MatchLive() const
@@ -8175,6 +8805,7 @@ bool YouGameRoom::Connected() const
 
 void YouGameRoom::LeaveNow()
 {
+  m_impl->process_quit = true;
   m_impl->leave_requested = true;
 }
 
