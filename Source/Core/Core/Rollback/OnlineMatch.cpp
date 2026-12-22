@@ -18,6 +18,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -34,12 +35,15 @@
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Common/Timer.h"
+#include "Common/WorkQueueThread.h"
+#include "Core/BroadcastSink.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/Memmap.h"
+#include "Core/Host.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Orca/Engine/GuestMemory.h"
@@ -47,11 +51,13 @@
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
+#include "Core/Orca/Games/Brawl/JoinHash.h"
 #include "Core/Orca/Session/Keyframe.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/Probe.h"
@@ -62,15 +68,115 @@
 #include "Core/Orca/UX/UX.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Harness.h"
+#include "Core/Rollback/Cow.h"
 #include "Core/Rollback/ReplayStream.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/Rollback/SessionPort.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
+#include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/Fifo.h"
 #include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/Present.h"
 
 namespace Rollback::OnlineMatch
 {
+int JoinPercent(int previous, int origin, int keyframe, int frame, int host)
+{
+  // Count completed frames. During the chase a newer host packet or a rollback can widen
+  // the gap again. Keep the highest percentage until "playing" confirms the seat.
+  const auto fraction = [frame](int first, int target, int points) {
+    if (target <= first)
+      return 0;
+    const s64 done = static_cast<s64>(std::clamp(frame, first, target)) - first;
+    return static_cast<int>(done * points / (static_cast<s64>(target) - first));
+  };
+  const int percent =
+      frame < keyframe ? 50 + fraction(origin, keyframe, 40) : 90 + fraction(keyframe, host, 10);
+  return std::clamp(std::max(previous, percent), 0, 99);
+}
+
+void PlugReports::Update(const Orca::Net::YouGameRoom* room,
+                         const std::array<Orca::Net::SeatPlan, Orca::Net::MAX_SEATS>& plan,
+                         int frame, int completed, std::string_view state)
+{
+  const u64 generation = room ? room->Generation() : 0;
+  if (generation != m_room)
+  {
+    m_room = generation;
+    m_since.fill(Orca::Net::NEVER);
+  }
+  // Use the live plan, not historical pads from a previous occupant during catch-up.
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+  {
+    const auto& p = plan[seat];
+    const int since =
+        frame >= p.plug_from && frame < p.unplug_from ? p.plug_from : Orca::Net::NEVER;
+    const int previous = std::exchange(m_since[seat], since);
+    if (seat == completed || (since != Orca::Net::NEVER && previous != since))
+      Orca::Status::Plug(seat, room ? room->RoomPlayerId(seat) : "", seat == completed ? state : "");
+  }
+}
+
+void JoinProgress::Load(std::shared_ptr<const std::atomic<bool>> multi_peer, int origin, int keyframe)
+{
+  m_multi_peer = std::move(multi_peer);
+  m_origin = origin;
+  m_keyframe = keyframe;
+  m_high = 50;
+  m_paced = false;
+  PollRoster();
+}
+
+void JoinProgress::PollRoster()
+{
+  if (!m_paced && m_multi_peer && m_multi_peer->load(std::memory_order_relaxed))
+  {
+    m_paced = true;
+    Orca::Status::PublishJoinProgress(m_high);
+  }
+}
+
+void JoinProgress::Rebuild(int frame)
+{
+  PollRoster();
+  if (!m_paced && frame % 60 != 0)
+    return;
+  m_high = JoinPercent(m_high, m_origin, m_keyframe, frame, m_keyframe);
+  if (m_paced)
+    Orca::Status::PublishJoinProgress(m_high);
+  else
+    Orca::Status::State(fmt::format("joining {}", m_high));
+}
+
+void JoinProgress::Verified()
+{
+  m_high = 90;
+  PollRoster();
+  if (m_paced)
+    Orca::Status::PublishJoinProgress(m_high);
+}
+
+void JoinProgress::Chase(int frame, int host, bool catching_up, int& last_percent)
+{
+  PollRoster();
+  if (m_paced)
+  {
+    m_high = JoinPercent(m_high, m_origin, m_keyframe, frame, host);
+    Orca::Status::PublishJoinProgress(m_high);
+  }
+  else if (catching_up)
+  {
+    const int percent = 50 + std::clamp(50 - (host - frame) / 4, 0, 49);
+    if (percent > last_percent)
+    {
+      last_percent = percent;
+      m_high = std::max(m_high, percent);
+      Orca::Status::State(fmt::format("joining {}", percent));
+    }
+  }
+}
+
 namespace
 {
 using Orca::Net::Pad;
@@ -82,11 +188,82 @@ double MsSince(Clock::time_point start)
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// A PUT can land even when its reply times out. Retain its original room-bound
+// store until the job hands it to the published keyframe. Ticket lookup and
+// destruction of the last store (which drains DELETEs) belong off the CPU and
+// outside the optional transfer's thread-local deadline.
+struct StateUpload
+{
+  std::shared_ptr<Orca::Net::KeyframeStore> store;
+  std::shared_ptr<const Orca::Net::KeyframeInfo> info;
+
+  ~StateUpload() noexcept
+  {
+    if (!info)
+      return;  // A definitive refusal left nothing to delete.
+    try
+    {
+      std::thread([owner = std::move(store), state = std::move(info)] {
+        try
+        {
+          owner->Delete(state->id);
+        }
+        catch (...)
+        {
+          // Best effort. Storage expiry covers a failed delete.
+        }
+      }).detach();
+    }
+    catch (...)
+    {
+      // No cleanup thread available.
+    }
+  }
+};
+
 // The host's keyframe: captured at a boundary, then packed, compressed and stored on a thread.
+struct Candidate
+{
+  int frame = -1;
+  std::string attempt;
+  Clock::time_point start = Clock::now();
+  std::atomic<bool> ready{false};
+  Orca::Net::StateTransfer::Duration limit{};
+  Clock::time_point latest_get{};
+  std::shared_ptr<Orca::Net::KeyframeStore> store;
+  std::atomic<bool> cancel{false};
+  Orca::Net::StateTransfer::Progress progress;
+  std::unique_ptr<StateUpload> upload;
+};
+
+// Only the CPU owns the capture, first in Match, then in the K+60 job.
+// The pin worker has its own reference to the work, never to this owner.
+struct Capture
+{
+  std::shared_ptr<Candidate> work = std::make_shared<Candidate>();
+  std::string replay_id;
+  ~Capture() { work->cancel = true; }
+};
+
+void StateDecision(Orca::Net::JoinReason reason, int frame, u64 bytes, Clock::time_point start)
+{
+  NOTICE_LOG_FMT(ROLLBACK, "Drop-in state reason={} K={} wire={} elapsed_ms={:.0f}",
+                 Orca::Net::JoinReasonName(reason), frame, bytes, MsSince(start));
+}
+
 struct KeyframeJob
 {
   std::thread thread;
   std::atomic<bool> done{false};
+  // CPU thread only. The last friend left while this was packing.
+  bool abandoned = false;
+  std::unique_ptr<Capture> capture;
+  void Abandon()
+  {
+    abandoned = true;
+    if (capture)
+      capture->work->cancel = true;
+  }
   bool ok = false;
   int frame = -1;
   Orca::Net::KeyframeInfo info;
@@ -99,9 +276,24 @@ struct KeyframeJob
   std::string refusal;
   ~KeyframeJob()
   {
+    Abandon();
     if (thread.joinable())
       thread.join();
   }
+};
+
+// The optional worker never borrows the replay or Match. It may still be
+// leaving curl after the CPU has started rebuilding the verified replay.
+struct StateDownload
+{
+  std::atomic<bool> cancel{false};
+  std::atomic<bool> done{false};
+  Orca::Net::StateTransfer::Progress progress;
+  Clock::time_point deadline{};
+  Clock::time_point state_start{};
+  std::optional<MachineImage> image;
+  std::string agreed;
+  u64 verified = 0;
 };
 
 // A joining player's download of the host's keyframe, unpacked on its own thread.
@@ -112,15 +304,34 @@ struct Download
   std::atomic<int> percent{0};
   std::atomic<bool> cancel{false};
   bool ok = false;
+  std::shared_ptr<const std::atomic<bool>> multi_peer;
   std::string error;
   // The store refused the download for good (Orca::Net::LastRefusal).
   std::string refusal;
   Orca::Net::KeyframeInfo info;
   int frame = -1;
   Orca::Net::ReplayArchive replay;
-  double transfer_ms = 0, unpack_ms = 0;
+  struct Resume
+  {
+    int frame;
+    MachineImage image;
+    std::vector<Orca::Net::NandEntry> nand;
+    std::map<int, u64> checksums;
+  };
+  std::unique_ptr<Resume> resume;
+  std::string agreed;
+  Clock::time_point state_start{};
+  bool from_state = false;
+  bool retry = false;
+  double transfer_ms = 0, unpack_ms = 0, load_ms = 0;
+  std::shared_ptr<Orca::Net::YouGameRoom> checkpoint_room;
+  std::shared_ptr<StateDownload> optional;
+  Orca::Net::StateTransfer::Duration state_estimate{-1}, replay_estimate{};
+
   ~Download()
   {
+    if (optional)
+      optional->cancel = true;
     cancel = true;
     if (thread.joinable())
       thread.join();
@@ -149,11 +360,12 @@ struct Match
   bool stale = false;
   std::unique_ptr<RingPort> port;
   std::unique_ptr<Orca::Net::Session> session;
-  std::unique_ptr<Orca::Net::KeyframeStore> store;
+  std::shared_ptr<Orca::Net::KeyframeStore> store;
   bool joining = false;
   bool reopen_join = false;
   int local_seat = 0;
   std::vector<int> co_seats;
+  Orca::UX::OrbCombo versus_combo;
   // The frame the current boundary completes (-1 at the first boundary).
   int running = -1;
 
@@ -163,6 +375,19 @@ struct Match
   // Local inputs the session had already sampled ahead (its input delay) when it ended.
   std::array<std::deque<Pad>, Orca::Net::MAX_SEATS> queued_local{};
   std::unique_ptr<KeyframeJob> job;
+  int state_frame = -1;
+  std::string attempt;
+  std::unique_ptr<Capture> candidate;
+  std::unique_ptr<Capture> publishing;
+  // Start the worker at boot, away from the boundary that pins the slot.
+  // A live job owns the token until it has released its snapshot and RAM.
+  using StateWorker = Common::WorkQueueThreadSP<std::function<void()>>;
+  std::unique_ptr<StateWorker> state_worker;
+  Orca::Net::RoomStateProbe probe;
+  std::weak_ptr<void> previous_candidate;
+  std::unique_ptr<StateUpload> stored_state;
+  int voted_frame = -1;
+  Clock::time_point state_deadline{};
   std::optional<Orca::Net::KeyframeInfo> keyframe;
   // The header generation `keyframe` was captured under (KeyframeJob::generation).
   u64 keyframe_generation = 0;
@@ -179,12 +404,14 @@ struct Match
   std::set<int> seated;
   // Seats taken in but not plugged in yet; the app hears "friend-joined" once all have.
   std::set<int> plugging;
-  FriendsBatch batch;
+  PlugReports plug_reports;
   bool doubles = false;
   std::set<int> doubles_seats;
   std::vector<Orca::Net::KeyframeInfo> shared_keyframes;
   // Host: hold waiting friends while in a single-player mode (the module's Read().DropInHeld()).
   bool holding = false;
+  // Why, as last told to the waiting friends (HostJoinHold).
+  JoinHold hold_reason = JoinHold::None;
   bool fight_holding = false;
   // Let-in belongs to the current waiting friend only; an idle command never arms a later join.
   bool fight_let_in = false;
@@ -207,9 +434,22 @@ struct Match
   // A joining player.
   std::unique_ptr<Download> download;
   std::unique_ptr<Download> replaying;
-  // This machine's own origin (CaptureOrigin): the only state it ever restores for a join or a
+  // This machine's own origin (CaptureOrigin): the state it restores for a replay join or a
   // fresh start. `origin_frame` is -1 until it is captured.
-  MachineImage origin;
+  // Only layout.mutations changes after capture. Workers retain the immutable
+  // RAM and disc across cancellation without borrowing Match or copying 96 MiB.
+  std::shared_ptr<MachineImage> origin = std::make_shared<MachineImage>();
+  struct OriginWork
+  {
+    std::optional<Orca::Net::JoinStateOrigin> base;
+    std::atomic<bool> ready{false};
+  };
+  std::shared_ptr<OriginWork> origin_work;
+  void AdvertiseOrigin(const std::shared_ptr<Orca::Net::YouGameRoom>& room) const
+  {
+    if (room && origin_work && origin_work->ready)
+      room->AdvertiseStateOrigin(origin_work->base->Digest());
+  }
   std::vector<Orca::Net::NandEntry> origin_nand;
   int origin_frame = -1;
   u64 origin_hash = 0;
@@ -229,10 +469,17 @@ struct Match
   // The host holds this join while its game is in a single-player mode.
   bool host_holding = false;
   bool host_hold_fight = false;
+  // The host is only gathering friends arriving together (a hold of up to two seconds).
+  bool host_hold_gathering = false;
+  // The host's room name was known (host_name is "your friend" otherwise).
+  bool host_named = false;
+  // The in-window "Joining ...%" line (JoiningText).
+  JoinTextPacer join_text;
   HoldMessageTimer host_hold_message;
   Clock::time_point boot_time{}, offered_time{}, loaded_time{};
   double load_ms = 0;
   bool joined = false;
+  bool join_cancelled = false;
   int leave_at = -1;
   bool leave_requested = false;
   // The opponent didn't pick in time on a ranked set's later game (CharOrder::NoShow): this
@@ -241,6 +488,7 @@ struct Match
   std::string join_status;
 
   int last_percent = -1;
+  JoinProgress progress;
 
   u32 round_trip_sequence = 0;
   // The session's input delay and window: picked from ping when it started and held for the
@@ -393,6 +641,14 @@ void ReplayFrameHook(Core::System& system, Match& match, int frame, bool resimul
   on_frame(frame, resimulating, ports, read_own);
   if (frame % 60 == 0 && replay.first_frame >= 0)
   {
+    // These extra RAM scans are only for recordings. During a long drop-in replay
+    // the writer isn't pumping yet. A recording enabled later uses seat labels and
+    // doesn't compare historical RAM hashes. AdvanceReplay always checks the target
+    // independently, and the live Session keeps its own snapshot checksums.
+    // Machines can join or leave during the rebuild. Read the current roster here.
+    if (match.replaying && Orca::Online::RoomMultiPeerDoubles() &&
+        (!match.replay_out || !match.replay_out->RecordingWanted()))
+      return;
     auto& memory = system.GetMemory();
     replay.checksums[frame] = RamChecksum(
         {memory.GetRAM(), memory.GetRamSize()},
@@ -501,6 +757,7 @@ int FirstKeyframeFrame()
 constexpr int CATCH_UP_BEHIND = 12;
 // How long a joiner waits for the host's keyframe before it gives up.
 constexpr std::chrono::seconds JOIN_LIMIT{90};
+constexpr std::chrono::milliseconds PUBLISH_REPLAY{500};
 // How long the rooms Worker holds a disconnected player's seat (AWAY_MS).
 constexpr auto ROOM_HOLD = Orca::Net::ROOM_HOLD;
 // How long to wait in a ranked room for the verdict after the opponent left (forfeit after 15 s).
@@ -649,6 +906,29 @@ void ShowJoinMessage(std::string message, u32 ms)
     OSD::AddTypedMessage(OSD::MessageType::OrcaJoin, std::move(message), ms);
 }
 
+void QueueJoinRedraw(Match& match)
+{
+  if (!Orca::UX::HostVisible() || !VideoCommon::Presenter::IsSurfaceVisible())
+    return;
+  if (auto draw = match.join_text.Guard(Orca::UX::RepresentDuringJoinWait))
+    AsyncRequests::GetInstance()->PushEvent(std::move(draw));
+}
+
+// The same line with the join's percentage (the `orca state joining <pct>` value), about once a
+// second and never backwards. Drawing only: it reads nothing the session or the hashes use.
+bool ShowJoinPercent(Match& match, int percent, bool plugged = false)
+{
+  if (match.leave_requested || match.join_cancelled || match.joined)
+    return false;
+  // Legacy dual core refuses skip-render. Its game frames already draw the line.
+  const auto& system = Core::System::GetInstance();
+  const bool redraw = match.progress.MultiPeer() && match.port->CatchingUp() &&
+                      (!system.IsDualCoreMode() || system.GetFifo().DualCoreNG());
+  const std::string_view host = match.host_named ? std::string_view(match.host_name) : "";
+  return match.join_text.Show(host, percent, Clock::now(), redraw, plugged,
+                              [&match] { QueueJoinRedraw(match); });
+}
+
 // The slow notice (SlowPace): an on-screen line, again every minute while it lasts, and
 // "orca slow mine|theirs|over" for the app. The match plays on either way.
 void ShowSlowPace(SlowPace::Verdict verdict)
@@ -789,6 +1069,224 @@ void RelinkDelay(Match& match)
 
 // ---- Host ----
 
+// A confirmed snapshot has already run K's hook. Vote on the measured gp-v29 digest
+// and the same whole-RAM checksum Session exchanged. Never hash live, predicted RAM.
+std::string StateVote(std::span<const u8> mem1, std::span<const u8> mem2, u64 expected, u64 nand)
+{
+  if (!nand || RamChecksum(mem1, mem2) != expected)
+    return {};
+  auto digest = Orca::Brawl::JoinHash(mem1, mem2);
+  return digest.empty() ? std::string{} : fmt::format("{}{:016x}{:016x}", digest, expected, nand);
+}
+
+// Bind every vote to the seated roster each session actually ran with. A seated peer
+// cannot opt itself out by sending a newcomer's "waiting" response.
+int VoterMask(const Orca::Net::Session& session, int frame)
+{
+  int mask = 0;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+    if (session.Plugged(seat, frame))
+      mask |= 1 << seat;
+  return mask;
+}
+
+void PollStateVote(Match& match)
+{
+  const auto room = Orca::Online::CheckpointRoom();
+  match.AdvertiseOrigin(room);
+  const int frame = room ? room->RequestedState() : -1;
+  if (frame < 0 || frame == match.voted_frame || !match.session->LocalChecksums().contains(frame))
+    return;
+  match.voted_frame = frame;
+  const u64 id = match.port->BeginExport(frame, nullptr);
+  const u64 hash = match.session->LocalChecksums().at(frame);
+  if (!id || !match.state_worker || !match.previous_candidate.expired() ||
+      !match.session->Plugged(match.local_seat, frame))
+    return;
+  // No Match, device or live RAM references survive dispatch. COW ids never repeat.
+  const int mask = VoterMask(*match.session, frame);
+  const auto attempt = room->StateAttempt(frame);
+  const auto token = std::make_shared<int>(frame);
+  match.previous_candidate = token;
+  match.state_worker->EmplaceItem([weak = std::weak_ptr(room), id, hash, token, mask, attempt,
+                                    nand = match.origin->nand] {
+    try
+    {
+      std::vector<u8> mem1, mem2;
+      if (!Cow::CopyRam(id, &mem1, &mem2))
+        return;
+      const auto vote = StateVote(mem1, mem2, hash, nand);
+      if (const auto target = weak.lock())
+        target->VoteState(*token, attempt, fmt::format("{}{:x}", vote, mask));
+    }
+    catch (const std::exception&)
+    {
+      // A missing vote falls back to replay.
+    }
+  });
+}
+
+void LogStateTransfer(const char* method, const Orca::Net::KeyframeInfo& state,
+                      Clock::time_point start, Orca::Net::StateTransfer::Duration limit, bool ok)
+{
+  const double ms = MsSince(start);
+  NOTICE_LOG_FMT(ROLLBACK, "Drop-in state {} K={} wire={} ms={:.1f} MB/s={:.2f} "
+                 "deadline_ms={} ok={}", method, state.frame, state.size, ms,
+                 ok && ms > 0 ? state.size / (1000.0 * ms) : 0.0, limit.count(), ok);
+}
+
+std::unique_ptr<StateUpload> StoreState(
+    Orca::Net::YouGameRoom& room, Candidate& candidate, const std::string& vote,
+    const std::function<std::vector<u8>()>& pack)
+{
+  using Orca::Net::JoinReason;
+  const int frame = candidate.frame;
+  auto state = std::make_shared<Orca::Net::KeyframeInfo>();
+  const auto decide = [&](JoinReason reason) {
+    StateDecision(reason, frame, state->size, candidate.start);
+  };
+  const auto agreed = [&] { return room.AgreedState(frame, candidate.attempt) == vote; };
+  // Only encrypted bytes may race the votes. Never offer the key without
+  // agreement, and retain the original two-second wait for missing votes.
+  const auto vote_end = candidate.start + std::chrono::seconds(2);
+  Orca::Net::StateTransfer budget(candidate.start, candidate.limit, [&] {
+    return !candidate.cancel && room.StateAttempt(frame) == candidate.attempt &&
+           (Clock::now() < vote_end || agreed());
+  });
+  if (budget.Stop())
+  {
+    decide(JoinReason::Expired);
+    return {};
+  }
+  // Charge preparation to the same absolute deadline and cancellation as the PUT.
+  auto bytes = pack();
+  if (budget.Stop())
+  {
+    decide(JoinReason::Expired);
+    return {};
+  }
+  if (bytes.empty() || !Orca::Net::EncryptKeyframe(frame, &bytes, &state->key))
+  {
+    decide(JoinReason::Format);
+    return {};
+  }
+  state->frame = frame;
+  state->attempt = candidate.attempt;
+  state->size = bytes.size();
+  state->hash = Orca::Net::KeyframeHash(bytes);
+  state->id = Orca::Net::StateId(frame, state->hash);
+  std::string error;
+  const auto start = Clock::now();
+  if (budget.Stop())
+    return {};
+  // Move the sole store reference too. A discarded capture on the CPU must
+  // never become the last owner of a store draining asynchronous DELETEs.
+  auto upload = std::make_unique<StateUpload>(std::move(candidate.store), state);
+  budget.Track(candidate.progress, Orca::Net::StateTransfer::Direction::Put, state->size,
+               candidate.latest_get);
+  const bool put = upload->store->Put(*state, bytes, &error);
+  if (!put && upload->store->StateSupport() != Orca::Net::StateStoreSupport::Available)
+    upload->info.reset();  // No upload was admitted. Avoid a DELETE on an unsupported store.
+  LogStateTransfer("PUT", *state, start, candidate.limit, put);
+  while (put && !budget.Stop() && !agreed())
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  if (!put || budget.Stop() || !agreed())
+  {
+    decide(!agreed() ? JoinReason::Agreement :
+           budget.Stop() ? JoinReason::Expired : JoinReason::Upload);
+    return {};
+  }
+  decide(JoinReason::Prepared);
+  return upload;
+}
+
+// Bind both the early GET and any later renewal to this room, even across a leave.
+std::shared_ptr<Orca::Net::KeyframeStore> MakeStateStore(
+    const std::shared_ptr<Orca::Net::YouGameRoom>& room, const Orca::Net::KeyframeStore& store,
+    std::shared_ptr<Orca::Net::RoomStateProbe::Attempt> probe = {})
+{
+  auto state = Orca::Net::MakeKeyframeStore(
+      [room, probe](bool fresh, std::string* ticket, std::string* url, std::string* error) {
+        return room->FreshTicket(fresh, ticket, url, error, probe ? &probe->generation : nullptr);
+      });
+  state->ShareStateSupport(store);
+  return state;
+}
+
+// Pin only after confirmation. The CPU keeps recording the next interval while
+// the worker releases the COW dependency, votes and packs. At most one worker.
+void PinState(Match& match, const std::shared_ptr<Orca::Net::YouGameRoom>& room)
+{
+  using Orca::Net::JoinReason;
+  const auto start = Clock::now();
+  const int frame = match.state_frame;
+  MachineImage image;
+  const auto id = match.port->BeginExport(frame, &image);
+  const auto hash = match.session->LocalChecksums().at(frame);
+  const auto mask = VoterMask(*match.session, frame);
+  if (!id || !match.state_worker || !match.previous_candidate.expired() ||
+      room->StateAttempt(frame) != match.attempt)
+  {
+    StateDecision(JoinReason::Pin, frame, 0, start);
+    match.state_frame = -1;
+    return;
+  }
+  if (!Orca::Net::SameOrigin(image, *match.origin))
+  {
+    StateDecision(JoinReason::Filesystem, frame, 0, start);
+    match.state_frame = -1;
+    return;
+  }
+  if (!Orca::Net::PinAllowed(MsSince(start), image.pin->state_size))
+  {
+    StateDecision(JoinReason::Pin, frame, 0, start);
+    match.state_frame = -1;
+    return;
+  }
+  image.nand = match.origin->nand;
+  auto capture = std::make_unique<Capture>();
+  auto candidate = capture->work;
+  candidate->start = start;
+  candidate->frame = frame;
+  candidate->attempt = match.attempt;
+  candidate->store = MakeStateStore(room, *match.store);
+  using Transfer = Orca::Net::StateTransfer;
+  const int history = frame - match.replay.first_frame;
+  candidate->limit = Transfer::Limit(history, Transfer::Direction::Put);
+  candidate->latest_get = Transfer::LatestGet(start, history);
+  match.candidate = std::move(capture);
+  match.previous_candidate = candidate;
+  match.state_worker->EmplaceItem([candidate, weak = std::weak_ptr(room), id, hash, mask,
+                                    origin = match.origin_work, image = std::move(image)]() mutable {
+    try
+    {
+      if (!candidate->cancel && Cow::CopyRam(id, &image.mem1, &image.mem2) && image.Materialize())
+      {
+        const auto vote = StateVote(image.mem1, image.mem2, hash, image.nand);
+        if (auto target = weak.lock(); target && !vote.empty() &&
+            target->StateAttempt(candidate->frame) == candidate->attempt)
+        {
+          target->VoteState(candidate->frame, candidate->attempt,
+                            fmt::format("{}{:x}", vote, mask));
+          candidate->upload = StoreState(*target, *candidate, vote, [&] {
+            const auto* base = origin && origin->ready ? &*origin->base : nullptr;
+            if (base && !target->CanDeltaState(candidate->frame, candidate->attempt, base->Digest()))
+              base = nullptr;
+            auto bytes = Orca::Net::PackJoinState(image, base);
+            image = {};
+            return bytes;
+          });
+        }
+      }
+    }
+    catch (const std::exception&)
+    {
+      // Any failure leaves the independent replay intact.
+    }
+    candidate->ready = true;
+  });
+}
+
 // Captures the state at the start of `frame` and stores it on a thread. Only from the boundary
 // hook, with every earlier frame final.
 void StartKeyframe(Core::System& system, Match& match, int frame,
@@ -799,10 +1297,12 @@ void StartKeyframe(Core::System& system, Match& match, int frame,
   const auto capture_start = Clock::now();
   auto job = std::make_unique<KeyframeJob>();
   job->frame = frame;
+  job->capture = std::move(match.candidate);
   // The replay holds this game's frames from its origin (or its last fresh start) on.
   const Orca::Net::ReplayFrame* boundary = match.replay.At(frame);
   if (!boundary || static_cast<size_t>(frame) > Orca::Net::MAX_REPLAY_FRAMES)
   {
+    job->capture.reset();
     job->error = "restart the game to accept more players";
     job->refusal = "replay_limit";
     job->done = true;
@@ -816,10 +1316,15 @@ void StartKeyframe(Core::System& system, Match& match, int frame,
   replay.target_hash = final_hash ? *final_hash :
       RamChecksum({memory.GetRAM(), memory.GetRamSize()},
                   {memory.GetEXRAM(), memory.GetEXRAM() ? memory.GetExRamSize() : 0});
+  auto candidate = job->capture ? job->capture->work : nullptr;
+  auto room = candidate ? Orca::Online::CheckpointRoom() : nullptr;
+  if (!room || !candidate || frame != candidate->frame + 60 ||
+      room->StateAttempt(candidate->frame) != candidate->attempt)
+    job->capture.reset();
   job->capture_ms = MsSince(capture_start);
   KeyframeJob* const raw = job.get();
   Orca::Net::KeyframeStore* const store = match.store.get();
-  raw->thread = std::thread([raw, store, captured_replay = std::move(replay)] {
+  raw->thread = std::thread([raw, store, captured_replay = std::move(replay)]() mutable {
     try
     {
       const auto pack_start = Clock::now();
@@ -860,6 +1365,8 @@ void StartKeyframe(Core::System& system, Match& match, int frame,
     {
       raw->error = "couldn't prepare the game's replay";
     }
+    // Always send K+60 as soon as the replay is ready. The host can add
+    // the companion to this same offer while the guest is rebuilding.
     raw->done = true;
   });
   match.job = std::move(job);
@@ -970,7 +1477,7 @@ void StepUnseen(Match& match)
     ShowFresh(match, "its unseen frames ran out");
 }
 
-void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
+void RunSolo(Match& match, const std::function<Pad(int)>& local_pad, bool local_versus = false)
 {
   // The local pad is read every frame, even when the frame doesn't use it, so the app's stream and
   // the input stats see each frame.
@@ -982,6 +1489,11 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
     queue.pop_front();
     return pad;
   };
+  // From the capture boundary on, a joiner infers room ports from the solo log. Unplug
+  // SI-only P2 on the host too, both while packing and while an offer can use that keyframe.
+  const Orca::UX::VersusPadScope versus(
+      local_versus && match.local_seat == 0 && match.co_seats.empty() && !match.fresh &&
+      !match.doubles && (!match.job || match.job->abandoned) && !match.keyframe);
   Pad pad = sample(match.local_seat);
   const bool mask_start = match.doubles && !match.waiting.empty() &&
                           Orca::UX::Game().Read().OnTheMenus();
@@ -1006,6 +1518,8 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
   {
     pads.fill(Orca::Net::UNPLUGGED_PAD);
     pads[match.local_seat] = FreshPad(match, pad, frame);
+    if (const auto second = versus.Second(match.versus_combo))
+      pads[1] = Orca::Net::EncodePad(*second);
     for (const int seat : match.co_seats)
     {
       Pad co_pad = sample(seat);
@@ -1101,6 +1615,10 @@ void DeleteStored(Match& match, const Orca::Net::KeyframeInfo& info)
 {
   if (info.shared && match.joining)
     return;
+  if (info.checkpoint && match.stored_state && match.stored_state->info == info.checkpoint)
+    match.stored_state.reset();
+  else if (match.store && match.joining && info.checkpoint)
+    match.store->Delete(info.checkpoint->id);
   if (match.store && info.inline_blob.empty())
     match.store->Delete(info.id);
 }
@@ -1126,7 +1644,10 @@ void EndFresh(Match& match, const char* why)
 // Drops drop-in work for the room being left; the next room gets a new store.
 void ResetDropIn(Match& match)
 {
+  match.join_text.Reset();
   match.opponent_no_show = false;
+  Orca::Status::EndJoinProgress();
+  match.progress = {};
   match.replaying.reset();
   match.before_join.reset();
   // A fresh start due, armed or holding for this room is over with it.
@@ -1141,8 +1662,13 @@ void ResetDropIn(Match& match)
     match.store->Cancel();
   match.waiting.clear();
   match.menu_waiting.clear();
-  match.batch.Clear();
   match.doubles = false;
+  match.state_frame = match.voted_frame = -1;
+  match.probe.Cancel();
+  match.publishing.reset();
+  match.candidate.reset();
+  match.attempt.clear();
+  match.stored_state.reset();
   match.doubles_seats.clear();
   for (const auto& shared : match.shared_keyframes)
     DeleteStored(match, shared);
@@ -1151,6 +1677,8 @@ void ResetDropIn(Match& match)
   match.plugging.clear();
   match.keyframe_wanted = false;
   match.header_waited = 0;
+  if (match.job)
+    match.job->Abandon();
   // Wind down the job, the download and the old store (a delete can retry for seconds) on a
   // detached thread; job and download first, since they use the store.
   std::thread([job = std::move(match.job), download = std::move(match.download),
@@ -1528,6 +2056,7 @@ void KeepRoomOpen(Match& match, Clock::time_point now = Clock::now())
 void BecomeSolo(Match& match, const char* why, const char* state, bool own_boot = false,
                 bool keep_room = false)
 {
+  match.join_text.Stop();
   Orca::Events::NoteResync();
   if (match.session)
   {
@@ -1647,8 +2176,35 @@ void RetireReassignedCoSeats(Match& match, Orca::Net::YouGameRoom* test_room = n
   }
 }
 
+void ResetHostKeyframe(Match& match)
+{
+  match.state_frame = -1;
+  match.candidate.reset();
+  match.attempt.clear();
+  match.keyframe.reset();
+  match.recovery_keyframe_from = -1;
+}
+
+bool RemoveWaitingSeat(Match& match, int seat)
+{
+  const bool removed = (match.waiting.erase(seat) + match.menu_waiting.erase(seat)) > 0;
+  if (removed && match.waiting.empty() && match.menu_waiting.empty())
+  {
+    // Nobody took this keyframe. Local P2 can play again immediately, so even a late
+    // completion must never be offered to the next friend.
+    if (match.keyframe)
+      DeleteStored(match, *match.keyframe);
+    ResetHostKeyframe(match);
+    match.keyframe_wanted = false;
+    if (match.job)
+      match.job->Abandon();
+  }
+  return removed;
+}
+
 void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test_room = nullptr,
-                std::optional<bool> test_menus = std::nullopt)
+                std::optional<bool> test_menus = std::nullopt,
+                const Orca::Net::PeerEvent* test_event = nullptr)
 {
   ++match.host_boundaries;
   match.doubles = test_room ? test_room->Doubles() : Orca::Online::RoomDoubles();
@@ -1663,6 +2219,16 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     }
   }
   const bool in_room = test_room ? test_room->Connected() : Orca::Online::InRoom();
+  if (in_room && !match.session && !CanonicalBoot(match) && !InTail(match))
+  {
+    // The host and its local controllers can already be playing before the first peer joins.
+    std::array<Orca::Net::SeatPlan, Orca::Net::MAX_SEATS> local{};
+    local[match.local_seat].plug_from = 0;
+    for (int seat : match.co_seats)
+      local[seat].plug_from = 0;
+    match.plug_reports.Update(test_room ? test_room : Orca::Online::CheckpointRoom().get(),
+                              local, match.running + 1);
+  }
   const bool in_queue_room = test_room ? QueueMode(test_room->PlayQueue()) != Orca::Engine::Mode::None :
                                          InQueueRoom();
   // A keyframe waits for the room's header in a queue room, and in a cup match's (its rules).
@@ -1672,15 +2238,85 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   // start: before it, "private" is also the default for a queue room still connecting.
   if (match.fresh_queue_armed && in_room && !in_queue_room)
     match.fresh_queue_armed = false;
-  const bool on_menus = test_menus.value_or(Orca::UX::Game().Read().OnTheMenus());
+  const auto checkpoint_room = !test_room && match.doubles && match.session && !match.seated.empty() ?
+                                   Orca::Online::CheckpointRoom() : nullptr;
+  if (match.publishing)
+  {
+    // Publishing outlives ResetHostKeyframe after dispatch. A heartbeat
+    // from a guest rebuilding the replay does not close this opportunity.
+    auto& work = *match.publishing->work;
+    const auto now = Clock::now();
+    if (!checkpoint_room || checkpoint_room->StateAttempt(work.frame) != work.attempt ||
+        now >= work.start + work.limit || (!work.ready && work.progress.Stalled(now)))
+      match.publishing.reset();
+    else if (work.ready)
+    {
+      if (work.upload && !checkpoint_room->AgreedState(work.frame, work.attempt).empty())
+      {
+        match.stored_state = std::move(work.upload);
+        const auto& id = match.publishing->replay_id;
+        if (match.keyframe && match.keyframe->id == id)
+          match.keyframe->checkpoint = match.stored_state->info;
+        checkpoint_room->OfferCheckpoint(id, match.stored_state->info);
+      }
+      match.publishing.reset();
+    }
+  }
+  if (match.stored_state && (!checkpoint_room ||
+      checkpoint_room->AgreedState(match.stored_state->info->frame,
+                                   match.stored_state->info->attempt).empty()))
+  {
+    match.stored_state.reset();
+    if (match.keyframe)
+      match.keyframe->checkpoint.reset();
+    for (auto& shared : match.shared_keyframes)
+      shared.checkpoint.reset();
+  }
+  const auto join = checkpoint_room && system.GetFifo().DualCoreNG() ?
+                        checkpoint_room->GetJoinEligibility() : Orca::Net::JoinEligibility{};
+  const bool can_checkpoint = join.share_state && match.plugging.empty();
+  const auto& ticket = join.probe;
+  if (!ticket.generation)
+    match.probe.Cancel();
+  // Warm the room before a third machine arrives. A transient failure
+  // stays off the join's critical path.
+  if (ticket.generation && match.plugging.empty() && match.store && match.state_worker &&
+      !match.candidate && !match.job && match.state_frame < 0 &&
+      match.probe.Due(ticket, match.store->StateSupport(), Clock::now()))
+  {
+    auto probe = match.probe.Start(ticket);
+    auto store = MakeStateStore(checkpoint_room, *match.store, probe);
+    probe->store = store;
+    match.state_worker->EmplaceItem([probe, store = std::move(store)] {
+      try
+      {
+        store->ProbeStateSupport();
+      }
+      catch (const std::exception&)
+      {
+        // The ordinary replay remains available.
+      }
+      probe->done = true;
+    });
+  }
+  // Keep the seated Versus replay path open independently of checkpoint permission.
+  const bool on_menus = test_menus.value_or(Orca::UX::Game().Read().OnTheMenus()) ||
+                        (join.mid_fight_replay && match.plugging.empty() &&
+                         Orca::UX::Game().Read().FightInProgress());
   if (on_menus)
   {
     match.waiting.merge(match.menu_waiting);
     match.menu_waiting.clear();
   }
   bool arrived = false;
-  for (const Orca::Net::PeerEvent& event :
-       (test_room ? test_room->TakePeerEvents() : Orca::Online::TakePeerEvents()))
+  // Friends still on the way, read before this boundary's arrivals are taken: the room lowers the
+  // count before it hands over a friend's arrival, so one can't slip between the two (a stale-high
+  // count only gathers one boundary longer).
+  const int coming = test_room ? test_room->JoinersOnTheWay() : Orca::Online::JoinersOnTheWay();
+  const auto events = test_event ? std::vector{*test_event} :
+                      test_room  ? test_room->TakePeerEvents() :
+                                   Orca::Online::TakePeerEvents();
+  for (const Orca::Net::PeerEvent& event : events)
   {
     if (event.kind == Orca::Net::PeerEvent::Kind::Arrived)
     {
@@ -1744,8 +2380,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     }
     else if (event.kind == Orca::Net::PeerEvent::Kind::CoSeatLeft)
     {
-      match.waiting.erase(event.seat);
-      match.menu_waiting.erase(event.seat);
+      RemoveWaitingSeat(match, event.seat);
       match.plugging.erase(event.seat);
       match.seated.erase(event.seat);
       match.doubles_seats.erase(event.seat);
@@ -1754,7 +2389,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     }
     else if (event.kind == Orca::Net::PeerEvent::Kind::Left)
     {
-      const bool was_waiting = (match.waiting.erase(event.seat) + match.menu_waiting.erase(event.seat)) > 0;
+      const bool was_waiting = RemoveWaitingSeat(match, event.seat);
       match.plugging.erase(event.seat);
       match.doubles_seats.erase(event.seat);
       // Taken in (even if already unplugged and the host went solo): the app still hears it.
@@ -1847,7 +2482,12 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     std::unique_ptr<KeyframeJob> job = std::move(match.job);
     if (job->thread.joinable())
       job->thread.join();
-    if (!job->ok && !job->refusal.empty())
+    if (job->abandoned)
+    {
+      if (job->ok)
+        DeleteStored(match, job->info);
+    }
+    else if (!job->ok && !job->refusal.empty())
     {
       // Refused for good (say, a signed-out ticket): another keyframe gets the same answer, so
       // whoever waits hears it now instead of after its join times out.
@@ -1882,6 +2522,11 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
       // An earlier keyframe nobody took (say, an invite not accepted yet) is replaced.
       if (match.keyframe)
         DeleteStored(match, *match.keyframe);
+      if (job->capture)
+      {
+        job->capture->replay_id = job->info.id;
+        match.publishing = std::move(job->capture);
+      }
       match.keyframe = job->info;
       match.keyframe_generation = job->generation;
       if (!match.session && job->frame >= match.log_base &&
@@ -1900,10 +2545,59 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   const bool recovering = !match.waiting.empty() && std::ranges::all_of(match.waiting, [](const auto& entry) {
     return entry.second.recovering;
   });
-  const bool batch_ready = !match.doubles || match.batch.Ready(
-      on_menus, static_cast<int>(match.waiting.size()),
-      static_cast<int>(match.plugging.size()), recovering, Clock::now(),
-      1 + static_cast<int>(match.co_seats.size()));
+  bool batch_ready = true;
+  if (match.doubles && !match.waiting.empty())
+  {
+    std::set<int> others(match.seated.begin(), match.seated.end());
+    auto since = match.waiting.begin()->second.arrived_at;
+    for (const auto& [seat, arrival] : match.waiting)
+    {
+      others.insert(seat);
+      since = std::min(since, arrival.arrived_at);
+    }
+    batch_ready = FriendsBatchReady({.on_menus = on_menus,
+                                     .waiting = static_cast<int>(match.waiting.size()),
+                                     .plugging = static_cast<int>(match.plugging.size()),
+                                     .recovering = recovering,
+                                     .now = Clock::now(),
+                                     .since = since,
+                                     .local_seats = 1 + static_cast<int>(match.co_seats.size()),
+                                     .others = static_cast<int>(others.size()),
+                                     .coming = coming});
+  }
+  // Announce a future regular checksum while gathering. Session always saves these
+  // frames, including on a resimulation. Only the final version can enter LocalChecksums.
+  // A new arrival during gathering can change the roster and invalidate the
+  // pending ballot. Issue a new K before exporting anything for that batch.
+  if (match.state_frame >= 0 && !match.job && !match.keyframe &&
+      (!can_checkpoint || checkpoint_room->StateAttempt(match.state_frame) != match.attempt ||
+       Clock::now() >= match.state_deadline))
+  {
+    StateDecision(Orca::Net::JoinReason::Expired, match.state_frame, 0,
+                  match.state_deadline - std::chrono::seconds(3));
+    match.state_frame = -1;
+    match.candidate.reset();
+  }
+  const bool store_ready = can_checkpoint && match.store && !match.waiting.empty() &&
+                           match.probe.Available(ticket, match.store->StateSupport());
+  if (store_ready && (arrived || match.attempt.empty()) && on_menus && match.state_frame < 0 &&
+      match.keyframe_wanted && !match.job && !match.keyframe &&
+      !Orca::UX::Game().Read().DropInHeld() && match.recovery_keyframe_from < 0 &&
+      std::ranges::none_of(match.waiting, [](const auto& a) { return a.second.recovering; }))
+  {
+    const int interval = Orca::Net::Config{}.checksum_every;
+    const int target = ((match.running + 18 + interval - 1) / interval) * interval;
+    using Transfer = Orca::Net::StateTransfer;
+    if (Transfer::Limit(target - match.replay.first_frame, Transfer::Direction::Put) >
+            Transfer::Duration::zero() && checkpoint_room->RequestState(target))
+    {
+      match.AdvertiseOrigin(checkpoint_room);
+      match.state_frame = target;
+      match.attempt = checkpoint_room->StateAttempt(target);
+      match.state_deadline = Clock::now() + std::chrono::seconds(3);
+      match.port->RequestPortableSave(target);
+    }
+  }
   if (match.waiting.empty())
     match.fight_let_in = false;
   const bool let_in = Orca::Online::TakeLetIn();
@@ -1928,21 +2622,37 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   });
   const bool was_fight_holding = match.fight_holding;
   match.fight_holding = FightJoinHeld(fight);
+  const bool single_player = Orca::UX::Game().Read().DropInHeld();
   const bool hold = !match.waiting.empty() &&
-      (Orca::UX::Game().Read().DropInHeld() || !batch_ready || match.fight_holding);
-  const bool notice_hold = hold || !match.menu_waiting.empty();
-  if (notice_hold != match.holding ||
-      (notice_hold && was_fight_holding != match.fight_holding))
+      (single_player || !batch_ready || match.fight_holding);
+  const JoinHold reason = HostJoinHold({.waiting = !match.waiting.empty(),
+                                        .menu_waiting = !match.menu_waiting.empty(),
+                                        .on_menus = on_menus,
+                                        .single_player = single_player,
+                                        .fight_holding = match.fight_holding,
+                                        .batch_ready = batch_ready});
+  const bool notice_hold = reason != JoinHold::None;
+  if (reason != match.hold_reason || (notice_hold && was_fight_holding != match.fight_holding))
   {
     match.holding = notice_hold;
+    match.hold_reason = reason;
+    // Joiners hear "fight" for any match (older ones word everything else as single-player).
+    const bool for_match = reason == JoinHold::Match;
+    const bool gathering = reason == JoinHold::Gathering;
     if (test_room)
-      test_room->HoldJoins(notice_hold, match.fight_holding);
+      test_room->HoldJoins(notice_hold, for_match, gathering);
     else
-      Orca::Online::HoldJoins(notice_hold, match.fight_holding);
-    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: {} at frame {}",
-                   match.fight_holding ? "the join waits for this match to end" :
-                   notice_hold ? "the join waits for the menus or its batch" : "the join goes on",
-                   match.running + 1);
+      Orca::Online::HoldJoins(notice_hold, for_match, gathering);
+    const char* line = "the join goes on";
+    if (match.fight_holding)
+      line = "the join waits for this match to end";
+    else if (reason == JoinHold::Match)
+      line = "the join waits for the menus";
+    else if (reason == JoinHold::SinglePlayer)
+      line = "the join waits for the single-player mode to end";
+    else if (gathering)
+      line = "the join waits for its batch";
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: {} at frame {}", line, match.running + 1);
     if (match.fight_holding)
     {
       const std::string& name = match.waiting.begin()->second.name;
@@ -1953,6 +2663,33 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
       Orca::Status::State("friend-holding");
     else if (!match.waiting.empty())
       Orca::Status::State("friend-joining");
+  }
+  if (match.state_frame >= 0 && !match.job && !match.keyframe && match.session &&
+      match.session->LocalChecksums().contains(match.state_frame) && match.store &&
+      !match.waiting.empty() && match.keyframe_wanted && can_checkpoint && !single_player &&
+      !match.fresh && OriginReady(match) && match.state_frame >= FirstKeyframeFrame())
+  {
+    if (!match.candidate)
+      PinState(match, checkpoint_room);
+    // If the rate sample already lost, don't wait for another checksum just
+    // to send a replay. The ordinary capture below can use the latest one.
+    if (match.candidate && match.candidate->work->ready && !match.candidate->work->upload)
+    {
+      match.candidate.reset();
+      match.state_frame = -1;
+    }
+    // Bundle a complete verified tail in the ordinary replay. We do not hand
+    // control to Session (or allow a plug) until K+60 also matches locally.
+    if (match.candidate)
+    {
+      const int target = match.candidate->work->frame + 60;
+      if (match.session->LocalChecksums().contains(target))
+      {
+        match.keyframe_wanted = false;
+        StartKeyframe(system, match, target, match.session->LocalChecksums().at(target));
+        match.job->generation = Orca::UX::Game().Header().WantedGeneration();
+      }
+    }
   }
   if (hold || (match.waiting.empty() && !match.menu_waiting.empty()))
     return;
@@ -2054,6 +2791,10 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
       std::max(match.replay.first_frame + 1, match.recovery_keyframe_from));
   if (match.keyframe_wanted && !match.job && match.store && header_ready)
   {
+    if (match.state_frame >= 0 && can_checkpoint && !match.keyframe &&
+        Clock::now() < match.state_deadline &&
+        (match.candidate || !match.session->LocalChecksums().contains(match.state_frame)))
+      return;
     if (fresh)
       match.keyframe_wanted = false;
     // Not while a fresh start runs (its tail, the queue host's hold, its own pick being put back):
@@ -2221,11 +2962,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   }
   // A joiner deletes the keyframe it loaded, so the next arrival gets a fresh one.
   if (match.waiting.empty())
-  {
-    match.keyframe.reset();
-    match.recovery_keyframe_from = -1;
-    match.batch.Clear();
-  }
+    ResetHostKeyframe(match);
 }
 
 // ---- A joining player ----
@@ -2254,12 +2991,112 @@ void EndQueueForJoin(Match& match)
   Orca::Status::Menu("cancel");
 }
 
+void EnsureStateWorker(Match& match)
+{
+  if (!match.state_worker)
+  {
+    try
+    {
+      match.state_worker = std::make_unique<Match::StateWorker>(
+          "Join State", [](std::function<void()> task) { task(); });
+    }
+    catch (const std::system_error&)
+    {
+      // The ordinary replay remains available if a worker cannot be created.
+    }
+  }
+}
+
+void DownloadState(StateDownload& download, const Orca::Net::KeyframeInfo& state,
+                   Orca::Net::YouGameRoom& room, Orca::Net::KeyframeStore& store,
+                   const std::string& vote, const Orca::Net::JoinStateOrigin* origin)
+{
+  using Orca::Net::JoinReason;
+  const int frame = state.frame;
+  download.state_start = Clock::now();
+  const auto decide = [&](JoinReason reason) {
+    StateDecision(reason, frame, state.size, download.state_start);
+  };
+  using Transfer = Orca::Net::StateTransfer;
+  const auto limit = std::chrono::duration_cast<Transfer::Duration>(download.deadline -
+                                                                    download.state_start);
+  Transfer budget(download.state_start, limit, [&] {
+    return !download.cancel && room.AgreedState(frame, state.attempt) == vote;
+  });
+  std::string error;
+  if (budget.Stop())
+    return decide(JoinReason::Expired);
+  budget.Track(download.progress, Transfer::Direction::Get, state.size);
+  auto bytes = store.Get(state, [](u64 done, u64) { return Transfer::Advance(done); }, &error);
+  LogStateTransfer("GET", state, download.state_start, limit, bytes.has_value());
+  if (budget.Stop())
+    return decide(JoinReason::Expired);
+  if (!bytes || bytes->size() != state.size || Orca::Net::KeyframeHash(*bytes) != state.hash ||
+      !Orca::Net::DecryptKeyframe(frame, state.key, &*bytes))
+    return decide(JoinReason::Download);
+  if (origin && !room.CanDeltaState(frame, state.attempt, origin->Digest()))
+    origin = nullptr;
+  auto image = Orca::Net::UnpackJoinState(*bytes, origin);
+  if (!image)
+    return decide(JoinReason::Format);
+  download.verified = RamChecksum(image->mem1, image->mem2);
+  if (StateVote(image->mem1, image->mem2, download.verified, image->nand) != vote)
+    return decide(JoinReason::Agreement);
+  if (budget.Stop())
+    return decide(JoinReason::Expired);
+  download.agreed = vote;
+  download.image = std::move(image);
+}
+
+void StartStateDownload(Match& match, Download& download,
+                        std::shared_ptr<Orca::Net::YouGameRoom> room)
+{
+  const auto& info = download.info;
+  const auto store = match.store;
+  const auto& state = info.checkpoint;
+  const int origin = std::max(0, match.origin_frame);
+  if (room && state->frame > origin && state->frame + 60 == info.frame &&
+      state->size <= Orca::Net::MAX_STATE_WIRE)
+  {
+    using Transfer = Orca::Net::StateTransfer;
+    Clock::time_point ballot;
+    const auto vote = room->AgreedState(state->frame, state->attempt, &ballot);
+    const auto now = Clock::now();
+    const auto limit = Transfer::Limit(state->frame - origin, Transfer::Direction::Get);
+    const auto deadline = std::min({match.offered_time + limit, ballot + Transfer::MAX_TOTAL,
+                                    match.boot_time + JOIN_LIMIT - PUBLISH_REPLAY});
+    if (!vote.empty() && now < deadline)
+    {
+      EnsureStateWorker(match);
+      if (match.state_worker)
+      {
+        auto pending = std::make_shared<StateDownload>();
+        pending->deadline = deadline;
+        match.state_worker->EmplaceItem([pending, state, room, store, vote, origin = match.origin_work] {
+          try
+          {
+            DownloadState(*pending, *state, *room, *store, vote,
+                          origin && origin->ready ? &*origin->base : nullptr);
+          }
+          catch (const std::exception&)
+          {
+            pending->image.reset();
+          }
+          pending->done = true;
+        });
+        download.optional = std::move(pending);
+      }
+    }
+  }
+}
+
 void StartDownload(Match& match, const Orca::Net::KeyframeInfo& info)
 {
+  match.replay_heartbeat = {};
   auto download = std::make_unique<Download>();
   download->info = info;
   Download* const raw = download.get();
-  Orca::Net::KeyframeStore* const store = match.store.get();
+  const auto store = match.store;
   raw->thread = std::thread([raw, store] {
     try
     {
@@ -2288,14 +3125,17 @@ void StartDownload(Match& match, const Orca::Net::KeyframeInfo& info)
       {
         raw->error = error;
         raw->refusal = Orca::Net::LastRefusal();
-        raw->done = true;
-        return;
       }
-      // Downloaded or inline, the same checks: size, hash, decryption, unpacking.
-      const auto unpack_start = Clock::now();
-      raw->ok = Orca::Net::OpenKeyframe(raw->info, std::move(*blob), &raw->frame, &raw->replay,
-                                        &raw->error);
-      raw->unpack_ms = MsSince(unpack_start);
+      else
+      {
+        // Downloaded or inline, the same checks: size, hash, decryption, unpacking.
+        const auto unpack_start = Clock::now();
+        raw->ok = Orca::Net::OpenKeyframe(raw->info, std::move(*blob), &raw->frame, &raw->replay,
+                                          &raw->error);
+        raw->unpack_ms = MsSince(unpack_start);
+        // Subscribe off the CPU thread. A launch join may still be booting when unpack finishes.
+        raw->multi_peer = Orca::Online::WatchRoomMultiPeerDoubles();
+      }
     }
     catch (const std::exception&)
     {
@@ -2305,6 +3145,23 @@ void StartDownload(Match& match, const Orca::Net::KeyframeInfo& info)
     raw->done = true;
   });
   match.download = std::move(download);
+}
+
+// Keep the unjoined seat alive without acknowledging live values or any new history.
+// Receive drains both direct and relay game traffic, leaving room events alone.
+void PumpReplayInbox(Match& match, int frame)
+{
+  const auto now = Clock::now();
+  if (now - match.replay_heartbeat < std::chrono::seconds(1))
+    return;
+  const bool doubles = Orca::Online::RoomDoubles();
+  if (!doubles && match.download)
+    return;  // Legacy pairs keep their replay-only heartbeat and queued history.
+  if (auto* transport = Orca::Online::Transport())
+  {
+    transport->ReplayHeartbeat(Orca::Online::Seat(), frame, doubles);
+    match.replay_heartbeat = now;
+  }
 }
 
 enum class JoinPump
@@ -2317,6 +3174,7 @@ enum class JoinPump
 // Polls the room for a joiner (host arrival, keyframe offer, download progress) without blocking.
 JoinPump PumpJoin(Match& match, std::string* last_status)
 {
+  match.AdvertiseOrigin(Orca::Online::CheckpointRoom());
   {
     for (const Orca::Net::PeerEvent& event : Orca::Online::TakePeerEvents())
     {
@@ -2333,7 +3191,8 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
         match.host_here = true;
         match.host_seat = event.seat;
         match.host_name = event.name.empty() ? "your friend" : event.name;
-        ShowJoinMessage(fmt::format("Joining {}'s game...", match.host_name),
+        match.host_named = !event.name.empty();
+        ShowJoinMessage(JoiningText(match.host_name),
                         static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
       }
       else if (event.kind == Orca::Net::PeerEvent::Kind::Left && event.host)
@@ -2357,27 +3216,36 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
       {
         // Single-player and solo-fight holds share the unlimited wait and deadline restart.
         const bool fight = event.reason == "fight";
+        const bool gathering = event.reason == "batch";
         if (event.holding != match.host_holding ||
-            (event.holding && fight != match.host_hold_fight))
+            (event.holding && (fight != match.host_hold_fight ||
+                               gathering != match.host_hold_gathering)))
         {
+          const bool was_gathering = match.host_holding && match.host_hold_gathering;
           match.host_holding = event.holding;
           match.host_hold_fight = fight;
+          match.host_hold_gathering = gathering;
           match.host_hold_message.Reset();
-          NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the host {}",
-                         event.holding ? (fight ? "is playing a match: the join waits" :
-                                                 "is in a single-player mode: the join waits") :
-                                         "is back in the menus: the join goes on");
-          if (event.holding)
+          const char* line = "is in a single-player mode: the join waits";
+          if (!event.holding)
+            line = was_gathering ? "has gathered its friends: the join goes on" :
+                                   "is back in the menus: the join goes on";
+          else if (fight)
+            line = "is playing a match: the join waits";
+          else if (gathering)
+            line = "is gathering friends who join together: the join waits";
+          NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the host {}", line);
+          // Gathering (a moment at the menus, or while another friend's join plugs in) keeps the
+          // player on "Joining ...", also when a single-player or match hold turns into it.
+          if (event.holding && !gathering)
           {
             Orca::Status::State("friend-waiting");
           }
           else
           {
-            Orca::Status::State("joining 0");
             match.last_percent = std::max(match.last_percent, 0);
-            ShowJoinMessage(fmt::format("Joining {}'s game...", match.host_name.empty() ?
-                                                                    "your friend" :
-                                                                    match.host_name),
+            Orca::Status::State(fmt::format("joining {}", match.last_percent));
+            ShowJoinMessage(JoiningText(match.host_named ? match.host_name : ""),
                             static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
           }
         }
@@ -2423,12 +3291,14 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     }
     if (match.download)
     {
+      PumpReplayInbox(match, match.download->info.frame);
       // Downloading is the first half of joining; catching up is the second.
-      const int percent = match.download->percent / 2;
+      const int percent = match.download->percent.load() / 2;
       if (percent > match.last_percent)
       {
         match.last_percent = percent;
         Orca::Status::State(fmt::format("joining {}", percent));
+        ShowJoinPercent(match, percent);
       }
       if (match.download->done)
         return JoinPump::Ready;
@@ -2437,10 +3307,12 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     if (match.host_holding)
     {
       match.boot_time = Clock::now();
-      if (match.host_hold_message.Due(match.boot_time, JOIN_LIMIT))
+      if (!match.host_hold_gathering && match.host_hold_message.Due(match.boot_time, JOIN_LIMIT))
         ShowJoinMessage(
             fmt::format("{} is playing {}: you'll join when they're back in the menus",
-                        match.host_name.empty() ? "Your friend" : match.host_name,
+                        match.host_named && !ShownHostName(match.host_name).empty() ?
+                            ShownHostName(match.host_name) :
+                            "Your friend",
                         match.host_hold_fight ? "a match" : "a single-player mode"),
             static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
     }
@@ -2457,6 +3329,7 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
 // A failed automatic reopen or a join with "caps join" plays on solo; other failed joins stop.
 void FailJoin(Core::System& system, Match& match)
 {
+  match.join_text.Stop();
   const std::string sentence =
       match.join_error.empty() ? std::string("Couldn't join your friend's game") : match.join_error;
   // An empty code: the room ended and gives its own reason.
@@ -2490,8 +3363,8 @@ enum class Load
   Broken,
 };
 
-// Puts this machine's own image and NAND back as `frame`, on a new ring (the old snapshots belong
-// to the game being replaced). Only ever images this process captured itself.
+// Puts an image and local NAND back as `frame`, on a new ring (the old snapshots belong
+// to the game being replaced). The NAND entries always originate on this machine.
 enum class Restore
 {
   Done,
@@ -2518,6 +3391,8 @@ Restore RestoreLocal(Core::System& system, Match& match, MachineImage image,
   }
   if (!match.port->LoadImage(std::move(image), frame))
     return Restore::Broken;
+  if (nand && &nand_entries == &match.origin_nand)
+    match.origin->layout.mutations = nand->MutationCount();
   // Frames from here are a new timeline; test runs' harness counts them as first passes.
   Rollback::Harness::Restart();
   return Restore::Done;
@@ -2539,15 +3414,37 @@ bool CaptureOrigin(Core::System& system, Match& match, int frame)
                         Orca::Net::ReadNandTree(nand->HostRoot(), &match.origin_nand));
   if (nand)
     nand->ReopenHostFiles();
-  if (!nand_ok || !SnapshotRing::Capture(system, &match.origin, true))
+  if (!nand_ok || !SnapshotRing::Capture(system, match.origin.get(), true))
   {
     StopEmulation(system, "Couldn't prepare this game's local replay origin");
     End("replay origin");
     return false;
   }
+  match.origin->nand = Orca::Net::OriginCommitment(match.origin_nand, *match.origin);
+  if (match.origin->nand && system.GetFifo().DualCoreNG() && !Orca::Net::StateBuild().empty())
+  {
+    EnsureStateWorker(match);
+    const auto* profile = Orca::ActiveProfile();
+    if (match.state_worker && profile)
+    {
+      match.origin_work = std::make_shared<Match::OriginWork>();
+      match.state_worker->EmplaceItem([work = match.origin_work, image = match.origin, frame,
+                                       name = profile->game_id] {
+        try
+        {
+          work->base.emplace(image, frame, name);
+          work->ready = !work->base->Digest().empty();
+        }
+        catch (const std::exception&)
+        {
+          // Full checkpoints and ordinary replay do not depend on the delta.
+        }
+      });
+    }
+  }
   match.origin_frame = frame;
   match.origin_ticks = system.GetCoreTiming().GetTicks();
-  match.origin_hash = RamChecksum(match.origin.mem1, match.origin.mem2);
+  match.origin_hash = RamChecksum(match.origin->mem1, match.origin->mem2);
   match.replay = {};
   match.replay.origin_hash = match.origin_hash;
   match.replay.first_frame = frame;
@@ -2595,7 +3492,7 @@ std::optional<int> FreshStart(Core::System& system, Match& match)
   const auto start = Clock::now();
   const int from = match.running + 1;
   const int frame = match.origin_frame;
-  switch (RestoreLocal(system, match, match.origin, match.origin_nand, frame))
+  switch (RestoreLocal(system, match, *match.origin, match.origin_nand, frame))
   {
   case Restore::Done:
     break;
@@ -2663,10 +3560,11 @@ std::optional<int> FreshStart(Core::System& system, Match& match)
   return frame;
 }
 
-// Restores only a snapshot and NAND captured by this process at its own origin.
-// Peer data is a bounded input replay; it never enters Dolphin's state loader.
+// Always retain the local replay and a solo backup. A checkpoint loads on a fresh
+// ring with this machine's temporary origin NAND, never a peer's filesystem.
 Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
 {
+  const auto load_start = Clock::now();
   std::unique_ptr<Download> download = std::move(match.download);
   if (download->thread.joinable())
     download->thread.join();
@@ -2676,7 +3574,7 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
     match.join_error = "Couldn't download your friend's replay";
     return Load::Failed;
   }
-  if (!OriginReady(match) || match.origin.state.empty())
+  if (!OriginReady(match) || match.origin->state.empty())
   {
     match.join_error_code = "internal";
     match.join_error = "This game has no local origin to rebuild your friend's game from";
@@ -2729,8 +3627,24 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
     }
   }
   match.before_join = std::move(before);
-  if (RestoreLocal(system, match, match.origin, match.origin_nand, match.origin_frame) !=
-      Restore::Done)
+  using Transfer = Orca::Net::StateTransfer;
+  download->replay_estimate = Transfer::ReplaySeat(download->frame - match.origin_frame);
+  const int k = download->frame - 60;
+  if (!match.reopen_join && Transfer::Limit(k - match.origin_frame, Transfer::Direction::Get).count())
+  {
+    if (auto room = Orca::Online::CheckpointRoom(); room && !room->StateAttempt(k).empty())
+      download->checkpoint_room = std::move(room);
+  }
+  if (Orca::Online::RoomEnded() || Orca::Online::HostLeftPending())
+  {
+    if (nand)
+      nand->ReopenHostFiles();
+    match.before_join.reset();
+    match.join_error_code = "peer_left";
+    match.join_error = "Your friend left before you could join";
+    return Load::Failed;
+  }
+  if (RestoreLocal(system, match, *match.origin, match.origin_nand, match.origin_frame) != Restore::Done)
   {
     StopEmulation(system, "Couldn't restore this game's local boot");
     End("replay origin");
@@ -2741,10 +3655,12 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
   match.fresh.reset();
   Orca::UX::Game().Css()->DisarmOwnPick();
   match.replay = std::move(download->replay);
-  match.running = match.origin_frame - 1;
+  const int start = match.origin_frame;
+  match.running = start - 1;
   match.join_in_play = false;
   match.loaded_time = Clock::now();
-  match.replay_heartbeat = {};
+  download->load_ms = MsSince(load_start);
+  match.progress.Load(std::move(download->multi_peer), start, download->frame);
   match.replaying = std::move(download);
   match.port->SetCatchingUp(true);
   Orca::UX::QueueApp::ResetTimeouts();
@@ -2753,12 +3669,142 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
   Orca::UX::Game().Header().MemoryReplaced();
   // The host's game is here: the next picture shown is the room's select, not this player's own.
   Orca::UX::Search::JoinOver();
-  *frame_out = match.origin_frame;
+  *frame_out = start;
   return Load::Done;
+}
+
+// Preserve the guest's actual progress until K+60 agrees. A failed restore or
+// tail check costs only the local switch, never another replay from the origin.
+bool ResumeRebuild(Core::System& system, Match& match)
+{
+  auto& download = *match.replaying;
+  auto resume = std::move(download.resume);
+  if (!resume || RestoreLocal(system, match, std::move(resume->image), resume->nand,
+                              resume->frame) != Restore::Done)
+    return false;
+  match.replay.checksums = std::move(resume->checksums);
+  match.running = resume->frame - 1;
+  download.from_state = false;
+  download.retry = true;
+  system.GetJitInterface().ClearSafe();
+  match.port->SetCatchingUp(true);
+  Orca::Events::NoteResync();
+  Orca::UX::QueueApp::ResetTimeouts();
+  Orca::UX::Game().Results().Reset();
+  Orca::UX::Game().Header().MemoryReplaced();
+  return true;
+}
+
+// Called before the replay hook. A pending PUT, GET or verification always
+// returns control to the next rebuild frame, including after replay heartbeats.
+bool PollCheckpoint(Core::System& system, Match& match)
+{
+  using Transfer = Orca::Net::StateTransfer;
+  auto& download = *match.replaying;
+  const auto now = Clock::now();
+  const auto elapsed = std::chrono::duration_cast<Transfer::Duration>(now - match.offered_time);
+  const auto& state = download.info.checkpoint;
+  if (download.checkpoint_room)
+  {
+    if (!state)
+      download.info.checkpoint = download.checkpoint_room->TakeCheckpoint(download.info.id);
+    if (!state)
+      return true;
+    StartStateDownload(match, download, std::move(download.checkpoint_room));
+  }
+  if (!download.optional)
+    return true;
+  auto& pending = *download.optional;
+  download.state_estimate = pending.progress.Estimate(elapsed);
+  // A fast local rebuild can beat even a transfer that won the host's estimate.
+  const auto left = download.frame - (match.running + 1);
+  const bool done = pending.done;
+  const auto action = Transfer::Choose(download.state_estimate, download.replay_estimate, elapsed,
+                                       left, done, done && pending.image.has_value());
+  if (now >= pending.deadline || action == Transfer::Action::Replay ||
+      (!done && pending.progress.Stalled(now)))
+  {
+    pending.cancel = true;
+    download.optional.reset();
+    return true;
+  }
+  if (action == Transfer::Action::Rebuild)
+    return true;
+  auto finished = std::move(download.optional);
+
+  const auto room = Orca::Online::CheckpointRoom();
+  const auto valid = [&] {
+    return room && !finished->agreed.empty() && !match.reopen_join &&
+           !Orca::Online::HostLeftPending() && !Orca::Online::RoomEnded() &&
+           room->AgreedState(state->frame, state->attempt) == finished->agreed;
+  };
+  if (!valid() || !system.GetFifo().DualCoreNG())
+    return true;
+  auto resume = std::make_unique<Download::Resume>();
+  resume->frame = match.running + 1;
+  auto& image = *finished->image;
+  if (!SnapshotRing::Capture(system, &resume->image, false) ||
+      !Orca::Net::PrepareJoinState(image, *match.origin, resume->image))
+    return true;
+  const auto registered = [&](const std::string& name) {
+    return system.GetCoreTiming().HasEvent(name);
+  };
+  bool events_match = false;
+  for (u32 i = 0; i < image.layout.count; ++i)
+  {
+    const auto& field = image.layout.spans[i];
+    if (field.field == Common::JoinField::Events)
+      events_match = Orca::Net::ValidJoinEvents(
+          std::span(image.state).subspan(field.offset, field.size), registered);
+  }
+  IOS::HLE::FS::HostFileSystem* nand = system.IsWii() ? HostNand(system) : nullptr;
+  if (!events_match || !LocalNandReady(system.IsWii(), nand != nullptr, Core::WiiRootIsTemporary()))
+    return true;
+  if (nand)
+  {
+    nand->CloseHostFiles();
+    const bool saved = Orca::Net::ReadNandTree(nand->HostRoot(), &resume->nand);
+    nand->ReopenHostFiles();
+    if (!saved)
+      return true;
+  }
+  if (!valid())
+    return true;
+  resume->checksums = std::move(match.replay.checksums);
+  download.resume = std::move(resume);
+  download.state_start = finished->state_start;
+  try
+  {
+    if (RestoreLocal(system, match, std::move(image), match.origin_nand, state->frame) == Restore::Done)
+    {
+      auto& memory = system.GetMemory();
+      const auto actual = StateVote({memory.GetRAM(), memory.GetRamSize()},
+                                    {memory.GetEXRAM(), memory.GetExRamSize()},
+                                    finished->verified, match.origin->nand);
+      download.from_state = actual == finished->agreed && valid();
+    }
+  }
+  catch (const std::exception&)
+  {
+    download.from_state = false;
+  }
+  if (!download.from_state)
+    return ResumeRebuild(system, match);
+  download.agreed = std::move(finished->agreed);
+  match.replay.VerifiedJoin(state->frame, finished->verified);
+  match.running = state->frame - 1;
+  system.GetJitInterface().ClearSafe();
+  match.port->SetCatchingUp(true);
+  Orca::Events::NoteResync();
+  Orca::UX::QueueApp::ResetTimeouts();
+  Orca::UX::Game().Results().Reset();
+  Orca::UX::Game().Header().MemoryReplaced();
+  return true;
 }
 
 void FinishReplay(Match& match)
 {
+  match.plug_reports = {};
   const Download& download = *match.replaying;
   const int frame = download.frame;
   if (!download.info.shared)
@@ -2779,6 +3825,10 @@ void FinishReplay(Match& match)
   config.local_seat = match.local_seat;
   config.co_seats = match.co_seats;
   config.authority_seat = match.host_seat;
+  // The ring has MAX_WINDOW slots plus two. A third machine's input must also reach the host
+  // and come back acknowledged before it becomes final on this guest.
+  if (config.per_peer_inputs)
+    config.authority_ack_window = MAX_WINDOW;
   config.start_frame = frame;
   std::array<Orca::Net::SeatPlan, Orca::Net::MAX_SEATS> plan{};
   plan[match.host_seat] = {0, Orca::Net::NEVER, 0};
@@ -2795,14 +3845,31 @@ void FinishReplay(Match& match)
   EndQueueForJoin(match);
   Orca::UX::Game().Header().ExpectHeader(RoomRulesMode(), Orca::Online::Code(), RoomHeaderFlags(),
                                          Orca::Online::KnownSetGames());
-  NOTICE_LOG_FMT(ROLLBACK, "Drop-in: rebuilt replay frame {} locally in {:.0f} ms", frame,
-                 MsSince(match.loaded_time));
+  NOTICE_LOG_FMT(ROLLBACK, "Drop-in decision path={} est_state_ms={} est_replay_ms={} reason={}",
+                 download.from_state ? "state" : "replay", download.state_estimate.count(),
+                 download.replay_estimate.count(), download.from_state ? "verified" :
+                 download.retry ? "recovered" : download.info.checkpoint ? "state_lost" :
+                 "no_checkpoint");
+  if (download.from_state)
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: started from the host's state at frame {} ({:.2f} MB)",
+                   download.info.checkpoint->frame, download.info.checkpoint->size / 1e6);
+  if (download.from_state || download.retry)
+    StateDecision(download.from_state ? Orca::Net::JoinReason::Verified :
+                                       Orca::Net::JoinReason::Recovered,
+                  download.info.checkpoint->frame, download.info.checkpoint->size, download.state_start);
+  else
+    NOTICE_LOG_FMT(ROLLBACK,
+                 "Drop-in: rebuilt replay frame {} locally in {:.0f} ms ({} frames, {} bytes, "
+                 "transfer {:.1f} ms, unpack {:.1f} ms, local restore {:.1f} ms)",
+                 frame, MsSince(match.loaded_time), frame - match.origin_frame, download.info.size,
+                 download.transfer_ms, download.unpack_ms, download.load_ms);
   match.replaying.reset();
   match.before_join.reset();
 }
 
 bool RestoreBeforeJoin(Core::System& system, Match& match)
 {
+  match.join_text.Stop();
   auto before = std::move(match.before_join);
   if (!before || RestoreLocal(system, match, std::move(before->image), before->nand,
                               before->frame) != Restore::Done)
@@ -2826,6 +3893,56 @@ bool RestoreBeforeJoin(Core::System& system, Match& match)
   return true;
 }
 
+// During boot or a history stall only a cancellation can be handled here. Leave the
+// normal unplug, queue and two-player commands for their usual safe boundary.
+enum class AppLeave { None, Leave, Cancel };
+
+// Leave stops Orca only for a multi-machine friends guest that is catching up: FinishReplay has
+// dropped its own game, and the host hasn't scheduled its plug, so there is no unplug to agree
+// on. Everywhere else Leave keeps the usual path:
+// - while the keyframe downloads, the player keeps their own game;
+// - while rebuilding, their own game is restored (RestoreBeforeJoin);
+// - once the plug is scheduled, up to and on the plug frame, the others may already hold this
+//   guest's pads, so it asks the host for a planned unplug (Session::RequestLeave);
+// - two-player, queue and seated leaves are unchanged.
+bool LeaveCancelsJoin(const Match& match, bool friends_room)
+{
+  return friends_room && match.joining && !match.joined && match.session &&
+         match.session->CatchingUp();
+}
+
+AppLeave TakeAppLeave(Match& match, bool cancel_only = false)
+{
+  if (!Orca::Online::LeavePending() || !Orca::Status::Cap("leave"))
+    return AppLeave::None;
+  const bool cancel = LeaveCancelsJoin(match, Orca::Online::RoomMultiPeerDoubles(true));
+  if ((cancel_only && !cancel) || !Orca::Online::TakeLeaveRequest())
+    return AppLeave::None;
+  if (!cancel)
+    return AppLeave::Leave;
+
+  // This guest hasn't played yet. Don't start a solo room from the friend's game. End() joins any
+  // worker with its store alive once the CPU has stopped.
+  match.join_text.Stop();
+  match.join_cancelled = true;
+  if (match.download)
+  {
+    match.download->cancel = true;
+  }
+  if (match.replaying && match.replaying->optional)
+    match.replaying->optional->cancel = true;
+  if (match.store)
+    match.store->Cancel();
+  Orca::Online::LeaveNow();
+  Orca::Status::Event("left");
+  // Stop as the app's "quit" does (DolphinNoGUI Platform.cpp): the YouGame button stops drawing
+  // and a live broadcast is closed before the stop.
+  Orca::Status::Stopping();
+  Broadcast::StopLive();
+  Host_Message(HostMessageID::WMUserStop);
+  return AppLeave::Cancel;
+}
+
 enum class ReplayStep { Running, Done, Failed };
 
 ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on_frame)
@@ -2843,6 +3960,13 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
       JoinInPlay(match, *join);
     else
       Leave(match);
+    return ReplayStep::Failed;
+  }
+  if ((match.replaying->checkpoint_room || match.replaying->optional) &&
+      !PollCheckpoint(system, match))
+  {
+    StopEmulation(system, "Couldn't resume your friend's replay");
+    End("checkpoint backup");
     return ReplayStep::Failed;
   }
   const int frame = match.running + 1;
@@ -2875,18 +3999,7 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
     FailJoin(system, match);
     return ReplayStep::Failed;
   }
-  // Keep the unjoined seat alive without acknowledging live values or claiming any new history.
-  if (Clock::now() - match.replay_heartbeat >= std::chrono::seconds(1))
-  {
-    Orca::Net::Packet heartbeat;
-    heartbeat.seat = Orca::Online::Seat();
-    heartbeat.first_frame = target;
-    heartbeat.current_frame = target;
-    heartbeat.history_ack = target - 1;
-    if (auto* transport = Orca::Online::Transport())
-      transport->Send(heartbeat);
-    match.replay_heartbeat = Clock::now();
-  }
+  PumpReplayInbox(match, target);
   // Every machine cleared the JIT once at the profile's jit_clear_frame of its own boot
   // (Rollback.cpp, JitClearDue), and the replay's frames count from that boot's first boundary. A
   // joiner long past that frame never gets JitClearDue again, so the rebuild clears here, at the
@@ -2918,6 +4031,8 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
     return ReplayStep::Failed;
   }
   Orca::Net::ReplayFrame& record = at ? *at : match.replay.boundary;
+  // A portable slot is after K's hook, before K's pad. Never apply the hook twice.
+  if (!match.replaying->from_state || frame != match.replaying->info.checkpoint->frame)
   {
     Orca::Net::ReplayScope scope(&record, true, true);
     ReplayFrameHook(system, match, frame, true, *record.ports, false, on_frame);
@@ -2926,19 +4041,28 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
   {
     match.port->SetPads(frame, record.pads);
     match.running = frame;
-    const int first = match.replay.first_frame;
-    if (frame % 60 == 0)
-    {
-      Orca::Status::State(fmt::format(
-          "joining {}", 50 + (target > first ? (frame - first) * 40 / (target - first) : 40)));
-    }
+    match.progress.Rebuild(frame);
+    ShowJoinPercent(match, match.progress.Percent());
     return ReplayStep::Running;
   }
   auto& memory = system.GetMemory();
   const u64 hash = RamChecksum({memory.GetRAM(), memory.GetRamSize()},
                               {memory.GetEXRAM(), memory.GetEXRAM() ? memory.GetExRamSize() : 0});
-  if (hash != match.replay.target_hash)
+  auto& pending = *match.replaying;
+  const auto& state = pending.info.checkpoint;
+  const auto room = pending.from_state ? Orca::Online::CheckpointRoom() : nullptr;
+  const bool stale = pending.from_state &&
+      (!room || Orca::Online::RoomEnded() || Orca::Online::HostLeftPending() ||
+       room->AgreedState(state->frame, state->attempt) != pending.agreed);
+  if (hash != match.replay.target_hash || stale)
   {
+    if (Orca::Net::RetryJoin(pending.from_state, pending.retry,
+                             Orca::Online::RoomEnded() || Orca::Online::HostLeftPending()))
+    {
+      StateDecision(Orca::Net::JoinReason::Retry, state->frame, state->size, pending.state_start);
+      if (ResumeRebuild(system, match))
+        return AdvanceReplay(system, match, on_frame);
+    }
     if (!RestoreBeforeJoin(system, match))
     {
       StopEmulation(system, "Couldn't return to your own game");
@@ -2950,6 +4074,9 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
     FailJoin(system, match);
     return ReplayStep::Failed;
   }
+  // The first session step can wait for history even when there were no frames to rebuild.
+  match.progress.Verified();
+  ShowJoinPercent(match, match.progress.Percent());
   // Preserve the boundary's typed events for future joins from this machine.
   match.replay.frames.push_back(match.replay.boundary);
   FinishReplay(match);
@@ -2969,7 +4096,7 @@ std::optional<int> StepReplayPlayer(Core::System& system, Match& match, const Fr
   };
   ReplayStream::PlayerHost host;
   host.restore_origin = [&] {
-    if (RestoreLocal(system, match, match.origin, match.origin_nand, match.origin_frame) !=
+    if (RestoreLocal(system, match, *match.origin, match.origin_nand, match.origin_frame) !=
         Restore::Done)
       return false;
     after_restore();
@@ -3020,6 +4147,7 @@ std::optional<int> StepReplayPlayer(Core::System& system, Match& match, const Fr
 // Returns the frame the state starts at, or nullopt (join failed, or stopping).
 std::optional<int> JoinHost(Core::System& system, Match& match)
 {
+  auto next_draw = Clock::now();
   JoinPump pump = JoinPump::Waiting;
   while (!Stopping(system))
   {
@@ -3035,8 +4163,8 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
       if (const auto code = Orca::Online::TakeJoinRequest(); code && *code != Orca::Online::Code())
       {
         NOTICE_LOG_FMT(ROLLBACK, "Drop-in: joining room {} instead", *code);
-        OSD::DiscardTypedMessage(OSD::MessageType::OrcaJoin);
         ResetDropIn(match);
+        OSD::DiscardTypedMessage(OSD::MessageType::OrcaJoin);
         Orca::Online::ShutdownInBackground();
         Orca::Online::StartRoom(*code, true, !QueueOrSearch());
         match.boot_time = Clock::now();
@@ -3054,9 +4182,15 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
       break;
     // Nothing else presents during this wait, so the join's line ("Joining ...", or that the host
     // is playing a match) would never be drawn.
-    Orca::UX::RepresentDuringJoinWait();
+    if (Clock::now() >= next_draw)
+    {
+      QueueJoinRedraw(match);
+      next_draw = Clock::now() + std::chrono::milliseconds(250);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
+  // Don't carry a launch-wait present into a pair's normally rendered game.
+  match.join_text.Reset();
   if (pump == JoinPump::Waiting)
     return std::nullopt;
   if (pump == JoinPump::Failed)
@@ -3083,6 +4217,7 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
 // "leave": a joiner asks its host to unplug it at an agreed frame; a host opens a new room.
 void Leave(Match& match)
 {
+  match.join_text.Stop();
   // The opponent didn't pick in time and stayed: the room's match hears it void before this leave.
   if (std::exchange(match.opponent_no_show, false) &&
       VoidFirst({.queue_room = Orca::Online::RoomQueue() != "private",
@@ -3150,6 +4285,7 @@ void JoinInPlay(Match& match, const std::string& code, bool keep_room)
     }
     return;
   }
+  match.join_text.Stop();
   if (match.session)
     GoSolo(match, "joining another game", nullptr);
   ResetDropIn(match);
@@ -3229,7 +4365,10 @@ void TakeCommands(Core::System& system, Match& match)
   }
   if (match.joining && !match.join_in_play && !match.session)
     return;
-  if (Orca::Status::Cap("leave") && Orca::Online::TakeLeaveRequest())
+  const auto leave = TakeAppLeave(match);
+  if (leave == AppLeave::Cancel)
+    return;
+  if (leave == AppLeave::Leave)
     Leave(match);
   // Restore this player's own game once a queue room is over, so the next pairing doesn't start
   // from the last opponent's character select.
@@ -4159,6 +5298,8 @@ bool LeavingPastUnplug(const Match& match)
 // stop. Either way the frame gets its pads.
 void HostGone(Core::System& system, Match& match, const std::function<Pad(int)>& local_pad)
 {
+  match.join_text.Stop();
+  Orca::Status::EndJoinProgress();
   Orca::Net::PeerEvent event;
   event.reason = *std::exchange(match.host_gone, std::nullopt);
   // This player had asked to leave, so the host leaving completes it, whether or not the host's
@@ -4253,6 +5394,7 @@ std::optional<int> Boundary(Core::System& system,
   Match& match = TheMatch();
   if (match.stale)
   {
+    match.candidate.reset();
     // A new boot in the same process (the room was left when the last one stopped).
     if (match.store)
       match.store->Cancel();
@@ -4266,7 +5408,7 @@ std::optional<int> Boundary(Core::System& system,
     Orca::UX::Game().Css()->DisarmOwnPick();
     Orca::Perf::NewBoot();
   }
-  if (match.finished)
+  if (match.finished || match.join_cancelled)
     return std::nullopt;
   match.stats_held += LastFrameHeldFrames();
 
@@ -4346,6 +5488,9 @@ std::optional<int> Boundary(Core::System& system,
         return std::nullopt;
     }
   }
+
+  if (match.joining && !match.joined && TakeAppLeave(match, true) == AppLeave::Cancel)
+    return std::nullopt;
 
   // Check each welcome before replay, fresh starts, the frame hook, or peer events can play it.
   if (!Orca::Online::RoomEnded())
@@ -4445,12 +5590,15 @@ std::optional<int> Boundary(Core::System& system,
   bool replay_boundary = false;
   if (match.replaying)
   {
+    const bool imported = match.replaying->from_state;
     switch (AdvanceReplay(system, match, on_frame))
     {
     case ReplayStep::Running:
+      if (imported != match.replaying->from_state)
+        return match.running;
       return std::nullopt;
     case ReplayStep::Failed:
-      if (match.finished)
+      if (match.finished || match.join_cancelled)
         return std::nullopt;
       rewound_to = match.running + 1;
       RunSolo(match, local_pad);
@@ -4537,7 +5685,7 @@ std::optional<int> Boundary(Core::System& system,
   }
 
   TakeCommands(system, match);
-  if (match.finished || !match.port)
+  if (match.finished || match.join_cancelled || !match.port)
     return std::nullopt;
   LeaveOnMismatch(match);
   if (match.want_queue_image)
@@ -4623,7 +5771,9 @@ std::optional<int> Boundary(Core::System& system,
   if (match.replaying)
   {
     const auto step = AdvanceReplay(system, match, on_frame);
-    if (step == ReplayStep::Failed && !match.finished)
+    if (step == ReplayStep::Running && match.replaying->from_state)
+      return match.running;
+    if (step == ReplayStep::Failed && !match.finished && !match.join_cancelled)
     {
       rewound_to = match.running + 1;
       RunSolo(match, local_pad);
@@ -4643,7 +5793,9 @@ std::optional<int> Boundary(Core::System& system,
       HostEvents(system, match);
     if (!match.session)
     {
-      RunSolo(match, local_pad);
+      const bool local_versus = Orca::UX::Game().Read().LastSeen().local_versus &&
+                                !QueueOrSearch() && RoomRulesMode() == Orca::Engine::Mode::None;
+      RunSolo(match, local_pad, local_versus);
       // A fresh start's tail and unseen hold run unthrottled: their frames aren't this machine's
       // frame rate.
       if (!InTail(match) && !Unseen(match))
@@ -4689,6 +5841,8 @@ std::optional<int> Boundary(Core::System& system,
   {
     JoinerEvents(match);
     CheckOwnValues(match);
+    if (match.joined && Orca::Online::RoomMultiPeerDoubles(true))
+      PollStateVote(match);
     if (match.host_gone && !match.session->Resimulating())
     {
       HostGone(system, match, local_pad);
@@ -4699,6 +5853,7 @@ std::optional<int> Boundary(Core::System& system,
   if (match.joining && match.leave_at >= 0 && match.running >= match.leave_at &&
       !match.leave_requested)
   {
+    match.join_text.Stop();
     match.leave_requested = true;
     NOTICE_LOG_FMT(ROLLBACK, "Drop-in: leaving at frame {}", match.running);
     match.session->RequestLeave();
@@ -4745,6 +5900,9 @@ static std::optional<int> SessionBoundary(
     const Orca::Net::Step step = StepSession(
         *match.session, *match.port, match.running, local_pad,
         [&] {
+          if (doubles && match.joining && !match.joined &&
+              TakeAppLeave(match, true) == AppLeave::Cancel)
+            return true;
           // A talk press still down ends when Start is let go, not when the game moves again.
           // Host only: it reads the pad without recording or sending it (UX/OrbCombo.h).
           if (local_pad_waiting)
@@ -4755,8 +5913,15 @@ static std::optional<int> SessionBoundary(
           {
             stall_published = poll_time;
             stall_shown = true;
+            bool waiting_screen = false;
+            if (match.joining && !match.joined && !match.leave_requested)
+            {
+              match.progress.PollRoster();
+              if (match.progress.MultiPeer())
+                waiting_screen = ShowJoinPercent(match, match.progress.Percent());
+            }
             PublishStall(match, MsSince(step_start));
-            Orca::Events::NotifyStall(static_cast<int>(MsSince(step_start)));
+            Orca::Events::NotifyStall(static_cast<int>(MsSince(step_start)), waiting_screen);
             // Mid ranked set, a long stall shows as a disconnect with a forfeit countdown.
             // Public recovery shows its hold; friends keep their existing overlay flow.
             if (Orca::Online::RoomQueue() == "private" || !Orca::Online::RoomRecovery())
@@ -4844,23 +6009,29 @@ static std::optional<int> SessionBoundary(
       if (match.joining)
       {
         // Unthrottled and unrendered while far behind the host.
-        const int behind = match.session->AuthorityFrame() - step.frame;
-        match.port->SetCatchingUp(match.session->CatchingUp() || behind > CATCH_UP_BEHIND);
-        if (match.session->CatchingUp())
+        const int host_frame = match.session->AuthorityFrame();
+        const int behind = host_frame - step.frame;
+        // A scheduled seat still has time to close the last few frames before its first input.
+        // Throttling it early makes every seated machine predict that input at the window edge.
+        const bool seating = !match.joined && doubles && match.session->PeersInPlay() > 2;
+        match.port->SetCatchingUp(match.session->CatchingUp() ||
+                                  behind > (seating ? 0 : CATCH_UP_BEHIND));
+        const bool waiting_for_seat = match.session->CatchingUp();
+        // The port may still skip this frame when the host is one frame ahead at plug.
+        const bool plugged = !waiting_for_seat && !match.joined &&
+                             match.session->Plugged(match.local_seat, step.frame);
+        if (!match.joined && !match.leave_requested)
         {
-          const int percent = 50 + std::clamp(50 - behind / 4, 0, 49);
-          // The host keeps running, so `behind` can briefly grow; never go backwards.
-          if (percent > match.last_percent)
-          {
-            match.last_percent = percent;
-            Orca::Status::State(fmt::format("joining {}", percent));
-          }
+          if (!plugged)
+            match.progress.Chase(step.frame, host_frame, waiting_for_seat, match.last_percent);
+          ShowJoinPercent(match, match.progress.Percent(), plugged);
         }
-        else if (!match.joined && match.session->Plugged(match.local_seat, step.frame))
+        if (plugged)
         {
           match.joined = true;
           match.reopen_join = false;
-          Orca::Status::State("playing");
+          match.plug_reports.Update(Orca::Online::CheckpointRoom().get(), match.session->Plan(),
+                                    step.frame, match.local_seat, "playing");
           const double catch_up = MsSince(match.loaded_time);
           NOTICE_LOG_FMT(ROLLBACK,
                          "Drop-in: plugged into port {} at frame {}: catch-up {:.0f} ms, {:.0f} ms "
@@ -4870,6 +6041,12 @@ static std::optional<int> SessionBoundary(
           ShowJoinMessage(
               fmt::format("Joined {}'s game on port {}", match.host_name, match.local_seat + 1),
               4000);
+        }
+        else if (match.joined && step.kind == Orca::Net::StepKind::Run &&
+                 !match.session->Resimulating())
+        {
+          match.plug_reports.Update(Orca::Online::CheckpointRoom().get(), match.session->Plan(),
+                                    step.frame);
         }
         if (match.session->LeftDone() && step.kind == Orca::Net::StepKind::Run &&
             !match.session->Resimulating())
@@ -4890,12 +6067,22 @@ static std::optional<int> SessionBoundary(
       else
       {
         // Host: once every friend taken in has plugged in, tell the app they joined.
-        if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating() &&
-            std::erase_if(match.plugging,
-                          [&](int seat) { return match.session->Plugged(seat, step.frame); }) > 0 &&
-            match.plugging.empty() && match.waiting.empty())
+        int completed = -1;
+        if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating())
         {
-          Orca::Status::State("friend-joined");
+          std::erase_if(match.plugging, [&](int seat) {
+            if (!match.session->Plugged(seat, step.frame))
+              return false;
+            completed = seat;
+            return true;
+          });
+          if (!match.plugging.empty() || !match.waiting.empty())
+            completed = -1;
+          match.plug_reports.Update(Orca::Online::CheckpointRoom().get(), match.session->Plan(),
+                                    step.frame, completed, "friend-joined");
+        }
+        if (completed >= 0)
+        {
           match.friend_left_told = false;
           // A matchmade room's match may begin (YouGameRoom), and the search is over.
           bool all_seats = true;
@@ -4934,7 +6121,9 @@ static std::optional<int> SessionBoundary(
                     static_cast<int>(step.kind), step.frame);
       return rewound_to;
     }
-    if (stopping())
+    if (match.joining)
+      match.join_text.Stop();
+    if (match.join_cancelled || stopping())
       return rewound_to;
     const std::string error = match.session->Error();
     if ((!match.joining || Soft()) && Orca::Online::RoomEnded() &&
@@ -5067,6 +6256,7 @@ static std::optional<int> SessionBoundary(
                    PEER_SILENCE_LIMIT.count(), match.running);
       Orca::Online::ReportPeerStalled(PEER_SILENT_SENTENCE);
     }
+    Orca::Status::EndJoinProgress();
     const bool survivable = Orca::Online::ReportSessionEnd(error, match.session->ErrorFromPeer());
     if (Orca::Online::IsDesync(error))
       ++s_desyncs;
@@ -5217,6 +6407,8 @@ std::optional<int> OnBoundary(Core::System& system,
     return SeenLocalPad(TheMatch(), local_pad, local_seat);
   };
   const std::optional<int> rewound_to = Boundary(system, seen, on_frame, local_pad_waiting);
+  if (TheMatch().join_cancelled)
+    return std::nullopt;
   if (TheMatch().replaying || (was_replaying && !TheMatch().session))
   {
     s_solo_idle = SoloIdle(TheMatch());
@@ -5259,6 +6451,7 @@ void LogStats(const char* when)
 
 void ReportJoinFailure(std::string_view code, std::string_view sentence)
 {
+  Orca::Status::EndJoinProgress();
   if (code == "host_gone")
     Orca::Status::Event("host-left host_gone");
   else if (code == "match-over")
@@ -5301,12 +6494,18 @@ void End(const char* reason)
   Match& match = TheMatch();
   if (!match.started || match.finished)
     return;
+  match.join_text.Stop();
   match.finished = true;
+  Orca::Status::EndJoinProgress();
   Orca::UX::SetLocalPadCount(1);
   s_solo_idle = false;
   Orca::Online::SetFriendsInGame(false);
   LogStats(fmt::format("ended ({})", reason).c_str());
+  match.candidate.reset();
+  match.publishing.reset();
+  match.stored_state.reset();
   // Transfers in flight give up now; their threads are joined below.
+  match.probe.Cancel();
   if (match.store)
     match.store->Cancel();
   match.session.reset();
@@ -5314,6 +6513,7 @@ void End(const char* reason)
   match.port.reset();
   match.download.reset();
   match.replaying.reset();
+  match.before_join.reset();
   match.job.reset();
   if (match.keyframe)
     DeleteStored(match, *match.keyframe);
@@ -5754,7 +6954,7 @@ std::vector<unsigned> TraceRoomReopenForTest(const std::vector<std::chrono::seco
 
 std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<int>& co_seats,
     int frames, bool fresh_tail, const std::function<Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports)
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus, int keyframe)
 {
   Match match;
   match.co_seats = co_seats;
@@ -5763,10 +6963,71 @@ std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<i
   if (fresh_tail)
     match.fresh.emplace();
   for (int frame = 0; frame < frames; ++frame)
-    RunSolo(match, sample);
+  {
+    if (frame == keyframe)
+    {
+      match.job = std::make_unique<KeyframeJob>();
+      match.job->frame = frame;
+    }
+    else if (match.job)
+    {
+      match.keyframe.emplace().frame = match.job->frame;
+      match.job.reset();
+    }
+    RunSolo(match, sample, local_versus);
+  }
   if (ports)
     *ports = PortsAt(match, frames);
   return match.log;
+}
+
+std::pair<int, std::vector<Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Pad(int)>& sample, std::unique_ptr<Orca::Net::KeyframeStore> store)
+{
+  using Orca::Net::PeerEvent;
+  // Hold admission so we can inspect the actual capture before it passes to the session.
+  const bool paused = s_pausing.exchange(true);
+  const Common::ScopeGuard restore([paused] { s_pausing = paused; });
+  Match match;
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
+  match.store = std::move(store);
+  match.origin_frame = replay.first_frame;
+  match.replay = std::move(replay);
+  // The supplied history ends with the first capture, the cancellation and the new arrival.
+  const int first = match.replay.EndFrame() - 3;
+  match.running = first - 1;
+  match.log_base = first;
+  const Orca::Net::ReplayRecordingScope recording(&match.replay);
+  PeerEvent peer;
+  peer.seat = 1;
+  peer.name = "Friend";
+  HostEvents(system, match, nullptr, true, &peer);
+  if (!match.job || !match.job->thread.joinable())
+    return {-1, {}};
+  match.job->thread.join();
+  if (!match.job->ok)
+    return {-1, {}};
+  // Control when the CPU thread sees completion, independent of worker timing.
+  if (packing)
+    match.job->done = false;
+  else
+    HostEvents(system, match);
+  RunSolo(match, sample, true);
+  peer.kind = PeerEvent::Kind::Left;
+  HostEvents(system, match, nullptr, true, &peer);
+  RunSolo(match, sample, true);
+  if (match.job)
+    match.job->done = true;
+  peer.kind = PeerEvent::Kind::Arrived;
+  HostEvents(system, match, nullptr, true, &peer);
+  if (!match.job || !match.job->thread.joinable())
+    return {-1, std::move(match.log)};
+  match.job->thread.join();
+  const int captured = match.job->ok ? match.job->info.frame - first : -1;
+  for (int i = 0; i < 60; ++i)
+    RunSolo(match, sample, true);
+  return {captured, std::move(match.log)};
 }
 
 Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room)
@@ -5835,6 +7096,110 @@ LaunchJoinBoundaryResult PumpLaunchJoinBoundaryForTest()
                                                [](const auto& queue) { return queue.empty(); })};
 }
 
+DropInLeaveResult PumpDropInLeaveForTest(JoinStage stage)
+{
+  Core::System& system = Core::System::GetInstance();
+  Match& match = TheMatch();
+  match = {};
+  const Common::ScopeGuard cleanup([&] {
+    End("test quit");
+    match = {};
+    Orca::Status::ClearStoppingForTests();
+  });
+  DropInLeaveResult result;
+  match.started = match.joining = match.join_in_play = true;
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
+  if (!CaptureOrigin(system, match, 229))
+    return result;
+  match.running = 20812;
+  // This player's own game, marked so a restore (or the friend's keyframe) shows in its RAM.
+  const auto ram = [&system]() -> u8& { return system.GetMemory().GetRAM()[123]; };
+  const u8 own = static_cast<u8>(ram() + 1);
+  ram() = own;
+  match.download = std::make_unique<Download>();
+  Download& download = *match.download;
+  const auto worker_done = std::make_shared<std::atomic<bool>>(false);
+  if (stage == JoinStage::Download)
+  {
+    download.thread = std::thread([&download, worker_done] {
+      while (!download.cancel)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      *worker_done = true;
+    });
+  }
+  else
+  {
+    download.ok = true;
+    download.info.shared = true;
+    download.frame = match.origin_frame + 1;
+    download.replay = match.replay;
+    int frame = -1;
+    if (LoadKeyframe(system, match, &frame) != Load::Done || ram() == own)
+      return result;
+    if (stage == JoinStage::Chase || stage == JoinStage::WaitingForHistory)
+    {
+      FinishReplay(match);
+      if (!match.session->CatchingUp() || match.before_join)
+        return result;
+    }
+  }
+  result.prepared = true;
+  bool stale = false;
+  auto draw = match.join_text.Guard([&] { stale = true; });
+  const int before = match.running;
+  bool sampled = false;
+  const auto sample = [&](int) {
+    sampled = true;
+    if (stage == JoinStage::WaitingForHistory)
+      Orca::Online::RequestLeave();  // Arrives after TakeCommands, inside StepSession.
+    return Pad{};
+  };
+  if (stage != JoinStage::WaitingForHistory)
+    Orca::Online::RequestLeave();
+  const auto rewound = Boundary(system, sample, [](int, bool, const auto&, bool) {}, {});
+  draw();
+  result.redraw_cancelled = !stale;
+  result.consumed = !Orca::Online::TakeLeaveRequest();
+  result.stopping = Orca::Status::IsStopping();
+  result.stopped = match.join_cancelled && !rewound && match.running == before &&
+                   !match.reopen_pending && sampled == (stage == JoinStage::WaitingForHistory);
+  // Kept playing this player's own game: one more solo frame from where it left off, a new room
+  // of its own on the way, and its own RAM.
+  result.own_game = !match.join_cancelled && !match.joining && sampled && match.reopen_pending &&
+                    match.running == 20813 && ram() == own;
+  const auto deadline = Clock::now() + std::chrono::seconds(2);
+  while (stage == JoinStage::Download && !*worker_done && Clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  result.transfer_cancelled = stage != JoinStage::Download || *worker_done;
+  Orca::Online::LeaveNow();
+  End("test quit");
+  result.cleaned_up =
+      !match.session && !match.port && !match.download && !match.replaying && !match.before_join;
+  return result;
+}
+
+GuestLeaveResult PumpGuestLeaveForTest(std::unique_ptr<Orca::Net::Session>& session, bool joined,
+                                       bool friends_room, bool apply)
+{
+  Match match;
+  match.started = match.joining = true;
+  match.joined = joined;
+  match.local_seat = session->LocalSeat();
+  match.running = session->CurrentFrame() - 1;
+  match.session = std::move(session);
+  const Common::ScopeGuard give_back([&] { session = std::move(match.session); });
+  GuestLeaveResult result;
+  result.cancels = LeaveCancelsJoin(match, friends_room);
+  // As TakeCommands runs AppLeave::Leave.
+  if (apply && !result.cancels)
+  {
+    Leave(match);
+    result.unplug_requested = match.leave_requested;
+    result.kept_session = match.session != nullptr && match.joining;
+  }
+  return result;
+}
+
 ReseatResult PumpReseatForTest(int seat, const std::vector<Pads>& log,
                              const std::vector<int>& co_seats)
 {
@@ -5863,8 +7228,11 @@ int PumpRoomReopenFailureForTest(const std::function<void()>& wait_for_failure)
   wait_for_failure();
   if (PumpJoin(match, &match.join_status) != JoinPump::Failed)
     return -1;
+  bool stale = false;
+  auto draw = match.join_text.Guard([&] { stale = true; });
   FailJoin(system, match);
-  if (match.joining || match.finished || !match.reopen_pending)
+  draw();
+  if (stale || match.joining || match.finished || !match.reopen_pending)
     return -1;
   RunSolo(match, [](int) { return Pad{}; });
   std::this_thread::sleep_until(*match.reopen_pending);
@@ -5992,6 +7360,8 @@ int PumpFriendsHostBoundaryForTest(std::unique_ptr<Orca::Net::Session>& session,
                                    const std::function<std::vector<int>()>& left_in_play,
                                    bool joining)
 {
+  const auto link = Orca::Events::GetLinkStats();
+  const Common::ScopeGuard restore_link([&] { Orca::Events::PublishLinkStats(link); });
   Core::System& system = Core::System::GetInstance();
   Match match;
   match.port = std::make_unique<RingPort>(system, MAX_WINDOW, true);
@@ -6138,28 +7508,25 @@ int WaitingFriendSeat(int local_seat, const std::vector<int>& missing, bool join
 
 bool WaitForFriendsRoster(const Orca::Net::Session& session, bool joining, bool doubles)
 {
+  // A seated guest must let the host decide a departure. A rebuild that cannot advance
+  // still has the normal silence limit and any bounded room recovery hold.
+  if (!joining || session.CatchingUp())
+    return false;
   const auto seats = FriendsMissingInputs(session, doubles);
-  return joining && seats && std::ranges::find(*seats, session.AuthoritySeat()) == seats->end();
+  return seats && std::ranges::find(*seats, session.AuthoritySeat()) == seats->end();
 }
 
-bool FriendsBatch::Ready(bool on_menus, int waiting, int plugging, bool recovering,
-                         std::chrono::steady_clock::time_point now, int local_seats)
+bool FriendsBatchReady(const FriendsBatchInputs& in)
 {
-  if (waiting == 0)
-  {
-    Clear();
+  if (in.waiting == 0 || in.recovering)
     return true;
-  }
-  if (recovering)
-    return true;
-  if (!on_menus || plugging != 0)
-  {
-    Clear();
+  if (!in.on_menus || in.plugging != 0)
     return false;
-  }
-  if (!m_until)
-    m_until = now + std::chrono::seconds(2);
-  return waiting >= Orca::Net::MAX_SEATS - local_seats || now >= *m_until;
+  // Nobody else can come: the friend fills the room.
+  if (in.others + in.local_seats >= Orca::Net::MAX_SEATS)
+    return true;
+  const auto waited = in.now - in.since;
+  return waited >= JOIN_GATHER_CAP || (in.coming <= 0 && waited >= JOIN_GATHER);
 }
 
 std::optional<JoinCapture> ChooseJoinCapture(const Orca::Net::Session* session, bool doubles,
@@ -6185,6 +7552,128 @@ bool FightJoinHeld(const FightHoldInputs& in)
 {
   return in.enabled && in.fight && in.waiting && !in.joining && !in.session &&
          !in.seated_or_plugging && !in.doubles && !in.in_queue_room && !in.let_in && !in.recovering;
+}
+
+JoinHold HostJoinHold(const JoinHoldInputs& in)
+{
+  const bool hold = in.waiting && (in.single_player || !in.batch_ready || in.fight_holding);
+  if (!hold && !in.menu_waiting)
+    return JoinHold::None;
+  if (in.single_player)
+    return JoinHold::SinglePlayer;
+  if (in.fight_holding || !in.on_menus)
+    return JoinHold::Match;
+  return JoinHold::Gathering;
+}
+
+std::string ShownHostName(std::string_view name)
+{
+  constexpr size_t MAX_NAME = 24;
+  std::string shown;
+  for (const char c : name)
+  {
+    if (Common::IsPrintableCharacter(c))
+      shown += c;
+  }
+  const auto first = shown.find_first_not_of(' ');
+  if (first == std::string::npos)
+    return {};
+  shown.erase(0, first);
+  shown.erase(shown.find_last_not_of(' ') + 1);
+  if (shown.size() > MAX_NAME)
+  {
+    shown.resize(MAX_NAME - 3);
+    shown.erase(shown.find_last_not_of(' ') + 1);
+    shown += "...";
+  }
+  return shown;
+}
+
+std::string JoiningText(std::string_view name, std::optional<int> percent)
+{
+  const std::string host = ShownHostName(name);
+  if (!percent)
+    return fmt::format("Joining {}'s game...", host.empty() ? "your friend" : host);
+  const int shown = std::clamp(*percent, 0, 99);
+  return host.empty() ? fmt::format("Joining... {}%", shown) :
+                        fmt::format("Joining {}'s game... {}%", host, shown);
+}
+
+std::optional<int> JoinTextPacer::Due(int percent, Clock::time_point now, bool refresh)
+{
+  const int shown = std::max(m_shown, std::clamp(percent, 0, 99));
+  // A newly promoted room and the verified boundary must be visible even if a download
+  // or rebuild line just drew. No runnable session frame may follow for several seconds.
+  const bool immediate = refresh && (!m_ever_refreshed || (m_shown < 90 && shown >= 90));
+  m_ever_refreshed |= refresh;
+  if (m_stopped || (!refresh && shown == m_shown) ||
+      (!immediate && m_at && now - *m_at < std::chrono::seconds(1)))
+    return std::nullopt;
+  m_shown = shown;
+  m_at = now;
+  return shown;
+}
+
+bool JoinTextPacer::Show(std::string_view host, int percent, Clock::time_point now,
+                         bool waiting, bool plugged, const std::function<void()>& redraw)
+{
+  if (plugged)
+    Stop();
+  if (m_stopped)
+    return false;
+  if (const auto shown = Due(percent, now, waiting))
+  {
+    // Renew the typed message even when a long chase holds the same high-water mark.
+    ShowJoinMessage(JoiningText(host, *shown),
+                    static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
+    if (waiting)
+      redraw();
+  }
+  return waiting;
+}
+
+// One generation per join. Only the video thread and terminal transitions take this lock.
+// Stop cancels a queued draw or finishes an already running swap before publishing the end.
+struct JoinTextPacer::Redraw
+{
+  std::mutex mutex;
+  bool active = true;
+  std::atomic<bool> pending = false;
+};
+
+std::function<void()> JoinTextPacer::Guard(std::function<void()> present)
+{
+  if (m_stopped)
+    return {};
+  if (!m_redraw)
+    m_redraw = std::make_shared<Redraw>();
+  if (m_redraw->pending.exchange(true))
+    return {};
+  return [weak = std::weak_ptr(m_redraw), present = std::move(present)] {
+    if (const auto draw = weak.lock())
+    {
+      std::lock_guard lock(draw->mutex);
+      draw->pending = false;
+      if (draw->active)
+        present();
+    }
+  };
+}
+
+void JoinTextPacer::Stop()
+{
+  m_stopped = true;
+  if (auto draw = std::move(m_redraw))
+  {
+    std::lock_guard lock(draw->mutex);
+    draw->active = false;
+  }
+}
+
+void JoinTextPacer::Reset()
+{
+  Stop();
+  *this = {};
 }
 
 FreshStep DecideFreshStart(const FreshInputs& in)

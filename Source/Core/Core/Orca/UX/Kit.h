@@ -11,6 +11,9 @@
 
 #include <imgui.h>
 
+#include "Common/Buffer.h"
+#include "Common/CommonTypes.h"
+
 // Orca's overlay kit: the drawing primitives behind every element Orca adds to the screen, styled
 // to look like part of Brawl's or Project+'s own menus rather than text over the picture.
 //
@@ -105,6 +108,9 @@ void ReleaseGpu();
 void Shutdown();
 // Whether `face` has switched to the game's font yet.
 bool HasGameFont(Face face);
+// Recreate a missing fighter tag from the disc font, in RGBA8 with intensity in all channels.
+u64 FighterTagFontVersion();
+Common::UniqueBuffer<u8> FighterTagPixels(std::string_view tag, u64 version);
 
 ImVec2 Measure(const TextLook& look, std::string_view text);
 // Draws `text` with its top-left at `pos` (moved for `align`); returns its size.

@@ -13,6 +13,8 @@
 //   orca state booting|lobby|playing|ended, plus drop-in states: joining <percent>, friend-joining,
 //     friend-joined, friend-left <why>, host-left, left, left lobby, no-room, friend-holding,
 //     friend-waiting ("left lobby": the host left its friends for a With Anyone queue pick)
+//   orca plug port=<1..4> [playerId=<room player id>]   each live seat, on every machine
+//     The joining player's playing and the host's batch-ending friend-joined also carry these fields.
 //   room-away|room-back|room-leave <self|host|peer N> <kept|ended|retry> <reason>
 //   orca embed ok | orca embed failed <parent-gone|setparent|no-parent|track-failed>
 //     once after ready, self-embedding only; never --embed-adopted
@@ -40,6 +42,13 @@ namespace Orca::Status
 void State(std::string_view state);
 // Prints a state even when it repeats the current one ("left" answers every leave command).
 void Event(std::string_view state);
+// Additional plugs must not synthesize state changes (old apps count friend-joined as a batch).
+void Plug(int seat, std::string_view player_id, std::string_view state = {});
+// A late joiner's local replay. The CPU only publishes a number. The window thread prints it
+// once a second, including through room notices and waits for a seat.
+void PublishJoinProgress(int percent);
+void EndJoinProgress();
+void PumpJoinProgress(std::chrono::steady_clock::time_point now);
 void Error(std::string_view code, std::string_view sentence);
 // "orca menu <event>": "online casual", "online ranked" (with "local" appended when the app lacks
 // "host", or "kept" when a host keeps its friends because the app can't search that queue:
@@ -182,6 +191,8 @@ void SetErrorListener(void (*listener)(std::string_view code, std::string_view s
 // was not a boot that failed: Finish() then reports no boot error.
 void Stopping();
 bool IsStopping();
+// Unit tests only: a test that made Orca stop itself clears it for the tests after it.
+void ClearStoppingForTests();
 // At exit: reports a boot error if the game never reached a frame, no reason was given and the app
 // didn't stop it, then "ended". Returns ExitCode().
 int Finish();

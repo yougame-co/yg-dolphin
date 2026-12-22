@@ -208,6 +208,8 @@ private:
 
   u32 m_auto_resolution_scale = 1;
 
+  // Video thread only, including any nested backbuffer resize during a waiting present.
+  bool m_presenting_wait = false;
   RcTcacheEntry m_xfb_entry;
   // Internal resolution multiplier scaled XFB size
   MathUtil::Rectangle<int> m_xfb_rect{0, 0, MAX_XFB_WIDTH, MAX_XFB_HEIGHT};

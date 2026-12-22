@@ -36,7 +36,8 @@ COOKIE = os.environ.get("FAKE_COOKIE", ""); TICKET_SLUG = os.environ.get("FAKE_T
 # FAKE_ORCA_BUILD: the "orca build <version> [<commit>]" the page names in a real ticket (the site's
 # protocol floor refuses a listing's Orca ticket with no build, 409 orca_outdated; lib/orca-protocol.ts).
 ORCA_BUILD = os.environ.get("FAKE_ORCA_BUILD", "0.3.34").split()
-SITE = os.environ.get("FAKE_SITE", "https://yougame.co"); NO_LEAVE = os.environ.get("FAKE_NO_LEAVE") == "1"
+SITE = os.environ.get("FAKE_SITE") or os.environ.get("ORCA_SITE") or "https://staging.yougame.co"
+NO_LEAVE = os.environ.get("FAKE_NO_LEAVE") == "1"
 # FAKE_TICKET_DROP_FIRST=1: the first mpTicket gets no reply (the connection just closes), as when
 # the page's ticket never comes back.
 DROP_FIRST = os.environ.get("FAKE_TICKET_DROP_FIRST") == "1"

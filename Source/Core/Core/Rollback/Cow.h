@@ -90,6 +90,10 @@ void Drop(u64 id);
 // With `blocks`, also its block map, the same as RamChecksum's.
 std::optional<u64> Checksum(u64 id, std::vector<u16>* blocks = nullptr);
 
+// Worker only. A full copy yields to faults and restores between batches. Eviction, rewind
+// or disarm cancels the copy rather than delaying the CPU or using a newer snapshot.
+bool CopyRam(u64 id, std::vector<u8>* mem1, std::vector<u8>* mem2);
+
 // The same checksum and block map, hashed on a worker thread so the caller's frame doesn't pay
 // for all of RAM. The worker takes the lock for one batch of pages at a time, so writes, restores
 // and drops can land between batches; each batch reads each page as it was at `id` then. False

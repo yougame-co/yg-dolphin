@@ -876,6 +876,14 @@ void Presenter::UpdateDrawRectangle()
     m_layout_box = layout.box;
     m_layout_applied = std::move(layout.hint);
   }
+  // No game picture to fit. Replay may still be writing VI timings on the CPU. This also
+  // covers SetBackbuffer during BindBackbuffer, before either aspect or widescreen reads VI.
+  if (m_presenting_wait)
+  {
+    m_target_rectangle = PlaceInBox(m_layout_box, static_cast<int>(std::round(m_layout_box.w)),
+                                    static_cast<int>(std::round(m_layout_box.h)));
+    return;
+  }
   const float draw_aspect_ratio = CalculateDrawAspectRatio();
 
   // Update aspect ratio hack values
@@ -1093,7 +1101,9 @@ void Presenter::RepresentWaiting()
     return;
   // Never the last frame: a launch joiner's own boot runs unseen.
   RcTcacheEntry last = std::exchange(m_xfb_entry, nullptr);
+  m_presenting_wait = true;
   Present();
+  m_presenting_wait = false;
   m_xfb_entry = std::move(last);
 }
 

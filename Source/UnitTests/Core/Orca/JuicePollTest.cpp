@@ -5,6 +5,13 @@
 
 #include "JuicePollHarness.h"
 
+#ifdef _WIN32
+TEST(OrcaJuicePoll, LeavingKeepsSocketsAliveUntilTheLastPollReturns)
+{
+  EXPECT_TRUE(OrcaJuicePollRetire());
+}
+#endif
+
 TEST(OrcaJuicePoll, DroppedDatagramContinuesToNextDatagram)
 {
   const auto result = OrcaJuicePollRun(1, 0, 1);

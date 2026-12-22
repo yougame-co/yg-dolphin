@@ -10,9 +10,11 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <xxh3.h>
 
 #include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
+#include "Common/Swap.h"
 #include "Core/Core.h"
 #include "Core/Orca/LocalStore.h"
 #include "Core/Orca/Profile.h"
@@ -354,6 +356,60 @@ std::u16string BrawlTag(std::string_view username, bool view_names)
     // Anything else, including every byte of non-ASCII characters, is dropped.
   }
   return tag;
+}
+
+std::string FighterTagText(std::span<const u8> texture)
+{
+  // RSBE01 rev 2 / Project+: 100x20 I4 (0x4e0 bytes), a 0x20 heap header, then the
+  // message commands for a 100x20 name plate with 40px lettering, terminated by 0x01.
+  constexpr size_t message = 0x500;
+  constexpr u8 commands[] = {0x1a, 0, 0x17, 0, 0, 0, 0, 0, 100, 0, 20, 0x18, 0, 0x30, 0x18, 0,
+                             3, 0x0d, 40, 40, 0x0f, 0xff, 0, 5, 1, 0x0c, 0xff, 0xff, 0xff, 0xff, 2, 2};
+  constexpr size_t text = message + sizeof(commands);
+  if (texture.size() < text + TAG_CHARS + 1 ||
+      !std::ranges::equal(texture.subspan(message, sizeof(commands)), commands))
+    return {};
+  std::string tag;
+  for (const u8 c : texture.subspan(text, TAG_CHARS + 1))
+  {
+    if (c == 1)
+      return tag;
+    if (c < 0x20 || c > 0x7e)
+      break;
+    tag.push_back(static_cast<char>(c));
+  }
+  return {};
+}
+
+u64 FighterTagKey(std::span<const u8> mem1, std::span<const u8> mem2, u32 address,
+                  std::string_view name)
+{
+  // Called only for a validated plate. Include the terminating command, but never padding or
+  // bytes from the next allocation. Different ports can wear identical names.
+  const auto message = mem1.subspan(address + 0x500, 32 + name.size() + 1);
+  u64 key = XXH3_64bits_withSeed(message.data(), message.size(), address);
+  // As in OnlineRules, g_GameGlobal + 8 -> gmGlobalModeMelee. Include the four ordered
+  // gmPlayerInitData team bytes, names and tag indices. The message alone decides what to draw.
+  const auto follow = [&](std::span<const u8> src, size_t offset) -> std::span<const u8> {
+    if (offset + 4 > src.size())
+      return {};
+    const u32 ptr = Common::swap32(src.data() + offset);
+    if (ptr >= 0x80000000 && ptr - 0x80000000 < mem1.size())
+      return mem1.subspan(ptr - 0x80000000);
+    if (ptr >= 0x90000000 && ptr - 0x90000000 < mem2.size())
+      return mem2.subspan(ptr - 0x90000000);
+    return {};
+  };
+  const auto melee = follow(follow(mem1, GAME_GLOBAL - 0x80000000), 8);
+  if (melee.size() >= 0x98 + 4 * 0x5c)
+  {
+    for (size_t i = 0; i < 4; ++i)
+    {
+      const auto port = melee.subspan(0x98 + i * 0x5c + 0x0b, 0x1c - 0x0b);
+      key = XXH3_64bits_withSeed(port.data(), port.size(), key);
+    }
+  }
+  return key;
 }
 
 int ApplyNameTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports, bool view_names)
