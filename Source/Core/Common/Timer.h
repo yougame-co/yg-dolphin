@@ -22,6 +22,9 @@ public:
 
   // The rest of these functions probably belong somewhere else
   static u64 GetLocalTimeSinceJan1970();
+  // The same from the C runtime, which follows TZ: what GetLocalTimeSinceJan1970 returns on every
+  // platform but MSVC, and on MSVC when its time zone database can't name the zone.
+  static u64 GetLocalTimeSinceJan1970FromCRuntime();
 
   static void IncreaseResolution();
   static void RestoreResolution();

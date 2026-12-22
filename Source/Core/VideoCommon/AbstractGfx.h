@@ -6,6 +6,7 @@
 #include "Common/HookableEvent.h"
 #include "Common/MathUtil.h"
 
+#include "VideoCommon/BroadcastPresentation.h"
 #include "VideoCommon/RenderState.h"
 
 #include <array>
@@ -109,6 +110,14 @@ public:
 
   // Presents the backbuffer to the window system, or "swaps buffers".
   virtual void PresentBackbuffer() {}
+
+  // Only for backends eligible to submit deferred broadcast work with the window present.
+  // Override if a present can leave commands pending on a usable device.
+  virtual VideoCommon::PresentSubmission PresentBackbufferForBroadcast()
+  {
+    PresentBackbuffer();
+    return VideoCommon::PresentSubmission::Submitted;
+  }
 
   // Shader modules/objects.
   virtual std::unique_ptr<AbstractShader>
