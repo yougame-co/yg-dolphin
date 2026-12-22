@@ -30,7 +30,8 @@ SECS = float(opt("--secs", "25")); PAD_HZ = float(opt("--pad-hz", "125")); LOG =
 # --invite CODE: hello names a friend's room, so Orca joins it instead of hosting.
 INVITE = opt("--invite", None)
 LEAVE = "--no-leave" not in opts
-SITE = os.environ.get("ORCA_SITE", "https://yougame.co"); SLUG = "orca-stdio-test"
+SITE = os.environ.get("ORCA_SITE") or "https://staging.yougame.co"
+SLUG = "orca-stdio-test"
 TICKET_FIELDS = {"id", "type", "players", "mode", "ranked", "room", "lobby"}
 
 start = time.time()
@@ -46,7 +47,7 @@ def log(source, text):
         if logf: logf.write(line + "\n"); logf.flush()
         elif source != "orca-log": print(line, flush=True)
 
-env = dict(os.environ, ORCA_SESSION="1", YOUGAME_STDIO="1", YOUGAME_GAME=SLUG,
+env = dict(os.environ, ORCA_SITE=SITE, ORCA_SESSION="1", YOUGAME_STDIO="1", YOUGAME_GAME=SLUG,
            SDL_JOYSTICK_HIDAPI="0", SDL_HIDAPI_LIBUSB="0")
 env.pop("YOUGAME_BRIDGE", None); env.pop("YOUGAME_TOKEN", None); env.pop("ORCA_TEST_DEV_GAME", None)
 if "--embed" not in orca:
@@ -73,7 +74,7 @@ def ticket(msg):
     try:
         return json.loads(urllib.request.urlopen(req, timeout=15).read())
     except urllib.error.HTTPError as e:
-        problems.append(f"dev ticket refused: HTTP {e.code} {e.read()[:200]!r}")
+        problems.append(f"dev ticket refused: HTTP {e.code}")
         return None
 
 def request(line):

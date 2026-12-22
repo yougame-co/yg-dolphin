@@ -1010,6 +1010,45 @@ void ChecksumWorker(u64 id)
 }
 }  // namespace
 
+bool CopyRam(u64 id, std::vector<u8>* mem1, std::vector<u8>* mem2)
+{
+  Tracker& t = T();
+  std::vector<const u8*> pages;
+  std::vector<u8> scratch;
+  size_t area = 0;
+  for (auto* out : {mem1, mem2})
+  {
+    size_t bytes;
+    {
+      std::lock_guard lock(t.lock);
+      if (!t.log || !t.log->Has(id) || t.areas.size() != 2)
+        return false;
+      bytes = t.areas[area].size;
+    }
+    out->resize(bytes);
+    size_t offset = 0;
+    while (offset < bytes)
+    {
+      t.lock.LockBehindOthers();
+      std::lock_guard lock(t.lock, std::adopt_lock);
+      if (!t.log || !t.log->Has(id))
+        return false;
+      const size_t first = t.area_first_page[area] + offset / t.page_size;
+      const size_t count = std::min(bytes - offset, CHECKSUM_BATCH_BYTES) / t.page_size;
+      if (!count)
+        return false;
+      PagesAt(t, id, first, first + count, &pages, &scratch);
+      for (const u8* page : pages)
+      {
+        std::memcpy(out->data() + offset, page, t.page_size);
+        offset += t.page_size;
+      }
+    }
+    ++area;
+  }
+  return true;
+}
+
 bool StartChecksum(u64 id)
 {
   Tracker& t = T();

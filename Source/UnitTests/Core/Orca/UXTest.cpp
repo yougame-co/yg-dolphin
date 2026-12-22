@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,10 +37,13 @@
 #include "Common/ScopeGuard.h"
 #include <gtest/gtest.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include "Core/Orca/Session/Events.h"
 #include "Core/Core.h"
 #include "Core/Orca/Bridge.h"
+#include "Core/Orca/Session/Keyframe.h"
+#include "Core/Rollback/OnlineMatch.h"
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Chat.h"
@@ -54,6 +58,7 @@
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/OverlayKey.h"
 #include "Core/Orca/UX/YgOrbDraw.h"
+#include "Core/Rollback/OnlineMatch.h"
 #include "Core/Rollback/Rollback.h"
 #include "InputCommon/GCPadStatus.h"
 #include "VideoCommon/OnScreenDisplay.h"
@@ -745,12 +750,163 @@ protected:
     io.DisplaySize = ImVec2(width, height);
     io.DeltaTime = 1.0f / 60;
     ImGui::NewFrame();
-    OSD::DrawHostOverlay();
+    OSD::DrawMessagesAndHostOverlay();
     ImGui::Render();
     return ImGui::GetDrawData()->TotalVtxCount;
   }
+  std::string JoinLine()
+  {
+    ImGui::GetIO().DisplaySize = ImVec2(1280, 720);
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    OSD::DrawMessages();
+    std::string line = m_context->LogBuffer.c_str();
+    ImGui::LogFinish();
+    ImGui::Render();
+    return line;
+  }
+
   ImGuiContext* m_context = nullptr;
 };
+
+TEST_F(OrcaUXOverlayDraw, JoiningLineDrawsEverySecondWithoutGameFrames)
+{
+  using namespace std::chrono_literals;
+  using namespace Rollback::OnlineMatch;
+  OSD::ClearMessages();
+  Common::ScopeGuard cleanup([] {
+    OSD::ClearMessages();
+    Orca::Status::EndJoinProgress();
+  });
+  JoinProgress progress;
+  progress.Load(std::make_shared<std::atomic<bool>>(true), 0, 8000);
+  JoinTextPacer line;
+  std::vector<std::string> draws;
+  const auto present = [&] { draws.push_back(JoinLine()); };
+
+  // No regular presents. At 100 fps the first two seconds round to the same percentage.
+  const auto start = JoinTextPacer::Clock::time_point{};
+  for (int frame = 0; frame < 8000; ++frame)
+  {
+    progress.Rebuild(frame);
+    line.Show("Di", progress.Percent(), start + frame * 10ms, progress.MultiPeer(), false, present);
+  }
+  progress.Verified();
+  int last = 50;
+  for (int frame = 8000; frame < 9000; ++frame)
+  {
+    progress.Chase(frame, 9000, true, last);
+    line.Show("Di", progress.Percent(), start + frame * 10ms, progress.MultiPeer(), false, present);
+  }
+  ASSERT_EQ(draws.size(), 90u);
+  for (int second = 0; second < 90; ++second)
+  {
+    const int percent = second < 80 ? 50 + second / 2 : 90 + second - 80;
+    EXPECT_NE(draws[second].find(JoiningText("Di", percent)), std::string::npos) << second;
+  }
+}
+
+TEST_F(OrcaUXOverlayDraw, JoiningVerificationAndHistoryWaitWithoutRunnableFrames)
+{
+  using namespace std::chrono_literals;
+  using namespace Rollback::OnlineMatch;
+  Common::ScopeGuard cleanup([] {
+    OSD::ClearMessages();
+    Orca::Status::EndJoinProgress();
+  });
+  for (const bool promote : {false, true})
+  {
+    OSD::ClearMessages();
+    auto roster = std::make_shared<std::atomic<bool>>(!promote);
+    JoinProgress progress;
+    progress.Load(roster, 0, 100);
+    JoinTextPacer line;
+    const auto start = JoinTextPacer::Clock::time_point{};
+    std::vector<std::string> draws;
+    const auto poll = [&](std::chrono::milliseconds elapsed) {
+      progress.PollRoster();
+      return line.Show("Di", progress.Percent(), start + elapsed, progress.MultiPeer(), false,
+                       [&] { draws.push_back(JoinLine()); });
+    };
+    progress.Rebuild(99);
+    EXPECT_EQ(poll(0ms), !promote);
+    if (!promote)
+    {
+      ASSERT_EQ(draws.size(), 1u);
+      EXPECT_NE(draws.back().find("89%"), std::string::npos);
+    }
+    draws.clear();
+    progress.Verified();
+    EXPECT_EQ(poll(200ms), !promote);
+    EXPECT_EQ(draws.size(), promote ? 0u : 1u);
+    *roster = true;
+    // A pair becomes eligible while still stalled. The stall must never alternate with an XFB.
+    const auto first = promote ? 210ms : 200ms;
+    for (auto elapsed = 210ms; elapsed <= first + 3s; elapsed += 10ms)
+    {
+      ASSERT_TRUE(poll(elapsed));
+      ASSERT_EQ(draws.size(), 1u + static_cast<std::size_t>((elapsed - first) / 1s));
+    }
+    for (const auto& text : draws)
+      EXPECT_NE(text.find(JoiningText("Di", 90)), std::string::npos);
+    line.Stop();
+    EXPECT_FALSE(poll(5s));
+    EXPECT_EQ(draws.size(), 4u);
+  }
+}
+
+TEST_F(OrcaUXOverlayDraw, JoiningRenewsUnchangedLineAndStopsBeforePlug)
+{
+  using namespace std::chrono_literals;
+  using namespace Rollback::OnlineMatch;
+  OSD::ClearMessages();
+  Common::ScopeGuard cleanup([] { OSD::ClearMessages(); });
+  JoinTextPacer line;
+  const auto start = JoinTextPacer::Clock::time_point{};
+  int presents = 0;
+  const auto present = [&] {
+    ++presents;
+    EXPECT_NE(JoinLine().find(JoiningText("Di", 99)), std::string::npos);
+  };
+  EXPECT_TRUE(line.Show("Di", 99, start, true, false, present));
+  OSD::ClearMessages();  // Model expiry independently of the pacer's simulated clock.
+  EXPECT_TRUE(line.Show("Di", 99, start + 91s, true, false, present));
+  ASSERT_EQ(presents, 2);
+  auto pending = line.Guard(present);
+  ASSERT_TRUE(pending);
+  EXPECT_FALSE(line.Guard(present));  // One queued request is enough.
+  // At local plug frame 1000 the three-machine port is still skipping (authority 1001).
+  EXPECT_FALSE(line.Show("Di", 99, start + 92s, true, true, present));
+  pending();
+  EXPECT_FALSE(line.Show("Di", 99, start + 93s, true, false, present));
+  EXPECT_EQ(presents, 2);
+}
+
+TEST(OrcaJoinText, DeferredRedrawCannotCrossReplacementStopOrDestruction)
+{
+  using Rollback::OnlineMatch::JoinTextPacer;
+  int presents = 0;
+  const auto draw = [&] { ++presents; };
+  std::function<void()> stale;
+  {
+    JoinTextPacer line;
+    auto old = line.Guard(draw);
+    line.Reset();
+    auto current = line.Guard(draw);
+    old();
+    EXPECT_EQ(presents, 0);
+    current();
+    EXPECT_EQ(presents, 1);
+    auto stopped = line.Guard(draw);
+    line.Stop();
+    stopped();
+    EXPECT_FALSE(line.Guard(draw));
+    line.Reset();
+    stale = line.Guard(draw);
+  }
+  stale();
+  EXPECT_EQ(presents, 1);
+}
 
 // Any picture size, even 0 px, draws without an ImGui assert: a window shrunk to a few pixels
 // would otherwise round the overlay's text to 0 px. The overlay draws only in pictures at least
@@ -905,6 +1061,99 @@ TEST_F(OrcaUXOverlayDraw, ToastsShowWhileTheButtonIsParkedOutOfView)
   EXPECT_EQ(ImGuiAssertFailures(), failures);
 }
 
+TEST_F(OrcaUXOverlayDraw, JoiningPercentClearsConnectionOnFirstOnlineFrame)
+{
+  const auto previous = Orca::Events::GetLinkStats();
+  Common::ScopeGuard cleanup([&] {
+    Orca::Events::PublishLinkStats(previous);
+    SetStats(Stats::Off);
+    SetOsdTop(0);
+    YgOrb::Apply(*YgOrb::ParseOrb("orb off"));
+    OSD::ClearMessages();
+  });
+  OSD::ClearMessages();
+  auto& io = ImGui::GetIO();
+  io.IniFilename = nullptr;
+  io.Fonts->Clear();
+  const auto font = std::filesystem::path(__FILE__).parent_path() /
+                    "../../../../Data/Sys/Resources/OSD_Font.ttf";
+  ASSERT_TRUE(io.Fonts->AddFontFromFileTTF(font.string().c_str()));
+
+  // Keep the same context and width timer through the high-DPI to small-window transition.
+  struct Window
+  {
+    int w, h;
+    float scale;
+  };
+  for (const auto [w, h, scale] : std::array<Window, 11>{{
+           {1280, 720, 2}, {512, 288, 1}, {320, 180, 1}, {375, 211, 1}, {448, 252, 1.25f},
+           {512, 288, 1.5f}, {640, 360, 2}, {750, 422, 2}, {1280, 720, 1}, {1920, 1080, 1},
+           {2560, 1440, 1}}})
+  {
+    auto& style = ImGui::GetStyle();
+    style = {};
+    style.FontSizeBase = 13.f;
+    style.FontScaleMain = scale;
+    style.ScaleAllSizes(scale);
+    io.DisplayFramebufferScale = ImVec2(scale, scale);
+    const std::array<std::string, 4> placements{
+        "orb off", "orb 32767 32767 40 0 1 0", "orb 16 16 40 0 0 0",
+        fmt::format("orb {} 16 40 0 0 0", w - 56)};
+    for (const auto& placement : placements)
+    {
+      YgOrb::Apply(*YgOrb::ParseOrb(placement));
+      for (const int top : {0, 70})
+      {
+        SetOsdTop(top);
+        for (const bool stats : {false, true})
+        {
+          SCOPED_TRACE(fmt::format("{}x{} {} {} stats={}", w, h, placement, top, stats));
+          SetStats(stats ? Stats::Full : Stats::Off);
+          const auto text = Rollback::OnlineMatch::JoiningText(stats ? std::string(24, 'W') : "Di", 91);
+          OSD::AddTypedMessage(OSD::MessageType::OrcaJoin, text, 60000);
+          Orca::Events::PublishLinkStats({});
+          Frame(w, h);
+          Frame(w, h);
+          Orca::Events::LinkStats link;
+          link.online = true;
+          Orca::Events::PublishLinkStats(link);
+          ImGui::NewFrame();
+          ImGui::LogToBuffer();
+          OSD::DrawMessagesAndHostOverlay();
+          EXPECT_NE(std::string_view(m_context->LogBuffer.c_str()).find("91%"), std::string_view::npos);
+          ImGui::LogFinish();
+          ImGui::Render();
+
+          const ImGuiWindow* line = ImGui::FindWindowByName("osd_0");
+          ASSERT_TRUE(line && line->Active);
+          EXPECT_GE(line->Pos.y, top);
+          EXPECT_LE(line->Pos.x + line->Size.x, w);
+          EXPECT_LE(line->Pos.y + line->Size.y, h);
+          EXPECT_LE(line->ContentSize.x, line->Size.x - 2 * style.WindowPadding.x + 1);
+          const auto view = YgOrb::HostView(YgOrb::NowMs());
+          const auto button = YgOrb::ButtonBox(view);
+          if (YgOrb::ButtonShown(view))
+            EXPECT_GE(line->Pos.y, button.max.y);
+          int bars = 0;
+          for (const ImDrawVert& v : ImGui::GetForegroundDrawList()->VtxBuffer)
+          {
+            if (v.col != IM_COL32(96, 206, 255, 255))
+              continue;
+            ++bars;
+            EXPECT_LT(v.pos.y, line->Pos.y);
+            EXPECT_GE(v.pos.x, 0);
+            EXPECT_LE(v.pos.x, w);
+            if (YgOrb::ButtonShown(view))
+              EXPECT_TRUE(v.pos.x < button.min.x || v.pos.x > button.max.x ||
+                          v.pos.y < button.min.y || v.pos.y > button.max.y);
+          }
+          ASSERT_GT(bars, 0);
+        }
+      }
+    }
+  }
+}
+
 // Dolphin's messages start below whichever YouGame button holds the top left: Orca's own, or the
 // one the app's overlay draws over Orca (embed `osd-top N`, in the view's physical pixels, which are
 // the backbuffer's). With neither, with Orca's parked out of view and no `osd-top`, or with an
@@ -930,19 +1179,8 @@ TEST_F(OrcaUXOverlayDraw, MessagesStartBelowTheAppsOwnButton)
   EXPECT_FLOAT_EQ(CornerTop(100, 18, 70, 7.2f), 118);
   EXPECT_FLOAT_EQ(CornerTop(0, 18, OsdTopPixels(721, 720), 7.2f), 18);
   OSD::AddMessage("Couldn't join: a test line", 60000);
-  // The message's bottom edge: a frame for the overlay to place the messages, then one drawing
-  // them, each in OnScreenUI's order.
   const auto bottom = [] {
-    for (int i = 0; i < 2; ++i)
-    {
-      ImGuiIO& io = ImGui::GetIO();
-      io.DisplaySize = ImVec2(1280, 720);
-      io.DeltaTime = 1.0f / 60;
-      ImGui::NewFrame();
-      OSD::DrawMessages();
-      OSD::DrawHostOverlay();
-      ImGui::Render();
-    }
+    Frame(1280, 720);
     return OSD::MessagesBottom();
   };
   // ImGui fits a new window's size over its first frames.
@@ -2074,6 +2312,38 @@ TEST(OrcaUXNameTags, JoinedPortsGetTheirTagOnTheCharacterSelect)
   EXPECT_EQ(m.writes, writes);
 }
 
+TEST(OrcaUXNameTags, FighterTagsMatchAfterNetworkReplay)
+{
+  using namespace Orca::Net;
+  using Ports = std::vector<Orca::Events::PortInfo>;
+  const Ports ports{{0, "Di", false}, {1, "Bo", true}};
+  FakeBrawl seated;
+  seated.Join(0);
+  seated.Join(1);
+  FakeBrawl rebuilt = seated;
+  ReplayArchive archive;
+  archive.first_frame = 0;
+  auto& css = archive.frames.emplace_back();
+  css.ports = std::make_shared<const Ports>(SyncedPorts(ports));
+  archive.boundary.ports = css.ports;
+  {
+    ReplayScope live(&css, false);
+    NameTagsFrame(seated, ports, ports, nullptr, {}, 0);
+  }
+  ReplayArchive received;
+  int target = 0;
+  ASSERT_TRUE(UnpackKeyframe(PackKeyframe(1, archive), &target, &received));
+  ASSERT_EQ(target, 1);
+  {
+    auto& frame = received.frames.front();
+    ReplayScope network(&frame, true, true);
+    NameTagsFrame(rebuilt, *frame.ports, *frame.ports, nullptr, {}, 0);
+  }
+  EXPECT_EQ(seated.TagName(seated.NameId(0)), u"DI");
+  EXPECT_EQ(seated.TagName(seated.NameId(1)), u"BO");
+  EXPECT_EQ(seated.bytes, rebuilt.bytes);
+}
+
 TEST(OrcaUXNameTags, ReusesTheSameNameAndLeavesAChosenTagAlone)
 {
   FakeBrawl m;
@@ -2379,6 +2649,176 @@ void Wear(FakeBrawl& m, int port, int slot)
   m.W32(FakeBrawl::Area(port) + 0x1C8, static_cast<u32>(slot));
 }
 }  // namespace
+
+TEST(OrcaUXNameTags, FirstPredictionAfterCatchUpPreservesConfirmedTagInRecording)
+{
+  using namespace Orca::Net;
+  struct Guest final : Orca::Net::Game, Transport
+  {
+    FakeBrawl memory;
+    std::map<int, FakeBrawl> saved;
+    std::vector<Packet> incoming;
+
+    void Send(const Packet&) override {}
+    std::vector<Packet> Receive() override { return std::exchange(incoming, {}); }
+    bool Connected() const override { return true; }
+    bool Save(int frame) override
+    {
+      saved.insert_or_assign(frame, memory);
+      if (saved.size() > 12)
+        saved.erase(saved.begin());
+      return true;
+    }
+    bool Load(int frame) override
+    {
+      if (!saved.contains(frame))
+        return false;
+      memory = saved.at(frame);
+      saved.erase(saved.upper_bound(frame), saved.end());
+      return true;
+    }
+    void SetPads(int frame, const Pads& pads) override
+    {
+      ReplayRecordingScope::RecordPads(frame, pads);
+    }
+    void SetResimulating(bool) override {}
+    void ResetPacing() override {}
+    std::optional<u64> SnapshotChecksum(int frame) override
+    {
+      if (!saved.contains(frame))
+        return std::nullopt;
+      return saved.at(frame).NameId(0);
+    }
+    double SaveMs() const override { return saved.empty() ? 0.0 : 10.0; }
+  } guest;
+
+  Orca::Net::Config config;
+  config.seats = MAX_SEATS;
+  config.local_seat = 2;
+  config.authority_seat = 0;
+  config.start_frame = 360;
+  config.plan.emplace();
+  (*config.plan)[0] = {0, NEVER, 0};
+  config.per_peer_inputs = true;
+  config.max_rollback = config.authority_ack_window = config.widest_rollback = 10;
+  config.confirmed_snapshot_every = 1;
+  config.time_sync = false;
+  Session session(config, guest, guest);
+  session.SetValuesHeld(4);
+
+  Packet host;
+  host.seat = 0;
+  host.sequence = 1;
+  host.current_frame = 502;
+  host.roster.emplace();
+  (*host.roster)[0] = {0, NEVER, 0};
+  (*host.roster)[1] = {340, NEVER, 310};
+  (*host.roster)[2] = {NEVER, NEVER, 480};
+  host.history_seat = 2;
+  host.history_first = 360;
+  host.history.assign(120, Pads{Pad{}, Pad{}, UNPLUGGED_PAD, UNPLUGGED_PAD});
+  host.first_frame = 480;
+  host.pads.resize(25);
+  host.ack[1] = 504;
+  host.history_ack = 501;
+  host.start_gate = std::make_pair(482, NEVER);
+  Packet peer;
+  peer.seat = 1;
+  peer.sequence = 1;
+  peer.current_frame = 481;
+  peer.first_frame = 480;
+  peer.pads.resize(3);
+  peer.history_ack = 480;
+  guest.incoming = {host, peer};
+
+  auto layout = FakeBrawl::CONTROLS;
+  layout[0] = 2;  // L jumps.
+  using Ports = std::vector<Orca::Events::PortInfo>;
+  const Ports ports{{0, "Alice", true, Profile(1, layout)}, {1, "Dana", true}};
+  ReplayArchive archive;
+  archive.first_frame = config.start_frame;
+  const ReplayRecordingScope recording(&archive);
+  const auto hook = [&](int frame, bool rerun) {
+    auto* record = ReplayRecordingScope::Frame(frame);
+    record->ports = std::make_shared<const Ports>(SyncedPorts(ports));
+    const ReplayScope scope(record, rerun);
+    NameTagsFrame(guest.memory, ports, ports, nullptr, {}, 0);
+  };
+  for (int frame = config.start_frame; frame <= 482; ++frame)
+  {
+    if (frame == 480)
+      guest.memory.Join(0);
+    hook(frame, false);  // The online hook runs before the snapshot.
+    const auto step = session.OnBoundary(frame - 1, Pad{});
+    ASSERT_EQ(step.kind, StepKind::Run) << session.Error();
+    ASSERT_EQ(step.frame, frame);
+  }
+  ASSERT_TRUE(session.CatchingUp());
+  ASSERT_EQ(session.ConfirmedFrame(), 482);
+  ASSERT_EQ(session.GetStats().snapshot_every, 4);
+  ASSERT_EQ(guest.saved.at(480).NameId(0), 0);
+  ASSERT_TRUE(archive.At(480)->tag_assignments);
+  ASSERT_EQ(archive.At(480)->tag_assignments->size(), 1u);
+
+  // At 15 frames RTT the host can schedule our seat while still 21 frames ahead.
+  // Prediction starts immediately, before the seat plugs in. Peer 1's pad is late.
+  ++host.sequence;
+  ++host.current_frame;
+  (*host.roster)[2].plug_from = 544;
+  host.start_gate->second = 544;
+  host.history.clear();
+  host.history_seat = -1;
+  guest.incoming = {host};
+  hook(483, false);
+  const auto predicted = session.OnBoundary(482, Pad{});
+  ASSERT_EQ(predicted.kind, StepKind::Run) << session.Error();
+  ASSERT_FALSE(session.CatchingUp());
+  ASSERT_EQ(archive.At(483)->pads[1][0], 0);
+  ++peer.sequence;
+  peer.first_frame = 483;
+  peer.current_frame = 484;
+  peer.pads[0][0] = 1;
+  guest.incoming = {peer};
+  hook(484, false);
+  auto step = session.OnBoundary(483, Pad{});
+  ASSERT_EQ(step.kind, StepKind::Rollback) << session.Error();
+  // If confirmed saves were spaced four frames apart we'd repeat 480's hook on
+  // its own writes. The tag is already worn, so the recorded assignment disappears.
+  EXPECT_EQ(step.frame, 482);
+  hook(step.frame, true);
+  while (session.Resimulating())
+  {
+    hook(step.frame + 1, true);
+    step = session.OnBoundary(step.frame, Pad{});
+    ASSERT_EQ(step.kind, StepKind::Run) << session.Error();
+  }
+  ASSERT_EQ(archive.At(483)->pads[1][0], 1);
+  ASSERT_EQ(guest.memory.NameId(0), 0);
+
+  // A recorder starting now publishes the corrected history under seat labels.
+  ReplayStreamInfo info{"orca2:test", "0123456789abcdef", "RSBE01", 123, archive.first_frame,
+                        2, "abc123", true};
+  for (auto& frame : archive.frames)
+    frame.ports = std::make_shared<const Ports>(RecordingPorts(*frame.ports));
+  const auto bytes = PackReplayStream(info, archive, {{480, 123}});
+  ReplayStreamReader reader;
+  std::string error;
+  ASSERT_TRUE(reader.Feed(bytes.data(), bytes.size(), &error)) << error;
+  ASSERT_TRUE(reader.Complete());
+  const auto& assignments = reader.Archive().At(480)->tag_assignments;
+  ASSERT_TRUE(assignments);
+  EXPECT_EQ(*assignments, (std::vector<TagAssignment>{{0, 0, true, true}}));
+  FakeBrawl played;
+  played.Join(0);
+  for (int i = 480; i <= 484; ++i)
+  {
+    auto frame = *reader.Archive().At(i);
+    const ReplayScope playback(&frame, true, true, false, true);
+    NameTagsFrame(played, *frame.ports, *frame.ports, nullptr, {}, 0);
+  }
+  EXPECT_EQ(played.NameId(0), 0);
+  EXPECT_EQ(TagLayout(played, 0), layout);
+}
 
 TEST(OrcaUXNameTags, APortsOwnControlsGoIntoTheTagItGets)
 {
@@ -5581,4 +6021,14 @@ TEST(OrcaUXControllers, InvalidOptionalSeatKeepsTheSnapshotAndItsOtherAssignment
     EXPECT_EQ(multiple[0]->index, 3);
     EXPECT_FALSE(multiple[1]);
   }
+}
+
+TEST(OrcaUX, JoinStateProgressSkipsRebuildAndTracksTailUntilPlug)
+{
+  using Rollback::OnlineMatch::JoinPercent;
+  constexpr int k = 60000;
+  EXPECT_EQ(JoinPercent(50, k, k, k, k + 300), 90);
+  EXPECT_EQ(JoinPercent(90, k, k, k + 150, k + 300), 95);
+  EXPECT_EQ(JoinPercent(95, k, k, k + 149, k + 330), 95);
+  EXPECT_EQ(JoinPercent(95, k, k, k + 300, k + 300), 99);
 }

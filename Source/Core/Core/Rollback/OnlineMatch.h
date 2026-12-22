@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -65,16 +67,105 @@ std::optional<int> OnBoundary(Core::System& system,
 // since.
 constexpr int KEYFRAME_FRESH_FRAMES = 30 * 60;
 
-// Wall clock only: no batching timer enters the replay or session packets.
-class FriendsBatch
+// The download accounts for 0–50. Rebuild to the keyframe, then chase the moving host.
+int JoinPercent(int previous, int origin, int keyframe, int frame, int host);
+
+// CPU-side stdout bookkeeping only. Never part of a snapshot, packet or replay.
+class PlugReports
 {
 public:
-  bool Ready(bool on_menus, int waiting, int plugging, bool recovering,
-             std::chrono::steady_clock::time_point now, int local_seats = 1);
-  void Clear() { m_until.reset(); }
+  void Update(const Orca::Net::YouGameRoom* room,
+              const std::array<Orca::Net::SeatPlan, Orca::Net::MAX_SEATS>& plan, int frame,
+              int completed = -1, std::string_view state = {});
+
 private:
-  std::optional<std::chrono::steady_clock::time_point> m_until;
+  std::optional<u64> m_room;
+  std::array<int, Orca::Net::MAX_SEATS> m_since{};
 };
+
+// CPU thread only. Once a third machine arrives, keep the paced display through plug even
+// if it leaves again. The pair's download/chase counter stays independent of rebuild lines.
+class JoinProgress
+{
+public:
+  void Load(std::shared_ptr<const std::atomic<bool>> multi_peer, int origin, int keyframe);
+  void Rebuild(int frame);
+  void Verified();
+  void PollRoster();
+  void Chase(int frame, int host, bool catching_up, int& last_percent);
+  // The highest percentage this join reached since Load (50 at Load).
+  int Percent() const { return m_high; }
+  bool MultiPeer() const { return m_paced; }
+
+private:
+  std::shared_ptr<const std::atomic<bool>> m_multi_peer;
+  int m_origin = 0;
+  int m_keyframe = 0;
+  int m_high = 50;
+  bool m_paced = false;
+};
+
+// The joiner's in-window line: "Joining Di's game..." and, once the join reports a percentage
+// (`orca state joining <pct>`), "Joining Di's game... 72%" ("Joining... 72%" without a host
+// name), clamped to 0-99. Plain ASCII: the on-screen line is dropped whole if any character
+// isn't, so the host's name keeps only its printable ASCII (ShownHostName).
+std::string JoiningText(std::string_view host, std::optional<int> percent = std::nullopt);
+// A host name the on-screen line can draw: printable ASCII only (the rest dropped), at most
+// 24 characters ("..." ends a longer one), so the percentage after it stays in view. Empty when
+// nothing drawable is left.
+std::string ShownHostName(std::string_view name);
+// Paces that line: a percentage is shown at most about once a second and never goes backwards.
+// Wall clock only, drawing only.
+class JoinTextPacer
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  // During unrendered catch-up, refresh even when a long rebuild hasn't advanced a whole percent.
+  std::optional<int> Due(int percent, Clock::time_point now, bool refresh = false);
+  // Returns whether the waiting screen owns presentation, even between redraws.
+  bool Show(std::string_view host, int percent, Clock::time_point now, bool waiting,
+            bool plugged, const std::function<void()>& redraw);
+  // Queued callbacks never reference the match. Stop revokes this join's outstanding work.
+  std::function<void()> Guard(std::function<void()> present);
+  void Stop();
+  void Reset();
+
+private:
+  struct Redraw;
+  std::shared_ptr<Redraw> m_redraw;
+  bool m_ever_refreshed = false;
+  bool m_stopped = false;
+  int m_shown = -1;
+  std::optional<Clock::time_point> m_at;
+};
+
+// Wall clock only: no batching timer enters the replay or session packets.
+// The host gathers friends arriving close together into one capture, so a group invite isn't
+// split into catch-ups one after another. Nothing tells Orca which friends are still coming (the
+// room keeps pending invites to itself), so the window is a short grace from the first waiting
+// friend's arrival: JOIN_GATHER, stretched to JOIN_GATHER_CAP while another friend's game is in the room
+// and hasn't said hello yet (`coming`). A friend who fills the room goes on at once, and so does
+// one who already waited out the grace (say, while the host was in a single-player mode).
+struct FriendsBatchInputs
+{
+  bool on_menus = true;
+  // Friends waiting for a keyframe, and seats taken in but not plugged in yet.
+  int waiting = 0;
+  int plugging = 0;
+  bool recovering = false;
+  std::chrono::steady_clock::time_point now{};
+  // The earliest arrival among the waiting friends.
+  std::chrono::steady_clock::time_point since{};
+  // This machine's seats (1 + co-seats), and other players' seats, waiting or seated.
+  int local_seats = 1;
+  int others = 0;
+  int coming = 0;
+};
+// Two of our PCs whose players pressed Join at the same moment reached the host 1.39 s apart
+// (run-jointime, 12-19: 3.22 s and 1.83 s from the press to the host's "arrived").
+constexpr std::chrono::milliseconds JOIN_GATHER{1500};
+constexpr std::chrono::milliseconds JOIN_GATHER_CAP{2000};
+bool FriendsBatchReady(const FriendsBatchInputs& in);
 
 // Boundary's silence policy: an empty selector retains the ordinary recovery/drop behavior.
 std::optional<std::vector<int>> FriendsMissingInputs(const Orca::Net::Session& session, bool doubles);
@@ -175,6 +266,33 @@ struct LaunchJoinBoundaryResult
 };
 // Runs the actual boundary before a launch joiner's origin, against Online's room.
 LaunchJoinBoundaryResult PumpLaunchJoinBoundaryForTest();
+
+enum class JoinStage { Download, Rebuild, Chase, WaitingForHistory };
+struct DropInLeaveResult
+{
+  bool prepared = false;            // the stage was reached
+  bool consumed = false;            // the app's leave was taken
+  bool stopped = false;             // the join was cancelled and Orca stops, nothing restored
+  bool stopping = false;            // Status::Stopping(), as the app's "quit"
+  bool own_game = false;            // kept or restored this player's own game, playing on
+  bool redraw_cancelled = false;    // queued waiting screen dropped before quit
+  bool transfer_cancelled = false;  // a keyframe download's worker ended
+  bool cleaned_up = false;          // nothing left after the later quit
+};
+// Leave on a real boundary with Online's loopback room, then quit (End).
+DropInLeaveResult PumpDropInLeaveForTest(JoinStage stage);
+
+struct GuestLeaveResult
+{
+  bool cancels = false;           // Leave would cancel the join and stop Orca
+  bool unplug_requested = false;  // Leave asked the host for a planned unplug
+  bool kept_session = false;      // still in the session until that unplug
+};
+// A guest's app Leave with `session` (given back afterwards), as TakeCommands handles it.
+// `friends_room`: the room is a multi-machine friends room (Online::RoomMultiPeerDoubles(true)).
+// `apply`: run Leave when it doesn't cancel; otherwise only report the decision.
+GuestLeaveResult PumpGuestLeaveForTest(std::unique_ptr<Orca::Net::Session>& session, bool joined,
+                                       bool friends_room, bool apply);
 
 struct ReseatResult
 {
@@ -355,6 +473,28 @@ struct FightHoldInputs
 };
 // Only a solo host's friend waits for a Versus fight/results to end.
 bool FightJoinHeld(const FightHoldInputs& in);
+// Why a host holds the friends waiting for a keyframe; what each of them is told.
+enum class JoinHold
+{
+  None,
+  // The host is in a single-player mode (UX/OnlineMenu.h DropInHeld).
+  SinglePlayer,
+  // The host is playing a match: the solo fight hold, or a doubles arrival off the menus.
+  Match,
+  // At the menus, gathering friends arriving together (FriendsBatchReady) or still plugging one in.
+  Gathering,
+};
+struct JoinHoldInputs
+{
+  // Friends wait for a keyframe; doubles arrivals wait for the host's menus.
+  bool waiting = false;
+  bool menu_waiting = false;
+  bool on_menus = false;
+  bool single_player = false;
+  bool fight_holding = false;
+  bool batch_ready = true;
+};
+JoinHold HostJoinHold(const JoinHoldInputs& in);
 // A persistent join message is renewed once per lifetime while a hold continues.
 class HoldMessageTimer
 {
@@ -742,7 +882,12 @@ int LocalSeatCount();
 std::vector<Orca::Net::Pads> PumpSoloSeatsForTest(Core::System& system,
     const std::vector<int>& co_seats, int frames, bool fresh_tail,
     const std::function<Orca::Net::Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports);
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus = false, int keyframe = -1);
+// The next friend's capture offset in the returned solo log, or -1 if capture failed.
+std::pair<int, std::vector<Orca::Net::Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Orca::Net::Pad(int)>& sample,
+    std::unique_ptr<Orca::Net::KeyframeStore> store);
 Orca::Net::Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room);
 std::optional<Orca::Net::Pad> PumpSeenLocalPadForTest(int lead,
     const std::vector<int>& co_seats, const std::function<Orca::Net::Pad(int)>& sample);

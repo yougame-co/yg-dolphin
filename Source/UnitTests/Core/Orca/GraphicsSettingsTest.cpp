@@ -10,9 +10,11 @@
 #include <gtest/gtest.h>
 
 #include "Common/Config/Config.h"
+#include "Common/StringUtil.h"
 #include "Core/Config/FreeLookSettings.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/HW/EXI/EXI_Device.h"
 #include "Core/HW/HSP/HSP_Device.h"
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
@@ -137,6 +139,75 @@ TEST_F(OrcaGraphicsSettings, NoKeyboardOrUsbDeviceFromOutside)
 
   EXPECT_FALSE(Config::Get(Config::MAIN_WII_KEYBOARD));
   EXPECT_EQ(Config::Get(Config::MAIN_USB_PASSTHROUGH_DEVICES), "");
+  EXPECT_EQ(Verify(), std::nullopt);
+}
+
+TEST_F(OrcaGraphicsSettings, ProfileCannotEnableEXIEthernet)
+{
+  using ExpansionInterface::EXIDeviceType;
+  m_profile.forced.emplace_back(Config::MAIN_SERIAL_PORT_1.GetLocation(),
+                                ValueToString(EXIDeviceType::Ethernet));
+  m_profile.forced.emplace_back(Config::MAIN_SERIAL_PORT_2.GetLocation(),
+                                ValueToString(EXIDeviceType::EthernetBuiltIn));
+  Boot();
+
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_1), EXIDeviceType::None);
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_2), EXIDeviceType::None);
+  EXPECT_EQ(Verify(), std::nullopt);
+}
+
+TEST_F(OrcaGraphicsSettings, AllEXISlotsIgnoreInheritedDevicesOnlyDuringSession)
+{
+  using ExpansionInterface::EXIDeviceType;
+  Ini(Config::MAIN_SLOT_A, EXIDeviceType::Ethernet);
+  Ini(Config::MAIN_SLOT_B, EXIDeviceType::MemoryCard);
+  CommandLine(Config::MAIN_SERIAL_PORT_1, EXIDeviceType::EthernetIPC);
+  Config::Set(Config::LayerType::LocalGame, Config::MAIN_SERIAL_PORT_2, EXIDeviceType::Ethernet);
+  Boot();
+
+  EXPECT_EQ(Config::Get(Config::MAIN_SLOT_A), EXIDeviceType::None);
+  EXPECT_EQ(Config::Get(Config::MAIN_SLOT_B), EXIDeviceType::None);
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_1), EXIDeviceType::None);
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_2), EXIDeviceType::None);
+  EXPECT_EQ(Verify(), std::nullopt);
+
+  Config::RemoveLayer(Config::LayerType::Netplay);
+  EXPECT_EQ(Config::Get(Config::MAIN_SLOT_A), EXIDeviceType::Ethernet);
+  EXPECT_EQ(Config::Get(Config::MAIN_SLOT_B), EXIDeviceType::MemoryCard);
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_1), EXIDeviceType::EthernetIPC);
+  EXPECT_EQ(Config::Get(Config::MAIN_SERIAL_PORT_2), EXIDeviceType::Ethernet);
+}
+
+TEST_F(OrcaGraphicsSettings, BootRejectsEXIMismatchWithinSessionLayer)
+{
+  using ExpansionInterface::EXIDeviceType;
+  Boot();
+  ASSERT_EQ(Verify(), std::nullopt);
+  for (const auto* info : {&Config::MAIN_SLOT_A, &Config::MAIN_SLOT_B, &Config::MAIN_SERIAL_PORT_1,
+                           &Config::MAIN_SERIAL_PORT_2})
+  {
+    Config::Set(Config::LayerType::Netplay, *info, EXIDeviceType::Ethernet);
+    const auto error = Verify();
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(info->GetLocation().key), std::string::npos);
+    Config::Set(Config::LayerType::Netplay, *info, EXIDeviceType::None);
+  }
+}
+
+TEST_F(OrcaGraphicsSettings, BootRejectsMatchingEXIOverrideAboveSession)
+{
+  using ExpansionInterface::EXIDeviceType;
+  Boot();
+  ASSERT_EQ(Verify(), std::nullopt);
+  const auto& sp2 = Config::MAIN_SERIAL_PORT_2;
+  Config::SetCurrent(sp2, EXIDeviceType::None);
+  EXPECT_EQ(Config::Get(sp2), EXIDeviceType::None);
+  const auto error = Verify();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find(sp2.GetLocation().key), std::string::npos);
+  EXPECT_NE(error->find("overridden by another config layer"), std::string::npos);
+
+  Config::DeleteKey(Config::LayerType::CurrentRun, sp2);
   EXPECT_EQ(Verify(), std::nullopt);
 }
 

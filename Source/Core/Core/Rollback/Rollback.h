@@ -13,15 +13,19 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <string>
 #include <span>
 #include <vector>
 
 #include "Common/Buffer.h"
+#include "Common/JoinLayout.h"
 #include "Common/CommonTypes.h"
 #include "InputCommon/GCPadStatus.h"
 
 class JitInterface;
+struct VideoPin;
 
 namespace Core
 {
@@ -100,8 +104,25 @@ enum class CodeKept
 
 // A full machine image at a frame boundary: the keyframe a host sends to a player joining mid-game.
 // NAND contents are sent separately.
+struct DeviceSnapshot
+{
+  Common::UniqueBuffer<u8> state;
+  size_t state_size = 0;
+  std::vector<u8> l1_cache;
+  Common::JoinLayout layout;
+  std::shared_ptr<VideoPin> video;
+};
+
 struct MachineImage
 {
+  std::shared_ptr<const DeviceSnapshot> pin;
+  Common::JoinLayout layout;
+  std::vector<u8> video;
+  bool network = false;
+  bool prepared = false;
+  std::string header;
+  u64 nand = 0;
+  bool Materialize();
   std::vector<u8> state;
   std::vector<u8> mem1;
   std::vector<u8> mem2;
@@ -118,7 +139,9 @@ public:
   SnapshotRing& operator=(const SnapshotRing&) = delete;
 
   // Returns true when the save had to allocate (a slot's first use, or a bigger state).
-  bool Save(Core::System& system, s64 frame);
+  bool Save(Core::System& system, s64 frame, bool portable = false);
+  // Share the immutable device buffer. Only the worker waits for video or copies RAM.
+  u64 BeginExport(s64 frame, MachineImage* image) const;
   // Restores the snapshot taken at `frame`; false if missing or the state or NAND fails to restore.
   // Only call from the frame-boundary hook: snapshots resume at the hook's pc, so loading elsewhere
   // would run the boundary twice.
@@ -154,9 +177,8 @@ private:
     s64 frame = -1;
     std::vector<u8> mem1;
     std::vector<u8> mem2;
-    std::vector<u8> l1_cache;
-    Common::UniqueBuffer<u8> state;
-    std::size_t state_size = 0;
+    std::shared_ptr<DeviceSnapshot> devices = std::make_shared<DeviceSnapshot>();
+    std::vector<u8> imported_video;
     u64 nand_journal_mark = 0;  // NAND journal position at save time
     // Copy-on-write snapshot id for MEM1/MEM2, or 0 when they are copied into mem1/mem2.
     u64 cow_id = 0;

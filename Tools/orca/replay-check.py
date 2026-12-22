@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 import replay_stream
 
@@ -73,7 +74,10 @@ def watch_url():
                                  headers={"content-type": "application/json"})
     reply = json.loads(urllib.request.urlopen(req, timeout=10).read())
     base = reply["url"].replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
-    return f"{base}{reply['watch']}?ticket={reply['ticket']}"
+    path = f"/watch/{ROOM}"
+    if reply.get("watch") != path or not reply.get("ticket"):
+        raise ValueError("invalid watch ticket reply")
+    return f"{base}{path}?{urllib.parse.urlencode({'ticket': reply['ticket']})}"
 
 
 def net(side):
@@ -128,6 +132,10 @@ class Orca:
             env["ORCA_SITE"] = RELAY
         env.update(net(name))
         env.update(env_extra)
+        source = env.get("ORCA_TEST_REPLAY_IN", "")
+        if source.startswith(("ws://", "wss://")):
+            env["ORCA_REPLAY_ROOMS_ORIGIN"] = urllib.parse.urlsplit(source)._replace(
+                path="", query="", fragment="").geturl()
         video = VIDEO if name in ("Host", "Watcher") else "Null"
         args = [BIN, "-p", "headless", "-u", self.user, "-v", video,
                 "-C", "Dolphin.DSP.Backend=No Audio Output",

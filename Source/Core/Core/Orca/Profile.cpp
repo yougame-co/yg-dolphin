@@ -150,10 +150,9 @@ void ForEachCrossPlaySetting(F&& f, bool dual_core)
   f(Config::MAIN_WII_SD_CARD_ENABLE_FOLDER_SYNC, false);
 }
 
-// Every setting an Orca session forces, whatever the game. ForcedConfigLoader applies these and
-// VerifyForcedSettings checks them, so the two lists can't drift apart.
+// Session defaults applied before the game's profile. EXI slots are pinned separately afterwards.
 template <typename F>
-void ForEachUniversalSetting(F&& f)
+void ForEachUniversalDefault(F&& f)
 {
   // CPU and timing. Each host uses its own JIT (JitArm64 on Mac, Jit64 on PC); both compute the
   // same game (see ForEachCrossPlaySetting and Online.cpp CompatibilityKey).
@@ -184,12 +183,6 @@ void ForEachUniversalSetting(F&& f)
   // Orca's games are NTSC-U discs; a disc boot uses the disc's region and never reads this.
   f(Config::MAIN_FALLBACK_REGION, DiscIO::Region::NTSC_U);
   f(Config::MAIN_GC_LANGUAGE, 0);  // English; written into the session SRAM
-  // No memory cards or other EXI devices (netplay forces these too).
-  for (const auto slot : {ExpansionInterface::Slot::A, ExpansionInterface::Slot::B,
-                          ExpansionInterface::Slot::SP1})
-  {
-    f(Config::GetInfoForEXIDevice(slot), ExpansionInterface::EXIDeviceType::None);
-  }
 #ifdef USE_RETRO_ACHIEVEMENTS
   // Hardcore mode refuses state loads, which rollback needs.
   f(Config::RA_HARDCORE_ENABLED, false);
@@ -320,11 +313,14 @@ public:
 
   void Load(Config::Layer* layer) override
   {
-    ForEachUniversalSetting([layer](const auto& info, auto value) { layer->Set(info, value); });
+    ForEachUniversalDefault([layer](const auto& info, auto value) { layer->Set(info, value); });
     layer->Set(Config::GFX_SHADER_COMPILATION_MODE, m_shader_mode);
     layer->Set(Config::GFX_SHADER_COMPILER_THREADS, m_shader_threads);
     for (const auto& [location, value] : m_profile.forced)
       layer->Set(location, value);
+    // Profiles write to this same layer. No slot may select a BBA or any other EXI device.
+    for (const auto slot : ExpansionInterface::SLOTS)
+      layer->Set(Config::GetInfoForEXIDevice(slot), ExpansionInterface::EXIDeviceType::None);
     // A launcher profile's verified SD image overrides any card path the player set.
     if (!m_profile.sd_image_path.empty())
       layer->Set(Config::MAIN_WII_SD_CARD_IMAGE_PATH, m_profile.sd_image_path);
@@ -1144,13 +1140,23 @@ bool SessionShaderThreadsAllowed(int threads)
 std::vector<Config::Location> UniversalForcedLocations()
 {
   std::vector<Config::Location> locations;
-  ForEachUniversalSetting(
+  ForEachUniversalDefault(
       [&locations](const auto& info, auto) { locations.push_back(info.GetLocation()); });
+  for (const auto slot : ExpansionInterface::SLOTS)
+    locations.push_back(Config::GetInfoForEXIDevice(slot).GetLocation());
   return locations;
 }
 
 std::optional<std::string> VerifyForcedSettings(const Profile& profile)
 {
+  // A write within the Netplay layer would pass the layer check below.
+  for (const auto slot : ExpansionInterface::SLOTS)
+  {
+    const auto& info = Config::GetInfoForEXIDevice(slot);
+    if (Config::Get(info) != ExpansionInterface::EXIDeviceType::None)
+      return fmt::format("Orca: {} must be disabled in a session", info.GetLocation().key);
+  }
+
   // The shader settings are the player's, but only within what a session allows.
   if (const ShaderCompilationMode mode = Config::Get(Config::GFX_SHADER_COMPILATION_MODE);
       !SessionShaderModeAllowed(mode))

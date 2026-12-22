@@ -22,11 +22,30 @@
 // reading again.
 namespace Orca::UX
 {
+class OrbCombo;
+
 // The pad for this frame, or nullopt to fall back to Pad::GetStatus(0). CPU thread only.
 // Neutral while unfocused unless ORCA_VIRTUAL_PAD_ONLY=1. `for_frame` marks the read feeding the
 // input-age stats.
 std::optional<GCPadStatus> LocalPad(bool for_frame = false);
 std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame);
+
+// During a solo Versus frame, let the normal lead read also pick up the second assigned pad.
+// This never changes the room's seat count or sends a seat announcement.
+class VersusPadScope
+{
+public:
+  explicit VersusPadScope(bool enabled);
+  ~VersusPadScope();
+  VersusPadScope(const VersusPadScope&) = delete;
+  VersusPadScope& operator=(const VersusPadScope&) = delete;
+  std::optional<GCPadStatus> Second(OrbCombo& combo) const;
+
+private:
+  std::optional<GCPadStatus> m_second;
+  std::optional<GCPadStatus>* m_previous;
+};
+
 // CPU thread: keep explicit assignment mode for the lifetime of a multi-seat match.
 void SetLocalPadCount(int n);
 
