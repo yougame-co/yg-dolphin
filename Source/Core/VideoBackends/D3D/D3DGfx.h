@@ -65,6 +65,7 @@ public:
                              u32 groupsize_z, u32 groups_x, u32 groups_y, u32 groups_z) override;
   bool BindBackbuffer(const ClearColor& clear_color = {}) override;
   void PresentBackbuffer() override;
+  VideoCommon::PresentSubmission PresentBackbufferForBroadcast() override;
   void SetFullscreen(bool enable_fullscreen) override;
   bool IsFullscreen() const override;
 
@@ -76,6 +77,7 @@ public:
   SurfaceInfo GetSurfaceInfo() const override;
 
 private:
+  bool TryPresentBackbuffer();
   void CheckForSwapChainChanges();
 
   StateCache m_state_cache;
