@@ -22,6 +22,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/ScopeGuard.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/Boot/Boot.h"
@@ -37,6 +38,19 @@
 #include "Core/HW/Sram.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/BootAudit.h"
+#include "Core/Orca/BootMemory.h"
+#include "Core/Orca/BootPhase.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/Branding.h"
+#include "Core/Orca/Bundle.h"
+#include "Core/Orca/Disc.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/Status.h"
+#include "Core/Orca/UX/LocalPorts.h"
+#include "Core/Orca/UX/UX.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 
@@ -48,13 +62,47 @@ namespace BootManager
 bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
               const WindowSystemInfo& wsi)
 {
+  Orca::BootMemory::BeginBoot();
   if (!boot)
     return false;
 
   SConfig& StartUp = SConfig::GetInstance();
 
+  const auto* executable = std::get_if<BootParameters::Executable>(&boot->parameters);
+  // Orca: the bundle this boot plays, if any (Core/Orca/Bundle.h), decided before anything
+  // reads a game setting (mod mode leaves the player's game INIs out). Once per process.
+  {
+    // A launcher is checked as the bytes its reader already holds: those are what run.
+    std::span<const u8> launcher_bytes;
+    if (executable && executable->reader)
+      launcher_bytes = executable->reader->GetBytes();
+#ifdef ORCA_BRAWL_ONLINE
+    // BO mode looks for no Orca pack (Core/Orca/BrawlOnline/BoMode.h).
+    if (Orca::BoMode::ResolvesOrcaBundle())
+#endif
+      Orca::Mod::ResolveBundle(executable ? &executable->path : nullptr, launcher_bytes);
+    if ((!Orca::SessionActive() || Orca::Mod::LocalPackRequested()) &&
+        Orca::Mod::ResolvedKind() == Orca::Mod::BundleKind::Refused)
+    {
+      const std::string error = Orca::Mod::ResolvedError();
+      Orca::Status::Error("profile", error);
+      // Local CLI failures return to the frontend immediately; a modal alert would wait for input.
+      if (!Orca::Mod::LocalPackRequested())
+        PanicAlertFmt("{}", Orca::BrandWords(error));
+      return false;
+    }
+  }
+
+  // Session discs were checked in GenerateFromFile. The embedded bridge only becomes ready
+  // afterwards, so check an offline disc here, before reading its revision for the profile.
+  if (auto* disc = std::get_if<BootParameters::Disc>(&boot->parameters);
+      disc && disc->volume && Orca::UX::LocalPorts::Offered())
+    Orca::AliasRevision(*disc->volume, &disc->alias_revision_reason);
+
   if (!StartUp.SetPathsAndGameMetadata(system, *boot))
     return false;
+  if (std::holds_alternative<BootParameters::Disc>(boot->parameters))
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::Disc);
 
   // Movie settings
   auto& movie = system.GetMovie();
@@ -75,6 +123,110 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
           File::DeleteDirRecursively(movie_path);
       }
     }
+  }
+
+  // Offline Play uses the same verified game, SD image and config layer as a session.
+  const auto profile_kind = Orca::SelectBootProfile(executable != nullptr, StartUp.GetGameID());
+  std::optional<Orca::Profile> orca_profile;
+  Common::ScopeGuard cancel_audit([&] {
+    if (orca_profile && orca_profile->boot_audit)
+      orca_profile->boot_audit->Cancel();
+  });
+  if (profile_kind != Orca::BootProfile::None)
+  {
+    Orca::Status::State("booting");
+    std::string error;
+    // A disc boots with its own profile; a loader executable (a mod's launcher) only with the
+    // launcher profile ORCA_PROFILE names, which checks the loader, the disc and the SD card.
+    bool mod_wrong_disc = false;
+    if (profile_kind == Orca::BootProfile::Mod)
+    {
+      // Mod mode (a tree bundle in ORCA_MOD_DIR, or a verified flat bundle): the game comes from
+      // the bundle, never from Data/Sys/Orca, and ORCA_PROFILE is ignored.
+      if (const Orca::Mod::FlatBundle* flat = Orca::Mod::ResolvedFlat())
+        orca_profile = Orca::LoadFlatProfile(*flat, &error);
+      else if (Orca::Mod::ResolvedKind() == Orca::Mod::BundleKind::Refused)
+        error = Orca::Mod::ResolvedError();
+      else
+        orca_profile = Orca::LoadModProfile(Orca::Mod::Dir(), &error);
+      if (orca_profile &&
+          !Orca::PrepareModBoot(&*orca_profile, executable ? &executable->path : nullptr,
+                                Config::Get(Config::MAIN_DEFAULT_ISO), StartUp.GetGameID(),
+                                StartUp.GetRevision(), &error, &mod_wrong_disc))
+      {
+        orca_profile.reset();
+      }
+      if (orca_profile)
+      {
+        const Orca::Mod::ModInfo& mod = *orca_profile->mod;
+        NOTICE_LOG_FMT(BOOT, "Orca mod: {} ({}, {} {} rev {}), tree {}, builtin {}, SD {}",
+                       mod.manifest.title.empty() ? "untitled" : mod.manifest.title,
+                       mod.flat ? "flat bundle" : "tree bundle",
+                       mod.manifest.launcher.empty() ? "disc" : "launcher on",
+                       mod.manifest.disc_id, mod.manifest.disc_revision, mod.tree.hash,
+                       Orca::Mod::BuiltinName(mod.manifest.builtin),
+                       mod.sd_image_hash.empty() ? "none" : mod.sd_image_hash);
+      }
+    }
+    else if (profile_kind == Orca::BootProfile::Launcher)
+    {
+      const std::string name = Orca::LauncherProfileName();
+      if (name.empty())
+        error = "Orca: booting a loader in a session needs ORCA_PROFILE (a launcher profile)";
+      else
+        orca_profile = Orca::LoadProfile(name, std::nullopt, &error);
+      if (orca_profile && !orca_profile->IsLauncher())
+      {
+        error = fmt::format("Orca: profile {} is not a launcher profile", name);
+        orca_profile.reset();
+      }
+      else if (orca_profile && !Orca::PrepareLauncherBoot(&*orca_profile, executable->path,
+                                                          Config::Get(Config::MAIN_DEFAULT_ISO),
+                                                          &error))
+      {
+        orca_profile.reset();
+      }
+    }
+    else
+    {
+      orca_profile = Orca::LoadProfile(StartUp.GetGameID(), StartUp.GetRevision(), &error);
+      if (!orca_profile && StartUp.GetGameID() == "RSBE01" && StartUp.GetRevision() == 1)
+      {
+        if (const auto* disc = std::get_if<BootParameters::Disc>(&boot->parameters))
+          error = Orca::DiscRevisionRefusal(std::move(error), disc->alias_revision_reason);
+      }
+      if (orca_profile && orca_profile->IsLauncher())
+      {
+        error = fmt::format("Orca: profile {} boots through its loader, not the disc",
+                            orca_profile->game_id);
+        orca_profile.reset();
+      }
+    }
+    // A mod's refusal is the disc's only when PrepareModBoot says so (mod.json's own errors can
+    // name a revision too).
+    const bool wrong_disc = profile_kind == Orca::BootProfile::Mod ?
+                                mod_wrong_disc :
+                                error.find("revision") != std::string::npos;
+    const char* error_code = orca_profile ? "settings" : (wrong_disc ? "disc_revision" : "profile");
+    if (orca_profile && NetPlay::IsNetPlayRunning())
+      error = "Orca: a session can't run alongside Dolphin netplay";
+    else if (orca_profile && !boot->riivolution_patches.empty())
+      error = "Orca: Riivolution patches are not allowed in a session";
+    else if (orca_profile && Config::Get(Config::MAIN_GFX_BACKEND) == "Software Renderer")
+      error = "Orca: the Software renderer can't keep EFB copies on the GPU";
+    if (!error.empty())
+    {
+      Orca::Status::Error(error_code, error);
+      PanicAlertFmt("{}", Orca::BrandWords(error));
+      return false;
+    }
+    orca_profile->boot_game_id = StartUp.GetGameID();
+    Config::AddLayer(Orca::GenerateConfigLoader(*orca_profile));
+    // A loader executable has no region of its own, so it got a fallback region from the host's
+    // locale, which differs between machines. Use the session's forced region so every player's
+    // console matches.
+    if (executable)
+      StartUp.m_region = Config::Get(Config::MAIN_FALLBACK_REGION);
   }
 
   if (NetPlay::IsNetPlayRunning())
@@ -156,7 +308,29 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
     }
   }
 
+  // Orca: nothing set after the forced layer may outrank it.
+  if (orca_profile)
+  {
+    if (const auto problem = Orca::VerifyForcedSettings(*orca_profile))
+    {
+      Orca::Status::Error("settings", *problem);
+      PanicAlertFmt("{}", *problem);
+      return false;
+    }
+    // ROLLBACK, not BOOT: BOOT can be off in a Logger.ini (it was on our Linux test seat), and
+    // these lines are how a log shows the forced settings, graphics backend and shader mode.
+    NOTICE_LOG_FMT(ROLLBACK, "{}", Orca::DescribeForcedSettings(*orca_profile));
+    NOTICE_LOG_FMT(ROLLBACK, "{}", Orca::DescribeGraphics());
+    if (Orca::SessionShadersOnMainThread())
+      NOTICE_LOG_FMT(ROLLBACK, "omc: Linux GL: shader compiles on the main thread "
+                               "(radeonsi async-link crash)");
+  }
+  Orca::SetActiveProfile(orca_profile);
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::Config);
+  Orca::UX::SelectModule(Orca::ActiveProfile());
+
   system.Initialize();
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::SystemInit);
 
   Core::UpdateWantDeterminism(system, /*initial*/ true);
 
@@ -165,6 +339,7 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
   if (system.IsWii())
   {
     Core::InitializeWiiRoot(Core::WantsDeterminism());
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::WiiRoot);
 
     // Ensure any new settings are written to the SYSCONF
     if (!Core::WantsDeterminism())
@@ -181,6 +356,7 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
             return Config::GetActiveLayerForConfig(location) >= Config::LayerType::Movie;
           });
     }
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::Sysconf);
   }
 
   AchievementManager::GetInstance().CloseGame();
@@ -197,11 +373,17 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
             std::move(boot->boot_session_data)),
         wsi);
   }
-  return Core::Init(system, std::move(boot), wsi);
+  const bool initialized = Core::Init(system, std::move(boot), wsi);
+  if (initialized)
+    cancel_audit.Dismiss();
+  if (initialized && orca_profile && orca_profile->boot_audit)
+    Orca::BootAudit::WatchSession(orca_profile->boot_audit);
+  return initialized;
 }
 
 void RestoreConfig()
 {
+  Orca::BootAudit::CancelSession();
   Core::ShutdownWiiRoot();
 
   if (Core::WiiRootIsTemporary())
