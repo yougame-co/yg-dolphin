@@ -1,0 +1,93 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <string_view>
+
+#include "Core/Omc/OnlineModes.h"
+#include "Core/Omc/YouGameMatch.h"
+
+namespace Omc::JoinPanel
+{
+// The cursor lives on the host. Even Back from character select needs no guest menu edits.
+struct ModeMenu
+{
+  enum class Level
+  {
+    Online,
+    Friends,
+    Anyone,
+  };
+  struct Button
+  {
+    std::string_view label;
+    OnlineMode mode;
+  };
+  static constexpr std::array<Button, 3> FRIENDS{{
+      {"CREATE ROOM", OnlineMode::Room},
+      {"DIRECT 1V1", OnlineMode::Direct},
+      {"JOIN ROOM", OnlineMode::Room},
+  }};
+  static constexpr std::array<Button, 3> ANYONE{{
+      {"UNRANKED", OnlineMode::Unranked},
+      {"RANKED", OnlineMode::Ranked},
+      {"2V2", OnlineMode::Teams},
+  }};
+
+  Level level = Level::Online;
+  int cursor = 0;  // -1 is Back, above the first row.
+  bool unavailable = false;
+
+  bool Root() const { return level == Level::Online; }
+  int Count() const { return Root() ? 2 : 3; }
+  Button At(int index) const { return (level == Level::Friends ? FRIENDS : ANYONE)[index]; }
+  std::string_view Label(int index) const
+  {
+    return Root() ? std::string_view(index == 0 ? "WITH FRIENDS" : "WITH ANYONE") : At(index).label;
+  }
+  std::string_view Title() const
+  {
+    return Root() ? "ONLINE" : level == Level::Friends ? "WITH FRIENDS" : "WITH ANYONE";
+  }
+  bool Ready(int index) const { return Root() || YouGame::ModeReady(At(index).mode); }
+
+  void Focus(int index)
+  {
+    if (index != cursor)
+      unavailable = false;
+    cursor = index;
+  }
+  // The two upper buttons sit side by side. The third spans both columns.
+  void Move(bool horizontal, bool forward)
+  {
+    if (cursor < 0)
+      Focus(forward ? 0 : Count() - 1);
+    else if (!horizontal && !forward && cursor < 2)
+      Focus(-1);
+    else if (!Root() && !horizontal)
+      Focus(cursor == 2 ? (forward ? 0 : 1) : 2);
+    else
+      Focus((cursor + Count() + (forward ? 1 : -1)) % Count());
+  }
+  bool Back()
+  {
+    if (Root())
+      return false;
+    *this = {Level::Online, level == Level::Friends ? 0 : 1};
+    return true;
+  }
+  // Only an enabled mode can leave these pages. The next step is never a search.
+  bool Pick()
+  {
+    if (Root())
+    {
+      *this = {cursor == 0 ? Level::Friends : Level::Anyone};
+      return false;
+    }
+    unavailable = !Ready(cursor);
+    return !unavailable;
+  }
+};
+}  // namespace Omc::JoinPanel
