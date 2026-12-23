@@ -3,7 +3,8 @@
 
 #pragma once
 
-#include <unordered_map>
+#include <cstddef>
+#include <map>
 
 #include "Common/BitSet.h"
 #include "Common/CommonTypes.h"
@@ -98,6 +99,17 @@ public:
   void SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize, s32 offset,
                          BitSet32 registersInUse, int flags = 0);
 
+  static constexpr u32 GATHER_PIPE_ADDRESS = 0xcc008000;
+  enum class GatherPipeStore
+  {
+    None,
+    Direct,
+    Guarded,
+  };
+  void EmitGatherPipeWrite(int bits, Gen::X64Reg value, bool swap);
+  void WriteFloatToMemory(GatherPipeStore pipe, Gen::X64Reg addr, int bits, s32 offset,
+                          BitSet32 registers_in_use, int flags = 0);
+
   // applies to safe and unsafe WriteRegToReg
   bool WriteClobbersRegValue(int accessSize, bool swap);
 
@@ -129,9 +141,18 @@ public:
   void ConvertDoubleToSingle(Gen::X64Reg dst, Gen::X64Reg src);
   void SetFPRF(Gen::X64Reg xmm, bool single);
   void Clear();
+  // Orca: how many fastmem loads and stores the JIT can still patch (tests).
+  std::size_t BackPatchCount() const { return m_back_patch_info.size(); }
+  // Tests: the entries of both maps for host code [from, to).
+  std::size_t BackPatchEntriesIn(u8* from, u8* to) const;
 
 protected:
+  // Orca: forgets the loads and stores in host code [from, to). Call it when that code is given
+  // back; without it every block ever dropped keeps its entries until the cache clears.
+  void ForgetBackPatches(u8* from, u8* to);
+
   Jit64& m_jit;
+  bool m_fifo_burst = true;
   ConstantPool m_const_pool;
   FarCodeCache m_far_code;
 
@@ -140,6 +161,8 @@ protected:
   u8* m_near_code_end = nullptr;
   bool m_near_code_write_failed = false;
 
-  std::unordered_map<u8*, TrampolineInfo> m_back_patch_info;
-  std::unordered_map<u8*, u8*> m_exception_handler_at_loc;
+  // By host address of the access. Ordered, so a freed block's entries go as one range, and growing
+  // never rehashes in the middle of a compile.
+  std::map<u8*, TrampolineInfo> m_back_patch_info;
+  std::map<u8*, u8*> m_exception_handler_at_loc;
 };
