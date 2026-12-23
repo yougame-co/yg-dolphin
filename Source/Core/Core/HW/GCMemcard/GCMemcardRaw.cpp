@@ -222,6 +222,9 @@ void MemoryCard::ClearAll()
 void MemoryCard::DoState(PointerWrap& p)
 {
   p.Do(m_card_slot);
-  p.Do(m_memory_card_size);
+  u32 size = m_memory_card_size;
+  p.Do(size);
+  if (size != m_memory_card_size || p.Network())
+    return p.SetMeasureMode();
   p.DoArray(&m_memcard_data[0], m_memory_card_size);
 }

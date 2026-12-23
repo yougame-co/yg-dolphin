@@ -160,8 +160,20 @@ Device::Device(Kernel& ios, std::string device_name, const DeviceType type)
 
 void Device::DoState(PointerWrap& p)
 {
-  p.Do(m_name);
-  p.Do(m_device_type);
+  if (p.Network())
+  {
+    auto name = m_name;
+    auto type = m_device_type;
+    p.Do(name);
+    p.Do(type);
+    if (name != m_name || type != m_device_type)
+      return p.SetMeasureMode();
+  }
+  else
+  {
+    p.Do(m_name);
+    p.Do(m_device_type);
+  }
   p.Do(m_is_active);
 }
 

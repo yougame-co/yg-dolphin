@@ -9,22 +9,36 @@
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/BroadcastSink.h"
+#include "Core/Core.h"
+#include "Core/Orca/Status.h"
 
 #include "VideoCommon/AbstractFramebuffer.h"
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/AbstractStagingTexture.h"
 #include "VideoCommon/AbstractTexture.h"
+#include "VideoCommon/BroadcastFrame.h"
 #include "VideoCommon/OnScreenDisplay.h"
 #include "VideoCommon/Present.h"
 
 // The video encoder needs the image to be a multiple of x samples.
 static constexpr int VIDEO_ENCODER_LCM = 4;
 
-static bool DumpFrameToPNG(const FrameData& frame, const std::string& file_name)
+static bool CancelImageDump()
+{
+#ifdef HAVE_FFMPEG
+  return Orca::Status::IsStopping() && Config::Get(Config::GFX_DUMP_FRAMES_AS_IMAGES);
+#else
+  return Orca::Status::IsStopping();
+#endif
+}
+
+static bool DumpFrameToPNG(const FrameData& frame, const std::string& file_name,
+                           bool (*cancel)() = nullptr)
 {
   return Common::ConvertRGBAToRGBAndSavePNG(file_name, frame.data, frame.width, frame.height,
                                             frame.stride,
-                                            Config::Get(Config::GFX_PNG_COMPRESSION_LEVEL));
+                                            Config::Get(Config::GFX_PNG_COMPRESSION_LEVEL), cancel);
 }
 
 FrameDumper::FrameDumper()
@@ -36,6 +50,20 @@ FrameDumper::FrameDumper()
 FrameDumper::~FrameDumper()
 {
   ShutdownFrameDumping();
+  // A renderer can stop before the first XFB. Complete that request as a failure too.
+  if (m_screenshot_callback)
+    m_screenshot_callback(false);
+}
+
+void FrameDumper::BroadcastCurrentFrame(const AbstractTexture* texture,
+                                       const MathUtil::Rectangle<int>& rect, float aspect_ratio,
+                                       Orca::BroadcastTrace::Frame& trace)
+{
+  if (!Broadcast::Active())
+    return;
+  if (!m_broadcast)
+    m_broadcast = std::make_unique<BroadcastFrame>();
+  m_broadcast->Capture(texture, rect, aspect_ratio, trace);
 }
 
 void FrameDumper::DumpCurrentFrame(const AbstractTexture* src_texture,
@@ -119,6 +147,14 @@ void FrameDumper::FlushFrameDump()
 {
   if (!m_frame_dump_needs_flush)
     return;
+
+  // The readback is the only pending frame. Drop it on app quit, without another GPU
+  // wait. FinishFrameData still owns the mapped texture until the worker acknowledges.
+  if (CancelImageDump() && !m_screenshot_request.IsSet())
+  {
+    m_frame_dump_needs_flush = false;
+    return;
+  }
 
   // Ensure dumping thread is done with output texture before swapping.
   FinishFrameData();
@@ -226,15 +262,20 @@ void FrameDumper::FrameDumpThreadFunc()
     {
       std::lock_guard<std::mutex> lk(m_screenshot_lock);
 
-      if (DumpFrameToPNG(frame, m_screenshot_name))
+      const bool saved = DumpFrameToPNG(frame, m_screenshot_name);
+      if (m_screenshot_callback)
+        m_screenshot_callback(saved);
+      else if (saved)
         OSD::AddMessage("Screenshot saved to " + m_screenshot_name);
+      m_screenshot_callback = {};
 
       // Reset settings
       m_screenshot_name.clear();
       m_screenshot_completed.Set();
     }
 
-    if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES))
+    if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES) &&
+        (dump_to_ffmpeg || !Orca::Status::IsStopping()))
     {
       if (!frame_dump_started)
       {
@@ -334,15 +375,21 @@ bool FrameDumper::StartFrameDumpToImage(const FrameData&)
 
 void FrameDumper::DumpFrameToImage(const FrameData& frame)
 {
-  DumpFrameToPNG(frame, GetFrameDumpNextImageFileName());
+  // Stop at the next scanline instead of waiting for a complete compression pass.
+  // Never detach a worker that borrows a mapped GPU texture.
+  DumpFrameToPNG(frame, GetFrameDumpNextImageFileName(), Orca::Status::IsStopping);
   m_frame_dump_image_counter++;
 }
 
-void FrameDumper::SaveScreenshot(std::string filename)
+bool FrameDumper::SaveScreenshot(std::string filename, std::function<void(bool)> completed)
 {
   std::lock_guard<std::mutex> lk(m_screenshot_lock);
+  if (!m_screenshot_name.empty())
+    return false;
   m_screenshot_name = std::move(filename);
+  m_screenshot_callback = std::move(completed);
   m_screenshot_request.Set();
+  return true;
 }
 
 bool FrameDumper::IsFrameDumping() const
@@ -350,7 +397,7 @@ bool FrameDumper::IsFrameDumping() const
   if (m_screenshot_request.IsSet())
     return true;
 
-  if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES))
+  if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES) && !CancelImageDump())
     return true;
 
   return false;
@@ -370,3 +417,32 @@ void FrameDumper::DoState(PointerWrap& p)
 #endif
 }
 std::unique_ptr<FrameDumper> g_frame_dumper;
+
+void ScreenshotRequestGate::SetRenderer(FrameDumper* dumper)
+{
+  std::lock_guard lock(m_mutex);
+  m_dumper = dumper;
+}
+
+bool ScreenshotRequestGate::Request(Core::State state, std::string filename,
+                                    std::function<void(bool)> completed)
+{
+  std::lock_guard lock(m_mutex);
+  if ((state != Core::State::Running && state != Core::State::Paused) || !m_dumper)
+  {
+    WARN_LOG_FMT(VIDEO, "Feedback request rejected: renderer unavailable");
+    return false;
+  }
+  if (!m_dumper->SaveScreenshot(std::move(filename), std::move(completed)))
+  {
+    WARN_LOG_FMT(VIDEO, "Feedback request rejected: screenshot busy");
+    return false;
+  }
+  return true;
+}
+
+ScreenshotRequestGate& ScreenshotRequests()
+{
+  static ScreenshotRequestGate requests;
+  return requests;
+}
