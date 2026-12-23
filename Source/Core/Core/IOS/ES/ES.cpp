@@ -532,7 +532,7 @@ void ESDevice::DoState(PointerWrap& p)
   for (auto& context : m_contexts)
     context.DoState(p);
 
-  p.Do(m_pending_ppc_boot_content_path);
+  p.DoSelector(m_pending_ppc_boot_content_path, m_pending_ppc_boot_content_path.empty());
 }
 
 ESDevice::ContextArray::iterator ESDevice::FindActiveContext(s32 fd)

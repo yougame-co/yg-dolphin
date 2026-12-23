@@ -1,0 +1,649 @@
+{
+  "format": 1,
+  "id": "brawl-gp-v29",
+  "game": {
+    "disc": "RSBE01",
+    "revision": 2
+  },
+  "boundary": {
+    "address": "0x80017504",
+    "word": "0x90170100"
+  },
+  "audio": {
+    "nw4r": {
+      "waveAlloc": {
+        "address": "0x801C9BFC",
+        "word": "0x48001CB1"
+      },
+      "seqAlloc": {
+        "address": "0x801C9AAC",
+        "word": "0x48001691"
+      },
+      "streamAlloc": {
+        "address": "0x801C9B54",
+        "word": "0x480019A1"
+      },
+      "setupAttach": {
+        "address": "0x801C9C70",
+        "word": "0x7F83E378"
+      },
+      "stop": {
+        "address": "0x801BC684",
+        "word": "0x9421FFD0"
+      }
+    }
+  },
+  "from": "Brawl Online gp-v29 (GPL-2.0-or-later), converted by Tools/orca/rollback/from-bo-set.py",
+  "resolveAt": "start-barrier",
+  "include": [
+    {
+      "table": {
+        "at": "0x80494958",
+        "count": 72,
+        "first": 1,
+        "stride": 16,
+        "nameAt": 0,
+        "startAt": 4,
+        "sizeAt": 8,
+        "nameBytes": 40,
+        "match": "present",
+        "names": [
+          "System",
+          "Effect",
+          "Fighter1Instance",
+          "Fighter2Instance",
+          "Fighter3Instance",
+          "Fighter4Instance",
+          "FighterTechqniq",
+          "StageInstance",
+          "ItemInstance",
+          "WeaponInstance",
+          "EnemyInstance",
+          "Physics",
+          "InfoInstance",
+          "GameGlobal",
+          "GlobalMode",
+          "FighterEffect",
+          "Fighter1Resoruce",
+          "Fighter2Resoruce",
+          "Fighter3Resoruce",
+          "Fighter4Resoruce",
+          "Fighter1Resoruce2",
+          "Fighter2Resoruce2",
+          "Fighter3Resoruce2",
+          "Fighter4Resoruce2",
+          "StageResoruce",
+          "IteamResource",
+          "PokemonResource",
+          "AssistFigureResource",
+          "ItemExtraResource",
+          "WiiPad",
+          "Replay",
+          "Tmp",
+          "MenuInstance",
+          "OverlayFighter1",
+          "OverlayFighter2",
+          "OverlayFighter3",
+          "OverlayFighter4",
+          "FighterKirbyResource1",
+          "FighterKirbyResource2",
+          "FighterKirbyResource3",
+          "CommonResource"
+        ],
+        "removeNames": []
+      }
+    },
+    {
+      "modules": {
+        "at": "0x800030C8",
+        "sections": "data+bss",
+        "idAt": 0,
+        "nextAt": 4,
+        "countAt": 12,
+        "sectionsAt": 16,
+        "bssAt": 51,
+        "stride": 8,
+        "startAt": 0,
+        "sizeAt": 4,
+        "codeMask": 1,
+        "maxModules": 64,
+        "maxSections": 64
+      }
+    },
+    {
+      "pointer": {
+        "base": "0x805A01D0",
+        "path": [
+          720
+        ],
+        "offset": 0,
+        "size": 600,
+        "label": "sndHeapSys groups"
+      }
+    },
+    {
+      "pointer": {
+        "base": "0x805A01D0",
+        "path": [
+          720
+        ],
+        "offset": 628,
+        "size": 16,
+        "repeat": {
+          "count": 12,
+          "stride": 44
+        },
+        "label": "sndHeapSys frame heap"
+      }
+    },
+    {
+      "pointer": {
+        "base": "0x805A01D0",
+        "path": [
+          720
+        ],
+        "offset": 1128,
+        "size": 156,
+        "label": "sndHeapSys heaps"
+      }
+    },
+    {
+      "pointer": {
+        "base": "0x805A01D0",
+        "path": [
+          720
+        ],
+        "label": "sound heap",
+        "array": {
+          "count": 12,
+          "baseAt": 1140,
+          "sizeAt": 1188,
+          "stride": 4,
+          "maxSize": 16777216
+        }
+      }
+    },
+    {
+      "pointer": {
+        "base": "0x805A01D0",
+        "path": [
+          416
+        ],
+        "label": "nw4r group address table",
+        "sizeFromU32": {
+          "at": 0,
+          "times": 8,
+          "plus": 4,
+          "maxCount": 65536
+        }
+      }
+    },
+    {
+      "range": [
+        "0x805a00b8",
+        "0x8",
+        "g_mtRand"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0420",
+        "0x8",
+        "g_mtRandOther"
+      ]
+    },
+    {
+      "range": [
+        "0x8059ff58",
+        "0x4",
+        "libc rand next"
+      ]
+    },
+    {
+      "range": [
+        "0x804977b4",
+        "0xc",
+        "g_mtPrngLogManager"
+      ]
+    },
+    {
+      "range": [
+        "0x807824d4",
+        "0x4",
+        "P+ code-embedded variable in sora_melee .text"
+      ]
+    },
+    {
+      "range": [
+        "0x80494f20",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x80494fa0",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x8049e020",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x8049ede0",
+        "0x60",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3de0",
+        "0x60",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3e60",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3ec0",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3f20",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3f60",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3fe0",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a4580",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a4680",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a56c0",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a5700",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a5740",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a7f40",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804a9a80",
+        "0xb20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804aa640",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804aa6e0",
+        "0x40",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804aa740",
+        "0x2e0",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804adb20",
+        "0x140",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804adc80",
+        "0x100",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x804afa80",
+        "0x20",
+        "dolw-g1"
+      ]
+    },
+    {
+      "range": [
+        "0x805baf04",
+        "0x700",
+        "gfPadSystem debug/game/menu/merged pads (input history, main thread)"
+      ]
+    },
+    {
+      "range": [
+        "0x805bb608",
+        "0x238",
+        "gfPadSystem updateSystem bookkeeping (main thread)"
+      ]
+    },
+    {
+      "range": [
+        "0x805bbfc0",
+        "0x100",
+        "controller config/ipSwitch pad struct (0x805BC060, main thread)"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0000",
+        "0x40",
+        ".sbss main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0100",
+        "0x80",
+        ".sbss main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0280",
+        "0x80",
+        ".sbss main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0340",
+        "0x40",
+        ".sbss main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x805a03c0",
+        "0x40",
+        ".sbss main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x8059c480",
+        "0x40",
+        ".sdata main-thread globals (gameProc)"
+      ]
+    },
+    {
+      "range": [
+        "0x8059e900",
+        "0x40",
+        ".sdata main-thread globals"
+      ]
+    },
+    {
+      "range": [
+        "0x805b8a00",
+        "0x140",
+        "gfTaskScheduler (list heads, pending list)"
+      ]
+    },
+    {
+      "range": [
+        "0x805b6200",
+        "0x200",
+        "AreaManager gfTask and the pad manager object owning WiiPad's lists (System FW)"
+      ]
+    },
+    {
+      "range": [
+        "0x805b4e80",
+        "0x2e0",
+        "main thread stack above the game loop (outer frames)"
+      ]
+    },
+    {
+      "range": [
+        "0x935f0000",
+        "0x2000",
+        "P+ per-port records above the heaps (input buffers, counters; stride 0x880, 4 ports)"
+      ]
+    },
+    {
+      "range": [
+        "0x805a7400",
+        "0x2000",
+        "P+ scratch at the bottom of the boot stack (pad struct 0x805A9338)"
+      ]
+    },
+    {
+      "range": [
+        "0x805b6d20",
+        "0x740",
+        "gfCameraManager (System FW): cameras the game logic reads"
+      ]
+    },
+    {
+      "range": [
+        "0x804953b0",
+        "0x20",
+        "gfSlowManager: s_gfSlowManager requests (.bss)"
+      ]
+    },
+    {
+      "range": [
+        "0x805a0080",
+        "0x8",
+        "gfSlowManager: s_needsUpdate (.sbss)"
+      ]
+    },
+    {
+      "range": [
+        "0x8059c690",
+        "0x8",
+        "gfSlowManager: s_maxSlowRate (.sdata)"
+      ]
+    },
+    {
+      "range": [
+        "0x8049e570",
+        "0x30",
+        "ground collision object lists (grCollision: lbl_8049E570, g_grCollisionList, lbl_8049E588, lbl_8049E594)"
+      ]
+    },
+    {
+      "range": [
+        "0x8049ee40",
+        "0x20",
+        "tail of the 0x14-byte record array at 0x8049EDE0 (lbl_8049EDD8; records point into the Effect heap); dolw-g1 covered only up to 0x8049EE40"
+      ]
+    },
+    {
+      "range": [
+        "0x805b69e0",
+        "0x280",
+        "camera quake controller (System FW, *0x805A0280): quake flag +0x270, amplitude +0x268"
+      ]
+    },
+    {
+      "range": [
+        "0x8049dedc",
+        "0xc",
+        "camera subject list head (cmSubjectList: count, first, last)"
+      ]
+    },
+    {
+      "range": [
+        "0x805bf860",
+        "0x5760",
+        "file IO manager: request queues and request pool (System FW)"
+      ]
+    },
+    {
+      "range": [
+        "0x805ca1c0",
+        "0xa0",
+        "file IO manager (gfFileIOManager, System FW)"
+      ]
+    },
+    {
+      "range": [
+        "0x805bb860",
+        "0x20",
+        "gfArchiveManager (System FW, *0x8059FFA0): loaded archive list"
+      ]
+    },
+    {
+      "range": [
+        "0x80494e00",
+        "0x3c0",
+        "scene/model render records (lbl_80494E00, lbl_80494EE8): pointers into fighter resource and instance heaps"
+      ]
+    },
+    {
+      "range": [
+        "0x805b7480",
+        "0x1e0",
+        "controller configuration and per-port stick state (System FW, *0x805A00C8)"
+      ]
+    },
+    {
+      "range": [
+        "0x8049edd8",
+        "0x5068",
+        "nw4r::ef EffectSystem (lbl_8049EDD8): effect/emitter/particle lists and pools"
+      ]
+    },
+    {
+      "range": [
+        "0x804a3e70",
+        "0x20",
+        "nw4r::ef resource list (lbl_804A3E70)"
+      ]
+    },
+    {
+      "range": [
+        "0x80584080",
+        "0x20",
+        "P+ hold-to-pause: START hold timers (+8 * controller) and the pause-off word (+4)"
+      ]
+    },
+    {
+      "range": [
+        "0x80588000",
+        "0x4c0",
+        "P+ All-Star Versus rosters (+0xA0 * port), 0x805882F4, their CSS twin (0x80588300 + 0x70 * port)"
+      ]
+    },
+    {
+      "range": [
+        "0x800030c8",
+        "0x8",
+        "OS module list head and tail (OSLink / OSUnlink of a fighter module)"
+      ]
+    },
+    {
+      "range": [
+        "0x805bc0c0",
+        "0x3c8",
+        "gfModuleManager (System FW): 16 module entries {gfModule*, file handles, count, flags, name}"
+      ]
+    }
+  ],
+  "remove": [
+    [
+      "0x804a3e90",
+      "0x578",
+      "nw4r::ef draw strategies (function-local statics, guards in .sbss outside the set)"
+    ]
+  ],
+  "exclude": [
+    [
+      "0x80611f40",
+      "0x20",
+      "GX FIFO ring tail (RenderFifo heap, below the System heap)"
+    ],
+    [
+      "0x805b7660",
+      "0x20",
+      "bottom of the thread stack after the controller configuration"
+    ],
+    [
+      "0x804a3e90",
+      "0x578",
+      "nw4r::ef draw strategies (gp-v13): a granule is shared with lbl_804A3E70"
+    ],
+    [
+      "0x805b5034",
+      "0x20",
+      "gfFrameBuffer's slot bookkeeping (gfApplication +0x5C): written by GX's draw-done and VI's retrace callbacks"
+    ]
+  ],
+  "reference": {
+    "header": "# gp-v29 resolved at f1159 (ff.omr, P+ 3.2.1b): run <addr> <len> <label>; exclude <addr> <len>",
+    "sha1": "B45BE2BCAF7F1E12B52955AA9666F03598978F3C"
+  }
+}
