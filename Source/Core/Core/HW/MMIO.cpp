@@ -9,6 +9,7 @@
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
 #include "Core/HW/MMIOHandlers.h"
+#include "Core/Orca/PanicDiag.h"
 
 namespace MMIO
 {
@@ -173,7 +174,9 @@ WriteHandlingMethod<T>* ComplexWrite(std::function<void(Core::System&, u32, T)> 
 template <typename T>
 ReadHandlingMethod<T>* InvalidRead()
 {
-  return ComplexRead<T>([](Core::System&, u32 addr) {
+  return ComplexRead<T>([](Core::System& system, u32 addr) {
+    if (Orca::PanicDiag::WarnInvalid(system, addr, false))
+      return 0;
     ERROR_LOG_FMT(MEMMAP, "Trying to read {} bits from an invalid MMIO (addr={:08x})",
                   8 * sizeof(T), addr);
     return 0;
@@ -182,7 +185,9 @@ ReadHandlingMethod<T>* InvalidRead()
 template <typename T>
 WriteHandlingMethod<T>* InvalidWrite()
 {
-  return ComplexWrite<T>([](Core::System&, u32 addr, T val) {
+  return ComplexWrite<T>([](Core::System& system, u32 addr, T val) {
+    if (Orca::PanicDiag::WarnInvalid(system, addr, true))
+      return;
     ERROR_LOG_FMT(MEMMAP, "Trying to write {} bits to an invalid MMIO (addr={:08x}, val={:08x})",
                   8 * sizeof(T), addr, val);
   });

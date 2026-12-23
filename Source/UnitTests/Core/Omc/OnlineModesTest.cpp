@@ -1,0 +1,114 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "Core/Omc/OnlineModes.h"
+#include "Core/Omc/RoomSwitch.h"
+#include "Core/Omc/YouGameMatch.h"
+
+namespace
+{
+using namespace Omc;
+constexpr char POOL[] = "omc-0:pplus";
+
+// The text 0.9.93 asked for, hosted by the app or not, with no card read and no session key.
+TEST(OmcOnlineModes, UnrankedTicketIsThe0993Text)
+{
+  EXPECT_EQ(YouGame::TicketTextForTests(OnlineMode::Unranked, POOL, true),
+            R"({"ask_sign_in":false,"lobby":{"compatibility":"omc-0:pplus","maxLocalPlayers":1,)"
+            R"("minPlayers":2,"version":1},"mode":"unranked","players":2,"ranked":false})");
+  EXPECT_EQ(YouGame::TicketTextForTests(OnlineMode::Unranked, POOL, false),
+            R"({"lobby":{"compatibility":"omc-0:pplus","maxLocalPlayers":1,"minPlayers":2,)"
+            R"("version":1},"mode":"unranked","players":2,"ranked":false})");
+}
+
+TEST(OmcOnlineModes, RankedIsAnUnratedBestOfThreeInItsOwnPool)
+{
+  EXPECT_EQ(YouGame::TicketTextForTests(OnlineMode::Ranked, POOL, true),
+            R"({"ask_sign_in":false,"lobby":{"compatibility":"omc-0:pplus-bo3","maxLocalPlayers":1,)"
+            R"("minPlayers":2,"version":1},"mode":"bo3","players":2,"ranked":false})");
+  EXPECT_EQ(Info(OnlineMode::Ranked).wins_needed, 2);
+}
+
+// Direct and a 1v1 room are UNRANKED's ticket plus the one field that says who meets.
+TEST(OmcOnlineModes, ACodeAddsOneFieldToTheTicket)
+{
+  const auto text = [](OnlineMode mode, std::string code) {
+    return YouGame::TicketTextForTests(mode, POOL, true, std::move(code));
+  };
+  const std::string plain = text(OnlineMode::Unranked, {});
+  const auto with = [&](std::string field, size_t at) { return std::string(plain).insert(at, field); };
+  EXPECT_EQ(text(OnlineMode::Direct, "PLAY#314"),
+            with(R"("direct":"PLAY#314",)", plain.find(R"("lobby")")));
+  EXPECT_EQ(text(OnlineMode::Room, {}),
+            with(R"("create_room":true,)", plain.find(R"("lobby")")));
+  EXPECT_EQ(text(OnlineMode::Room, "KF7B"), with(R"(,"room":"KF7B")", plain.size() - 1));
+  // A code no mode asked for goes nowhere.
+  EXPECT_EQ(text(OnlineMode::Unranked, "KF7B"), plain);
+}
+
+// An older site ignores the field and answers for the open queue: that ticket is never used.
+TEST(OmcOnlineModes, ATicketForSomethingElseIsDropped)
+{
+  using YouGame::MeetsForTests;
+  constexpr auto DIRECT = OnlineMode::Direct, ROOM = OnlineMode::Room;
+  EXPECT_TRUE(MeetsForTests(DIRECT, "PLAY#314", R"({"ticket":"t","room":"abcdef123456","direct":true})"));
+  EXPECT_FALSE(MeetsForTests(DIRECT, "PLAY#314", R"({"ticket":"t"})"));
+  EXPECT_FALSE(MeetsForTests(DIRECT, "PLAY#314", R"({"ticket":"t","room":"abcdef123456"})"));
+  EXPECT_FALSE(MeetsForTests(DIRECT, "PLAY#314", R"({"ticket":"t","direct":true})"));
+  EXPECT_FALSE(MeetsForTests(DIRECT, "PLAY#314", R"({"room":"abcdef123456","direct":"true"})"));
+
+  EXPECT_TRUE(MeetsForTests(
+      ROOM, {}, R"({"ticket":"t","room":"abcdef123456","room_code":"KF7B","create_room":true})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, {}, R"({"ticket":"t"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, {}, R"({"room":"abcdef123456","room_code":"KF7B"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, {}, R"({"room":"abcdef123456","create_room":true})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, {}, R"({"room_code":"KF7B","create_room":true})"));
+
+  EXPECT_TRUE(MeetsForTests(ROOM, "KF7B", R"({"room":"abcdef123456","room_code":"KF7B"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, "KF7B", R"({"room":"abcdef123456","room_code":"KF8B"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, "KF7B", R"({"room":"abcdef123456"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, "KF7B", R"({"room_code":"KF7B"})"));
+  EXPECT_FALSE(MeetsForTests(ROOM, "KF7B", R"({"ticket":"t"})"));
+  // A queue's ticket must say its own mode; another mode's never fits a code's either.
+  EXPECT_TRUE(MeetsForTests(OnlineMode::Ranked, {}, R"({"ticket":"t","mode":"bo3","bo3":true})"));
+  EXPECT_FALSE(MeetsForTests(OnlineMode::Ranked, {}, R"({"ticket":"t","mode":"bo3"})"));
+  EXPECT_FALSE(MeetsForTests(OnlineMode::Ranked, {}, R"({"ticket":"t","bo3":true})"));
+  EXPECT_FALSE(MeetsForTests(OnlineMode::Ranked, {}, R"({"ticket":"t","mode":"unranked"})"));
+  EXPECT_FALSE(MeetsForTests(OnlineMode::Ranked, {}, R"({"ticket":"t"})"));
+  EXPECT_TRUE(MeetsForTests(OnlineMode::Teams, {}, R"({"ticket":"t","mode":"2v2"})"));
+  EXPECT_FALSE(MeetsForTests(OnlineMode::Teams, {}, R"({"ticket":"t"})"));
+  EXPECT_FALSE(MeetsForTests(DIRECT, "PLAY#314",
+                             R"({"mode":"bo3","room":"abcdef123456","direct":true})"));
+  // Back into the same room by its long code.
+  EXPECT_TRUE(MeetsForTests(ROOM, "abcdef123456", R"({"room":"abcdef123456"})"));
+}
+
+TEST(OmcOnlineModes, TableHoldsTogether)
+{
+  // This run's own pool, untouched, whatever it is called.
+  for (const std::string pool : {"omc-0:pplus", "omc-1:pplus", "omc-0:a.b-c_d:1"})
+  {
+    EXPECT_EQ(PoolFor(OnlineMode::Unranked, pool), pool);
+    EXPECT_EQ(PoolFor(OnlineMode::Direct, pool), pool);
+    EXPECT_EQ(PoolFor(OnlineMode::Room, pool), pool);
+  }
+  EXPECT_EQ(PoolFor(OnlineMode::Teams, POOL), "omc-1:pplus-2v2");
+  EXPECT_EQ(PoolFor(OnlineMode::RoomFreeForAll, POOL), "omc-1:pplus-ffa");
+  for (const auto& row : ONLINE_MODES)
+  {
+    EXPECT_TRUE(ValidPool(PoolFor(row.mode, POOL))) << row.name;
+    // YouGame rates or refuses such names.
+    EXPECT_FALSE(row.ticket_mode.ends_with("ranked") && row.ticket_mode != "unranked") << row.name;
+    // Four players need the many-player protocol, two the other.
+    EXPECT_EQ(row.players > 2, row.protocol == "omc-1:") << row.name;
+  }
+  // The default search is UNRANKED, and it is on.
+  EXPECT_EQ(OnlineSearch{}.mode, OnlineMode::Unranked);
+  EXPECT_TRUE(ModeOn(OnlineMode::Unranked));
+  EXPECT_TRUE(YouGame::ModeReady(OnlineMode::Unranked));
+}
+}  // namespace

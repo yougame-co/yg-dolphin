@@ -44,7 +44,7 @@ void HSPManager::DoState(PointerWrap& p)
 {
   const HSPDeviceType current_type = m_device->GetDeviceType();
   auto state_type = current_type;
-  p.Do(state_type);
+  p.DoSelector(state_type, current_type == HSPDeviceType::None);
 
   // If the type doesn't match, switch to the right device type
   if (state_type != current_type)

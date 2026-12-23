@@ -1,0 +1,362 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/Omc/TeamRoom.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <utility>
+
+#include "Core/Omc/MatchState.h"
+#include "Core/Omc/QueueRules.h"
+#include "Core/Omc/TeamPads.h"
+#include "MeshFixture.h"
+#include "TeamFixture.h"
+
+namespace OmcMeshTests
+{
+namespace
+{
+TEST(OmcTeamPads, RestorePresentAndAbsentOverridesWhenTheAttemptEnds)
+{
+  const auto layer = std::make_shared<Config::Layer>(Config::LayerType::Netplay);
+  const auto& p3 = Config::GetInfoForSIDevice(2);
+  const auto& p4 = Config::GetInfoForSIDevice(3);
+  layer->Set(p3, SerialInterface::SIDEVICE_WIIU_ADAPTER);
+  {
+    Omc::TeamPads pads(layer);
+    EXPECT_TRUE(pads.Active());
+    EXPECT_EQ(layer->Get(p3), SerialInterface::SIDEVICE_GC_CONTROLLER);
+    EXPECT_EQ(layer->Get(p4), SerialInterface::SIDEVICE_GC_CONTROLLER);
+  }
+  EXPECT_EQ(layer->Get(p3), SerialInterface::SIDEVICE_WIIU_ADAPTER);
+  EXPECT_FALSE(layer->Exists(p4.GetLocation()));
+  const auto base = std::make_shared<Config::Layer>(Config::LayerType::Base);
+  EXPECT_FALSE(Omc::TeamPads(base).Active());
+  EXPECT_FALSE(base->Exists(p3.GetLocation()));
+}
+
+constexpr std::string_view POOL = "omc-1:pplus-2v2";
+
+class OmcTeamQueue : public OmcSignedMesh
+{
+protected:
+  void SetUp() override
+  {
+    ASSERT_NO_FATAL_FAILURE(OmcSignedMesh::SetUp());
+    clock = 1800000000;
+    Omc::Digest hash;
+    omc_sha256(issuer.id, sizeof(issuer.id), hash.data());
+    pin = Json(picojson::object{{"issuerName", Json("test")}, {"issuer", Json(Hex(issuer.id))},
+                                {"keyId", Json(Hex(std::span(hash).first(8)))}});
+    pool = MeshPool::Queue(pin, POOL);
+    ASSERT_TRUE(pool);
+    // Stand-in for the four-seat queue. Check() adds room, ids, rev and rosterDigest,
+    // signs one ticket over the exact proposal bytes and issues just this seat's pairs.
+    decl = Parse(R"({"pool":"omc-1:pplus-2v2","mode":"2v2","k":4,"min":4,"maxLocal":1,)"
+                 R"("teams":[0,1,1,0]})");
+  }
+
+  enum class Run { Finish, LeavePicking, LeavePlaying, Disconnect, VersionedPeer };
+  void Play(Run run);
+
+  Json pin;
+};
+
+TEST_F(OmcTeamQueue, AppPinsIssuerAndTicketHasNoRoomOrRelease)
+{
+  picojson::object ticket;
+  pool->Request(ticket);
+  EXPECT_EQ(Json(ticket), Parse(R"({"players":4,"local_players":1,"queue":"casual",)"
+                                R"("mode":"2v2","ranked":false,"lobby":{"version":1,)"
+                                R"("minPlayers":4,"maxLocalPlayers":1,)"
+                                R"("compatibility":"omc-1:pplus-2v2"}})"));
+  EXPECT_STREQ(pool->HelloRelease(), "");
+  EXPECT_TRUE(pool->teams.empty());
+  EXPECT_FALSE(MeshPool::Queue(pin, "omc-0:pplus"));
+  for (const char* field : {"issuerName", "keyId", "issuer"})
+  {
+    auto bad = pin;
+    bad.get<picojson::object>().erase(field);
+    EXPECT_FALSE(MeshPool::Queue(bad, POOL));
+  }
+  pin.get<picojson::object>()["keyId"] = Json(std::string(16, '0'));
+  EXPECT_FALSE(MeshPool::Queue(pin, POOL));
+}
+
+TEST_F(OmcTeamQueue, SignedGoAssignsRoomAndBalancedTeams)
+{
+  for (const auto teams : {"[0,1,1,0]", "[0,0,1,1]"})
+  {
+    decl.get<picojson::object>()["teams"] = Parse(teams);
+    for (u8 i = 0; i < 4; ++i)
+    {
+      auto admitted = Check("0123", "", i, true);
+      ASSERT_TRUE(admitted) << refusal;
+      EXPECT_EQ(admitted->Room(), "abcdef");
+      EXPECT_EQ(admitted->Revision(), 7);
+      EXPECT_FALSE(admitted->Lineup().IsFriends());
+      EXPECT_FALSE(admitted->Lineup().IsRanked());
+      EXPECT_EQ(admitted->Lineup().LocalPeer(), i);
+      EXPECT_EQ(admitted->Config().n_pairs, 3);
+      ASSERT_EQ(admitted->Rules().teams.size(), 4u);
+      for (u8 j = 0; j < 4; ++j)
+        EXPECT_EQ(admitted->Lineup().TeamOf(j), admitted->Rules().teams[j]);
+    }
+  }
+  EXPECT_FALSE(Check("0123", "", 0, false));  // private policy
+  EXPECT_FALSE(Check("1203", "", 0, true));   // BO requires peer == port
+  for (const char* change : {"binding", "release", "pool", "mode", "missing", "signature"})
+    EXPECT_FALSE(Check("0123", change, 0, true)) << change;
+  decl.get<picojson::object>()["teams"] = Parse("[0,0,0,1]");
+  EXPECT_FALSE(Check("0123", "", 0, true));
+}
+
+// Four real v4 sessions. The only stand-ins are the broker, the delivery queues,
+// the clock and the game's snapshots. No sleep or network access.
+struct Machine
+{
+  Machine* group = nullptr;
+  u8 index = 0;
+  bool connected = false, started = false, offline = false;
+  u32 next = OMC_BPP0_START_FRAME;
+  int submissions = 0, refusals = 0;
+  Bytes receipt;
+  std::vector<std::string> voids;
+  std::deque<Bytes> packets;
+  std::shared_ptr<MeshMatch> match;
+  std::unique_ptr<Omc::MeshSession> session;
+
+  omc_callbacks_v4 Link()
+  {
+    omc_callbacks_v4 io{};
+    io.struct_size = sizeof io;
+    io.ctx = this;
+    io.send = [](void* ctx, u8 peer, const void* data, size_t len) {
+      auto& sender = *static_cast<Machine*>(ctx);
+      if (!sender.offline && peer < 4 && !sender.group[peer].offline)
+      {
+        auto* p = static_cast<const u8*>(data);
+        sender.group[peer].packets.emplace_back(p, p + len);
+      }
+    };
+    io.read = [](void* ctx, u8* from, u8* path, void* data, size_t cap) -> size_t {
+      auto& inbox = static_cast<Machine*>(ctx)->packets;
+      if (inbox.empty() || inbox.front().size() > cap)
+        return 0;
+      auto packet = std::move(inbox.front());
+      inbox.pop_front();
+      *from = packet[24];
+      *path = OMC_PATH_DIRECT;
+      std::memcpy(data, packet.data(), packet.size());
+      return packet.size();
+    };
+    return io;
+  }
+};
+
+void OmcTeamQueue::Play(Run run)
+{
+  using namespace Omc;
+  std::array<Machine, 4> machines;
+  constexpr u32 first = OMC_BPP0_START_FRAME, last = first + OMC_BPP0_EVERY;
+  constexpr u64 tick = 16683;
+  std::string accepted;
+  for (u8 i = 0; i < 4; ++i)
+  {
+    auto& m = machines[i];
+    m.group = machines.data();
+    m.index = i;
+    const auto grant = Check("0123", "", i, true);
+    ASSERT_TRUE(grant) << refusal;
+    if (!i)
+      accepted = offer;
+    ASSERT_EQ(offer, accepted);
+    const auto& config = grant->Config();
+    EXPECT_STREQ(config.engine_release, "");
+    const std::string id(32, 'a');
+    const auto proof = DoublesIdentity(*config.me, id, Hex(config.fingerprint), clock,
+                                       &refusal, pool->mode);
+    ASSERT_TRUE(proof.is<picojson::object>()) << refusal;
+    const auto accept = Parse(QueueRules::Accept(id, proof.serialize()));
+    ASSERT_EQ(accept.get("identity").get("mode"), Json("2v2"));
+    ASSERT_EQ(accept.get("identity").get("session"), Json(Base64(config.me->session.id)));
+    auto results = [&m](const Peers& peers) {
+      return LiveResults(peers, "abcdef", 7, [&m](ResultBytes bytes) {
+        ++m.submissions;
+        m.receipt.assign(bytes.begin(), bytes.end());
+      }, [&m](std::string_view line) { m.voids.emplace_back(line); });
+    };
+    m.match = std::make_shared<MeshMatch>(grant);
+    if (i == 1)
+    {
+      // The independent peer either omits the release, or insists on its own.
+      auto c = config;
+      c.engine_release = run == Run::VersionedPeer ? "other" : nullptr;
+      c.build = "kit";
+      c.frame_us = tick;
+      c.first_frame = first;
+      c.hash_every = OMC_BPP0_EVERY;
+      c.delay = 1;
+      c.max_prediction = 7;
+      const MeshDeclaration own{"2v2", c.engine_release ? c.engine_release : "", 4, 4, 1, 1};
+      m.session = MeshSession::Open(c, m.Link(), own, results, grant->VoucherKeys());
+    }
+    else
+    {
+      m.match->callbacks = m.Link();
+      m.session = m.match->Open(results(grant->Lineup()), {}, clock, tick, 7, 1);
+    }
+    ASSERT_TRUE(m.session);
+  }
+
+  const auto snapshot = [](u32 frame) {
+    MatchState state;
+    state.count = 4;
+    state.base.game_frame = frame;
+    for (u8 port = 0; port < 4; ++port)
+    {
+      auto& f = state.Fighter(port);
+      f.found = 1;
+      f.instance = port;
+      f.stocks = frame == last && (port == 1 || port == 2) ? 0 : 4;
+    }
+    return state;
+  };
+  bool departed = false;
+  for (u64 now = 1; now < 15'000'000; now += tick)
+  {
+    if (!departed &&
+        ((run == Run::LeavePicking && std::ranges::all_of(machines, &Machine::connected)) ||
+         ((run == Run::LeavePlaying || run == Run::Disconnect) &&
+          std::ranges::all_of(machines, [](const Machine& m) { return m.next > first + 3; }))))
+    {
+      departed = true;
+      if (run == Run::Disconnect)
+        machines[3].offline = true;
+      else
+        machines[3].session->Leave(now);
+    }
+    for (auto& m : machines)
+    {
+      auto& session = *m.session;
+      auto* handle = session.Handle();
+      if (m.started && m.next <= last && m.voids.empty())
+      {
+        std::array<u8, OMC_BPP0_PAD_BYTES> pad{};
+        ASSERT_EQ(omc_add_input_v4(handle, m.index, pad.data(), pad.size()), 0);
+      }
+      for (const auto& e : session.Update(now))
+      {
+        switch (e.type)
+        {
+        case OMC_CONNECTED:
+          m.connected = true;
+          if (run != Run::LeavePicking || m.index != 3)
+            ASSERT_TRUE(session.Propose(Omc::Test::Proposal(session.Lineup(), m.index)));
+          break;
+        case OMC_SETUP:
+          if (m.index)
+          {
+            ASSERT_EQ(omc_accept_v4(handle), 0);
+            break;
+          }
+          else
+          {
+            const auto loaded = Omc::Test::Loaded(session.Setup());
+            ASSERT_EQ(omc_barrier_v4(handle, loaded.data(), loaded.size()), 0);
+          }
+          [[fallthrough]];
+        case OMC_BARRIER:
+          ASSERT_EQ(omc_ready_v4(handle, snapshot(first - 1).Hash()), 0);
+          break;
+        case OMC_START:
+          m.started = true;
+          break;
+        case OMC_LOAD:
+          m.next = e.frame;
+          break;
+        case OMC_ADVANCE:
+        {
+          ASSERT_EQ(e.frame, m.next++);
+          const auto state = snapshot(e.frame);
+          if (e.frame % OMC_BPP0_EVERY == 0)
+            ASSERT_EQ(omc_add_hash_v4(handle, e.frame, state.Hash()), 0);
+          omc_frame_done_v4(handle, e.frame);
+          if (e.frame == last)
+            ASSERT_TRUE(session.Finish(state, last, false));
+          break;
+        }
+        case OMC_REJECTED:
+          ++m.refusals;
+          if (m.index == 1)
+            EXPECT_EQ(e.admission_error, OMC_ADMIT_RELEASE);
+          break;
+        case OMC_DESYNC:
+          FAIL() << "desync at " << e.frame;
+        }
+      }
+      omc_take_pacing_us_at_v4(handle, now);
+    }
+    if (std::ranges::all_of(machines, [](const Machine& m) {
+          return m.submissions || !m.voids.empty();
+        }))
+      break;
+  }
+  for (const auto& m : machines)
+  {
+    SCOPED_TRACE(int(m.index));
+    EXPECT_EQ(m.started, run != Run::LeavePicking && run != Run::VersionedPeer);
+    EXPECT_EQ(m.connected, run != Run::VersionedPeer);
+    EXPECT_EQ(m.refusals, run == Run::VersionedPeer ? 1 : 0);
+    if (run == Run::Finish)
+    {
+      ASSERT_EQ(m.submissions, 1);
+      ASSERT_TRUE(m.voids.empty());
+      EXPECT_EQ(m.receipt, machines.front().receipt);
+      const auto* result = m.session->Results().Verified();
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(result->result.final_frame, last);
+      for (u8 i = 0; i < 4; ++i)
+        EXPECT_EQ(result->result.ports[i].placement, i == 0 || i == 3 ? 1 : 2);
+    }
+    else
+    {
+      EXPECT_TRUE(departed || run == Run::VersionedPeer);
+      EXPECT_EQ(m.submissions, 0);
+      ASSERT_EQ(m.voids.size(), 1u);
+      EXPECT_NE(m.voids.front().find("matchVoid"), std::string::npos);
+      EXPECT_EQ(m.session->Results().Verified(), nullptr);
+    }
+  }
+}
+
+TEST_F(OmcTeamQueue, FourSessionsFinishWithAnUnversionedPeer)
+{
+  Play(Run::Finish);
+}
+
+TEST_F(OmcTeamQueue, VersionedPeerRefusesBeforeFighterSelect)
+{
+  Play(Run::VersionedPeer);
+}
+
+TEST_F(OmcTeamQueue, LeaveDuringPicksVoidsAllFour)
+{
+  Play(Run::LeavePicking);
+}
+
+TEST_F(OmcTeamQueue, LeaveDuringPlayVoidsAllFour)
+{
+  Play(Run::LeavePlaying);
+}
+
+TEST_F(OmcTeamQueue, BrokenConnectionDuringPlayVoidsAllFour)
+{
+  Play(Run::Disconnect);
+}
+}  // namespace
+}  // namespace OmcMeshTests
