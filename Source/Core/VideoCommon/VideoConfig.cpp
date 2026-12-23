@@ -8,6 +8,7 @@
 
 #include "Common/CPUDetect.h"
 #include "Common/CommonTypes.h"
+#include "Common/Config/Config.h"
 #include "Common/Contains.h"
 
 #include "Core/CPUThreadConfigCallback.h"
@@ -45,6 +46,13 @@ static bool IsVSyncActive(bool enabled)
   // Vsync is disabled when the throttler is disabled by the tab key.
   return enabled && !Core::GetIsThrottlerTempDisabled() &&
          Config::Get(Config::MAIN_EMULATION_SPEED) == 1.0;
+}
+
+bool IsAdapterSetByPlayer()
+{
+  const Config::Location& where = Config::GFX_ADAPTER.GetLocation();
+  return Config::GetActiveLayerForConfig(where) != Config::LayerType::Base ||
+         Config::GetLayer(Config::LayerType::Base)->Exists(where);
 }
 
 void UpdateActiveConfig()
@@ -210,7 +218,7 @@ void VideoConfig::VerifyValidity()
   if (iAdapter < 0 || iAdapter > ((int)g_backend_info.Adapters.size() - 1))
     iAdapter = 0;
 
-  if (!Common::Contains(g_backend_info.AAModes, iMultisamples))
+  if (g_backend_info.bAAModesReady && !Common::Contains(g_backend_info.AAModes, iMultisamples))
     iMultisamples = 1;
 
   if (stereo_mode != StereoMode::Off)

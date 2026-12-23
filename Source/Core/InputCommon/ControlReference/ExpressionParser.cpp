@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "InputCommon/ControlReference/ExpressionParser.h"
+#include "InputCommon/Shortcuts.h"
 
 #include <algorithm>
 #include <cassert>
@@ -297,6 +298,19 @@ public:
     if (!m_input)
       return 0.0;
 
+    std::string key = m_input->GetShortcutKey();
+    if (key.empty() && m_device &&
+        (m_device->GetSource() == "Quartz" || m_device->GetSource() == "DInput" ||
+         m_device->GetSource() == "XInput2"))
+    {
+      const auto name = m_input->GetName();
+      if (name == "Shift" || name == "Ctrl" || name == "Alt")
+        key = name;
+    }
+    if (!key.empty())
+      if (const auto state = InputCommon::Shortcuts::Get().GetWindowKeyState(key); state && !*state)
+        return 0.0;
+
     // Note: Inputs may return negative values in situations where opposing directions are
     // activated. We clamp off the negative values here.
 
@@ -319,6 +333,11 @@ public:
   }
 
   Device::Input* GetInput() const { return m_input; }
+  void VisitInputs(const InputVisitor& visit) const override
+  {
+    if (m_device && m_input)
+      visit(*m_device, *m_input);
+  }
 
 private:
   // Keep a shared_ptr to the device so the control pointer doesn't become invalid.
@@ -466,6 +485,11 @@ public:
   {
     lhs->UpdateReferences(env);
     rhs->UpdateReferences(env);
+  }
+  void VisitInputs(const InputVisitor& visit) const override
+  {
+    lhs->VisitInputs(visit);
+    rhs->VisitInputs(visit);
   }
 };
 
@@ -621,6 +645,12 @@ public:
     if (m_suppressor)
       EnableSuppression(true);
   }
+  void VisitInputs(const InputVisitor& visit) const override
+  {
+    for (const auto& input : m_modifiers)
+      input->VisitInputs(visit);
+    m_final_input->VisitInputs(visit);
+  }
 
 private:
   void EnableSuppression(bool force = false)
@@ -653,6 +683,7 @@ public:
   void SetValue(ControlState value) override { GetActiveChild()->SetValue(value); }
 
   int CountNumControls() const override { return GetActiveChild()->CountNumControls(); }
+  void VisitInputs(const InputVisitor& visit) const override { GetActiveChild()->VisitInputs(visit); }
   void UpdateReferences(ControlEnvironment& env) override
   {
     m_lhs->UpdateReferences(env);
