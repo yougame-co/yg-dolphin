@@ -396,6 +396,7 @@ add_library(core
   IOS/FS/HostBackend/File.cpp
   IOS/FS/HostBackend/FS.cpp
   IOS/FS/HostBackend/FS.h
+  IOS/FS/HostBackend/Journal.cpp
   IOS/IOS.cpp
   IOS/IOS.h
   IOS/IOSC.cpp
@@ -434,6 +435,8 @@ add_library(core
   IOS/Network/SSL.h
   IOS/Network/WD/Command.cpp
   IOS/Network/WD/Command.h
+  IOS/SDIO/SDReadAhead.cpp
+  IOS/SDIO/SDReadAhead.h
   IOS/SDIO/SDIOSlot0.cpp
   IOS/SDIO/SDIOSlot0.h
   IOS/STM/STM.cpp
@@ -506,6 +509,284 @@ add_library(core
   NetPlayCommon.h
   NetPlayServer.cpp
   NetPlayServer.h
+  BroadcastSink.cpp
+  BroadcastSink.h
+  Omc/BrawlMatch.cpp
+  Omc/BrawlMatch.h
+  Omc/Archive.cpp
+  Omc/Archive.h
+  Omc/CardFat.cpp
+  Omc/CardFat.h
+  Omc/CardFingerprint.cpp
+  Omc/CardFingerprint.h
+  Omc/Guest.cpp
+  Omc/Guest.h
+  Omc/Hooks.cpp
+  Omc/Hooks.h
+  Omc/JoinPanel.cpp
+  Omc/JoinPanel.h
+  Omc/FrameInput.h
+  Omc/Live.cpp
+  Omc/MeshSession.cpp
+  Omc/MeshSession.h
+  Omc/VirtualLink.cpp
+  Omc/VirtualLink.h
+  Omc/LeftText.h
+  Omc/LoadWait.cpp
+  Omc/LoadWait.h
+  Omc/LocalPad.cpp
+  Omc/LocalPad.h
+  Omc/Match.cpp
+  Omc/Match.h
+  Omc/RoomSwitch.h
+  Omc/MatchState.cpp
+  Omc/MatchState.h
+  Omc/MenuCombo.h
+  Omc/KitCaps.h
+  Omc/Mesh.cpp
+  Omc/Mesh.h
+  Omc/MeshMatch.cpp
+  Omc/MeshMatch.h
+  Omc/PeerWait.cpp
+  Omc/PeerWait.h
+  Omc/Peers.cpp
+  Omc/Peers.h
+  Omc/Picks.cpp
+  Omc/Picks.h
+  Omc/QueueRules.cpp
+  Omc/QueueRules.h
+  Omc/Receipt.cpp
+  Omc/Records.cpp
+  Omc/Records.h
+  Omc/Replay.cpp
+  Omc/Results.cpp
+  Omc/Results.h
+  Omc/SecondSeat.cpp
+  Omc/SecondSeat.h
+  Omc/TeamSetup.cpp
+  Omc/TeamSetup.h
+  Omc/SelectExit.cpp
+  Omc/SelectExit.h
+  Omc/TimeSync2.h
+  Omc/TimeTrim.h
+  Omc/Arrivals.h
+  Omc/PadSampler.cpp
+  Omc/PadSampler.h
+  Omc/Signing.cpp
+  Omc/Signing.h
+  Omc/YouGameLink.cpp
+  Omc/YouGameLink.h
+  Omc/YouGameMatch.cpp
+  Omc/YouGameMatch.h
+  Orca/Activity.cpp
+  Orca/Activity.h
+  Orca/Audio/Nw4rDedupe.cpp
+  Orca/Audio/Nw4rDedupe.h
+  Orca/Audio/Nw4rHooks.cpp
+  Orca/Audio/Nw4rHooks.h
+  Orca/BootAudit.cpp
+  Orca/BootAudit.h
+  Orca/BootLogs.cpp
+  Orca/BootLogs.h
+  Orca/BootPhase.cpp
+  Orca/BootPhase.h
+  Orca/BootThrottle.cpp
+  Orca/BootThrottle.h
+  Orca/BootMemory.cpp
+  Orca/BootMemory.h
+  Orca/Branding.cpp
+  Orca/Branding.h
+  Orca/BoAllowlist.cpp
+  Orca/BoAllowlist.h
+  Orca/BrawlOnlineAccount.cpp
+  Orca/BrawlOnlineAccount.h
+  Orca/Bridge.cpp
+  Orca/Bridge.h
+  Orca/CrashNote.cpp
+  Orca/CrashNote.h
+  Orca/Disc.cpp
+  Orca/Disc.h
+  Orca/DiscReport.cpp
+  Orca/DiscReport.h
+  Orca/DiscVerify.cpp
+  Orca/DiscVerify.h
+  Orca/Engine/Display.h
+  Orca/Engine/GuestMemory.cpp
+  Orca/Engine/GuestMemory.h
+  Orca/Engine/MatchTypes.cpp
+  Orca/Engine/MatchTypes.h
+  Orca/Engine/Module.cpp
+  Orca/Engine/Module.h
+  Orca/Engine/Regions.cpp
+  Orca/Engine/Regions.h
+  Orca/Engine/Ruleset.cpp
+  Orca/Engine/Ruleset.h
+  Orca/Engine/Schema.cpp
+  Orca/Engine/Schema.h
+  Orca/Engine/StrictJson.cpp
+  Orca/Engine/StrictJson.h
+  Orca/GpuDiagnostics.cpp
+  Orca/GpuDiagnostics.h
+  Orca/GpuLost.cpp
+  Orca/GpuLost.h
+  Orca/JitWarm.cpp
+  Orca/JitWarm.h
+  Orca/Launch.cpp
+  Orca/Launch.h
+  Orca/LocalStore.cpp
+  Orca/LocalStore.h
+  Orca/Bundle.cpp
+  Orca/Bundle.h
+  Orca/CardOverlay.cpp
+  Orca/CardOverlay.h
+  Orca/Mod.cpp
+  Orca/Mod.h
+  Orca/Music.cpp
+  Orca/Music.h
+  Orca/PanicDiag.cpp
+  Orca/PanicDiag.h
+  Orca/BroadcastTrace.cpp
+  Orca/BroadcastTrace.h
+  Orca/FrameLog.cpp
+  Orca/FrameLog.h
+  Orca/Perf.cpp
+  Orca/Perf.h
+  Orca/Policy/CharOrder.cpp
+  Orca/Policy/CharOrder.h
+  Orca/Policy/CssRules.h
+  Orca/Policy/Queue.cpp
+  Orca/Policy/Queue.h
+  Orca/Profile.cpp
+  Orca/Profile.h
+  Orca/Reboot.cpp
+  Orca/Reboot.h
+  Orca/SafeJson.cpp
+  Orca/SafeJson.h
+  Orca/Sandbox.cpp
+  Orca/Sandbox.h
+  Orca/Netplay.cpp
+  Orca/Netplay.h
+  Orca/Status.cpp
+  Orca/Status.h
+  Orca/ThreadPriority.cpp
+  Orca/Session/DirectLink.cpp
+  Orca/Session/DirectLink.h
+  Orca/Session/Events.cpp
+  Orca/Session/Events.h
+  Orca/Games/Brawl/JoinHash.cpp
+  Orca/Games/Brawl/JoinHash.h
+  Orca/Session/Keyframe.cpp
+  Orca/Session/Keyframe.h
+  Orca/Session/Online.cpp
+  Orca/Session/Online.h
+  Orca/Session/PadCodec.h
+  Orca/Session/Session.cpp
+  Orca/Session/Session.h
+  Orca/Session/YouGameRoom.cpp
+  Orca/Session/YouGameRoom.h
+  Orca/Games/Brawl/BrawlStages.cpp
+  Orca/Games/Brawl/BrawlGame.cpp
+  Orca/Games/Brawl/BrawlGame.h
+  Orca/Games/Brawl/BrawlModule.cpp
+  Orca/Games/Brawl/BrawlModule.h
+  Orca/Games/Generic/GenericModule.cpp
+  Orca/Games/Generic/GenericModule.h
+  Orca/Games/Brawl/BrawlStages.h
+  Orca/Games/Brawl/CharOrder.cpp
+  Orca/Games/Brawl/CharOrder.h
+  Orca/UX/BrawlOnlineOptIn.cpp
+  Orca/UX/BrawlOnlineOptIn.h
+  Orca/UX/BrawlOnlineSignIn.cpp
+  Orca/UX/BrawlOnlineSignIn.h
+  Orca/UX/Chat.cpp
+  Orca/UX/Chat.h
+  Orca/Games/Brawl/CssTitle.cpp
+  Orca/Games/Brawl/CssTitle.h
+  Orca/UX/Controllers.cpp
+  Orca/UX/Controllers.h
+  Orca/UX/ControllerSource.cpp
+  Orca/UX/ControllerSource.h
+  Orca/UX/LocalPorts.cpp
+  Orca/UX/LocalPorts.h
+  Orca/Games/Brawl/FreeSpace.h
+  Orca/UX/GameFont.cpp
+  Orca/UX/GameFont.h
+  Orca/UX/GamePatches.cpp
+  Orca/UX/GamePatches.h
+  Orca/UX/Kit.cpp
+  Orca/UX/Kit.h
+  Orca/UX/MenuEvents.cpp
+  Orca/UX/MenuEvents.h
+  Orca/Games/Brawl/SetBlock.cpp
+  Orca/Games/Brawl/SetBlock.h
+  Orca/Games/Brawl/MatchBlock.cpp
+  Orca/Games/Brawl/MatchBlock.h
+  Orca/Games/Brawl/MenuText.cpp
+  Orca/Games/Brawl/MenuText.h
+  Orca/Games/Brawl/NameTags.cpp
+  Orca/Games/Brawl/NameTags.h
+  Orca/Games/Brawl/NativeText.cpp
+  Orca/Games/Brawl/NativeText.h
+  Orca/Games/Brawl/OnlineMenu.cpp
+  Orca/Games/Brawl/OnlineMenu.h
+  Orca/Games/Brawl/OnlineRules.cpp
+  Orca/Games/Brawl/OnlineRules.h
+  Orca/Games/Brawl/OnlineSeats.cpp
+  Orca/Games/Brawl/OnlineSeats.h
+  Orca/UX/Overlay.cpp
+  Orca/UX/Overlay.h
+  Orca/UX/PagePick.cpp
+  Orca/UX/PagePick.h
+  Orca/UX/Probe.cpp
+  Orca/UX/Probe.h
+  Orca/UX/QueueApp.cpp
+  Orca/UX/QueueApp.h
+  Orca/Games/Brawl/Queue.cpp
+  Orca/Games/Brawl/Queue.h
+  Orca/Games/Brawl/RankedSet.cpp
+  Orca/Games/Brawl/RankedSet.h
+  Orca/Games/Brawl/PPlus/RankedPPlus.cpp
+  Orca/Games/Brawl/PPlus/RankedPPlus.h
+  Orca/Games/Brawl/PPlus/TeamRules.cpp
+  Orca/Games/Brawl/PPlus/TeamRules.h
+  Orca/UX/RankedSteps.cpp
+  Orca/UX/RankedSteps.h
+  Orca/Games/Brawl/Relabel.cpp
+  Orca/Games/Brawl/Relabel.h
+  Orca/Games/Brawl/Results.cpp
+  Orca/Games/Brawl/Results.h
+  Orca/Games/Brawl/Rulesets.cpp
+  Orca/Games/Brawl/Rulesets.h
+  Orca/UX/Rumble.cpp
+  Orca/UX/Rumble.h
+  Orca/UX/SetEnd.cpp
+  Orca/UX/SetEnd.h
+  Orca/UX/Search.cpp
+  Orca/UX/Search.h
+  Orca/Games/Brawl/StageCursors.cpp
+  Orca/Games/Brawl/StageCursors.h
+  Orca/UX/TextEntry.cpp
+  Orca/UX/TextEntry.h
+  Orca/UX/UX.cpp
+  Orca/UX/UX.h
+  Orca/UX/Widgets.cpp
+  Orca/UX/Widgets.h
+  Orca/UX/YgCard.cpp
+  Orca/UX/YgCard.h
+  Orca/UX/OrbCombo.cpp
+  Orca/UX/OrbCombo.h
+  Orca/UX/PadKeys.cpp
+  Orca/UX/PadKeys.h
+  Orca/UX/DialogInput.cpp
+  Orca/UX/DialogInput.h
+  Orca/UX/OverlayKey.cpp
+  Orca/UX/OverlayKey.h
+  Orca/UX/YgOrb.cpp
+  Orca/UX/YgOrb.h
+  Orca/UX/YgOrbDraw.cpp
+  Orca/UX/YgOrbDraw.h
+  Orca/VideoWait.cpp
+  Orca/VideoWait.h
   NetworkCaptureLogger.cpp
   NetworkCaptureLogger.h
   PatchEngine.cpp
@@ -569,6 +850,38 @@ add_library(core
   PowerPC/SignatureDB/MEGASignatureDB.h
   PowerPC/SignatureDB/SignatureDB.cpp
   PowerPC/SignatureDB/SignatureDB.h
+  Rollback/Cow.cpp
+  Rollback/Cow.h
+  Rollback/Diag.cpp
+  Rollback/Diag.h
+  Rollback/Harness.cpp
+  Rollback/Harness.h
+  Rollback/InputGate.cpp
+  Rollback/InputGate.h
+  Rollback/LinkSession.cpp
+  Rollback/LinkSession.h
+  Rollback/Loopback.cpp
+  Rollback/Loopback.h
+  Rollback/OnlineMatch.cpp
+  Rollback/OnlineMatch.h
+  Rollback/RegionFile.cpp
+  Rollback/RegionFile.h
+  Rollback/RegionRing.cpp
+  Rollback/RegionRing.h
+  Rollback/ReplayStream.cpp
+  Rollback/ReplayStream.h
+  Rollback/RerunHide.cpp
+  Rollback/RerunHide.h
+  Rollback/Rollback.cpp
+  Rollback/Rollback.h
+  Rollback/AudioPause.h
+  Rollback/CatchUp.h
+  Rollback/EarlySplit.h
+  Rollback/SessionClock.h
+  Rollback/SessionPort.cpp
+  Rollback/SessionPort.h
+  Rollback/UndoLog.cpp
+  Rollback/UndoLog.h
   State.cpp
   State.h
   SyncIdentifier.h
@@ -681,6 +994,9 @@ elseif(_M_ARM_64)
   )
 endif()
 
+# Keep the offered capability tied to the target that includes BroadcastSink.cpp.
+target_compile_definitions(core PRIVATE HAVE_BROADCAST_SINK=1)
+
 target_link_libraries(core
 PUBLIC
   audiocommon
@@ -697,12 +1013,138 @@ PUBLIC
   videosoftware
 
 PRIVATE
+  CURL::libcurl
+  ed25519
+  imgui
+  LibJuice::LibJuice
+  omc
+  orca-omc0
+  omc-bpp0-ram
+  yougame
+  zstd::zstd
   FatFs
   fmt::fmt
   LZO::LZO
   LZ4::LZ4
   ZLIB::ZLIB
 )
+
+# The Ed25519 key a flat bundle's mod.sig must be by (Core/Orca/Bundle.cpp): 64 lowercase hex digits.
+# Unset, the build trusts no key and every flat bundle is refused (legacy only). The bundle-flat TEST
+# key is trusted only with ORCA_BUNDLE_TRUST_TEST_KEY=ON (tests and gates); release scripts refuse it.
+set(ORCA_BUNDLE_PUBLIC_KEY "" CACHE STRING
+    "Ed25519 public key (64 lowercase hex digits) that signs Orca flat bundles; empty: none")
+option(ORCA_BUNDLE_TRUST_TEST_KEY "Also trust the bundle-flat TEST key (tests only, never a release)" OFF)
+set(ORCA_BUNDLE_DEFINITIONS "")
+if(ORCA_BUNDLE_PUBLIC_KEY)
+  if(NOT ORCA_BUNDLE_PUBLIC_KEY MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "ORCA_BUNDLE_PUBLIC_KEY must be 64 lowercase hex digits")
+  endif()
+  string(LENGTH "${ORCA_BUNDLE_PUBLIC_KEY}" ORCA_BUNDLE_PUBLIC_KEY_LENGTH)
+  if(NOT ORCA_BUNDLE_PUBLIC_KEY_LENGTH EQUAL 64)
+    message(FATAL_ERROR "ORCA_BUNDLE_PUBLIC_KEY must be 64 lowercase hex digits")
+  endif()
+  list(APPEND ORCA_BUNDLE_DEFINITIONS "ORCA_BUNDLE_PUBLIC_KEY=\"${ORCA_BUNDLE_PUBLIC_KEY}\"")
+  message(STATUS "Orca flat bundles: trusting key ${ORCA_BUNDLE_PUBLIC_KEY}")
+endif()
+if(ORCA_BUNDLE_TRUST_TEST_KEY)
+  list(APPEND ORCA_BUNDLE_DEFINITIONS ORCA_BUNDLE_TRUST_TEST_KEY)
+  message(WARNING "Orca flat bundles: trusting the TEST key (ORCA_BUNDLE_TRUST_TEST_KEY): never a release")
+endif()
+if(NOT ORCA_BUNDLE_DEFINITIONS)
+  message(STATUS "Orca flat bundles: no key (set ORCA_BUNDLE_PUBLIC_KEY): every bundle is refused")
+endif()
+# Read by Source/UnitTests/Core (OrcaBundle.PinnedKey checks the build trusts exactly these).
+set(ORCA_BUNDLE_DEFINITIONS "${ORCA_BUNDLE_DEFINITIONS}" CACHE INTERNAL "")
+set_source_files_properties(Orca/Bundle.cpp PROPERTIES COMPILE_DEFINITIONS "${ORCA_BUNDLE_DEFINITIONS}")
+# The running version a mod.json's engine.minOrca is checked against (Mod::EngineVersion).
+set_source_files_properties(Orca/Mod.cpp PROPERTIES COMPILE_DEFINITIONS
+                            "ORCA_ENGINE_VERSION=\"${ORCA_VERSION}\"")
+# Orca data compiled in byte for byte (Engine/Ruleset.cpp, Games/Brawl/Rulesets.cpp): the ruleset
+# schema and the builtin module's rulesets, each written as a list of char literals that a source
+# file includes. Changing one of them re-runs CMake.
+set(ORCA_EMBED_DIR "${CMAKE_CURRENT_BINARY_DIR}/OrcaEmbed")
+foreach(orca_embed_src
+    "${CMAKE_SOURCE_DIR}/Tools/orca/mods/ruleset.schema.json"
+    "${CMAKE_SOURCE_DIR}/Tools/orca/mods/rollback-regions.schema.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2025.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/pplus-2024.json")
+  get_filename_component(orca_embed_name "${orca_embed_src}" NAME)
+  file(READ "${orca_embed_src}" orca_embed_hex HEX)
+  string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," orca_embed_list "${orca_embed_hex}")
+  file(CONFIGURE OUTPUT "${ORCA_EMBED_DIR}/${orca_embed_name}.inc" CONTENT "${orca_embed_list}\n" @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orca_embed_src}")
+endforeach()
+target_include_directories(core PRIVATE "${ORCA_EMBED_DIR}")
+if(ORCA_BUNDLE_TRUST_TEST_KEY)
+  set_source_files_properties(Orca/UX/UX.cpp PROPERTIES COMPILE_DEFINITIONS ORCA_BUNDLE_TRUST_TEST_KEY)
+endif()
+option(ORCA_VCLOCK_TEST "Build the offline OMC scripted test signer (never a release)" OFF)
+if(ORCA_VCLOCK_TEST)
+  if(ORCA_BRAWL_ONLINE OR ORCA_BO_LIVE OR ORCA_BUNDLE_PUBLIC_KEY)
+    message(FATAL_ERROR "ORCA_VCLOCK_TEST requires an offline, unpinned test build")
+  endif()
+  target_sources(core PRIVATE Omc/VirtualScript.cpp)
+  target_compile_definitions(core PUBLIC ORCA_VCLOCK_TEST)
+endif()
+
+# The Brawl Online sign-in screen's screenshot preview (ORCA_BO_SIGNIN_PREVIEW=form|error|verify
+# over canned in-process answers, UX/BrawlOnlineSignIn.cpp). Off, the build holds no code that fakes
+# a sign-in; release scripts and Tools/orca/bundle-key-guard.py refuse it on.
+option(ORCA_SIGNIN_PREVIEW "Build the sign-in screen's screenshot preview (tests only, never a release)" OFF)
+if(ORCA_SIGNIN_PREVIEW)
+  set_property(SOURCE Orca/UX/BrawlOnlineSignIn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               ORCA_SIGNIN_PREVIEW)
+  message(WARNING "Orca: the sign-in screen's screenshot preview is built in (ORCA_SIGNIN_PREVIEW): never a release")
+endif()
+# Whether the Brawl Online account sign-in can reach Brawl Online's real servers
+# (Orca/BrawlOnlineAccount.h). Off, the default and every release and staging build: only the
+# in-process stand-in is compiled in, no host or URL of the service is in the program, and its links
+# are kept apart from real ones. Public, so the unit tests see the same switch. The package scripts
+# and Tools/orca/bundle-key-guard.py refuse a program built with it on, and a packaging, pinned-key
+# or staging configuration refuses it here.
+option(ORCA_BO_LIVE "Let the Brawl Online sign-in reach Brawl Online's real servers (never a release yet)" OFF)
+if(ORCA_BO_LIVE)
+  # One exception (orca-lead, 12-12): Luis's hand test of hers-full on her live servers. A staging
+  # test build (ORCA_STAGING_BUILD=1) with ORCA_BO_SERVERS=hers-full, no pinned key and no macOS
+  # bundle may take ORCA_BO_LIVE; Tools/orca/bundle-key-guard.py allows that exact pair and nothing
+  # else. BoMode.cpp still goes to brawlonline.net only with the player's opt-in file, and never on
+  # an agent or test seat (AgentSeat). Every other flavour, prod and pinned-key builds keep refusing.
+  set(_orca_bo_live_hand_test OFF)
+  if(ORCA_BO_SERVERS STREQUAL "hers-full" AND "$ENV{ORCA_STAGING_BUILD}" STREQUAL "1")
+    set(_orca_bo_live_hand_test ON)
+  endif()
+  # The same hand test packaged for Mac and Linux (omc-mac-build / omc-linux-build with
+  # bo_hers_full_live): the macOS bundle and a pinned key pass too, but only on YouGame's test site
+  # (YOUGAME_STAGING) and only with the STAGING flat-bundle key. The PRODUCTION key never passes.
+  set(_orca_bo_live_hand_test_pkg OFF)
+  if(_orca_bo_live_hand_test AND YOUGAME_STAGING AND
+     ("${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL "" OR
+      "${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL "8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab"))
+    set(_orca_bo_live_hand_test_pkg ON)
+  endif()
+  if(((ORCA_MACOS_BUNDLE OR NOT "${ORCA_BUNDLE_PUBLIC_KEY}" STREQUAL "") AND
+      NOT _orca_bo_live_hand_test_pkg) OR
+     ("$ENV{ORCA_STAGING_BUILD}" STREQUAL "1" AND NOT _orca_bo_live_hand_test))
+    message(FATAL_ERROR "ORCA_BO_LIVE=ON is refused in a packaging, pinned-key or staging build "
+                        "(ORCA_MACOS_BUNDLE, ORCA_BUNDLE_PUBLIC_KEY, ORCA_STAGING_BUILD=1), except "
+                        "a staging ORCA_BO_SERVERS=hers-full hand-test build (packaged or pinned: "
+                        "YOUGAME_STAGING=ON and the STAGING key only)")
+  endif()
+  target_compile_definitions(core PUBLIC ORCA_BO_LIVE)
+  # The hand test's opt-in button (orca-lead, 12-12, option B narrowed): in this LIVE hers-full
+  # build only, the accounts BoMode.cpp lists (ORCA_BO_OPTIN_ACCOUNTS) get a button that turns
+  # Brawl Online's servers on or off on their PC. Everyone else sees nothing and stays offline.
+  if(ORCA_BO_SERVERS STREQUAL "hers-full")
+    target_compile_definitions(core PUBLIC ORCA_BO_OPTIN_BUTTON)
+  endif()
+  message(WARNING "Orca: the Brawl Online sign-in talks to the real Brawl Online servers (ORCA_BO_LIVE)")
+endif()
+# The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
+if(WIN32)
+  target_link_libraries(core PRIVATE bcrypt psapi advapi32)
+endif()
 
 if(LIBUDEV_FOUND)
   target_include_directories(core PRIVATE ${LIBUDEV_INCLUDE_DIR})
@@ -849,6 +1291,27 @@ if(MSVC)
   target_link_libraries(core PRIVATE use_pch)
 endif()
 
+# Orca and Rollback work out values every peer must agree on (the input gate's steering and
+# presses, what the hooks write to emulated memory) on different hosts and compilers, so no fused
+# multiply-adds there: Apple clang contracts a * b + c into one by default on ARM64, which rounds
+# once where x86-64 rounds twice. That code keeps to integers anyway (ORCA.md "Determinism across hosts");
+# this is the belt to those braces. MSVC needs nothing: /fp:precise (CMakeLists.txt) never
+# contracts in VS 2022 and later, and the x86-64 baseline (no /arch:AVX2) has no FMA to emit.
+if(NOT MSVC)
+  get_target_property(ORCA_DETERMINISTIC_SOURCES core SOURCES)
+  list(FILTER ORCA_DETERMINISTIC_SOURCES INCLUDE REGEX "^(Orca|Rollback)/.*\\.cpp$")
+  set_property(SOURCE ${ORCA_DETERMINISTIC_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  # SD prefetch is optional and catches allocation and thread startup failures locally.
+  set_property(SOURCE IOS/SDIO/SDReadAhead.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+  # The replay codec and the threads that pack and unpack replays catch their own size and
+  # allocation failures (try/catch, as MSVC's /EHsc builds them); the rest of a non-MSVC build has
+  # -fno-exceptions. The boot boundary must unwind its scope guards, and the cache allocator
+  # must throw rather than abort when its vector growth runs out of memory.
+  set_property(SOURCE Orca/Session/Keyframe.cpp Rollback/OnlineMatch.cpp
+               Core.cpp Orca/BootMemory.cpp PowerPC/PPCCache.cpp APPEND PROPERTY
+               COMPILE_OPTIONS -fexceptions)
+endif()
+
 if(USE_RETRO_ACHIEVEMENTS)
   target_link_libraries(core PUBLIC rcheevos)
   target_compile_definitions(core PUBLIC -DUSE_RETRO_ACHIEVEMENTS)
@@ -857,3 +1320,6 @@ if(USE_RETRO_ACHIEVEMENTS)
     target_compile_definitions(core PUBLIC -DRC_CLIENT_SUPPORTS_RAINTEGRATION)
   endif()
 endif()
+
+# Orca rollback harness hashes RAM with xxHash
+target_link_libraries(core PRIVATE xxhash::xxhash)
