@@ -16,6 +16,7 @@
 #include "Core/HW/SystemTimers.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/STM/STM.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "VideoCommon/AsyncRequests.h"
@@ -130,8 +131,20 @@ void ProcessorInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // NOTE: GPFifo::ResetGatherPipe() only affects
                      // CPU state, so we can call it directly
 
-                     AsyncRequests::GetInstance()->PushEvent(
-                         [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     // Next-gen dual core: the CPU thread owns the preprocess position, so the
+                     // reset must happen at this write, not whenever the video thread gets to
+                     // the request. Drain the video thread first, then reset here.
+                     auto& fifo = system.GetFifo();
+                     if (fifo.DualCoreNG())
+                     {
+                       fifo.SyncGPU(Fifo::SyncGPUReason::FifoReset);
+                       fifo.ResetVideoBuffer();
+                     }
+                     else
+                     {
+                       AsyncRequests::GetInstance()->PushEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     }
                    }
                  }));
 
@@ -290,6 +303,9 @@ void ProcessorInterfaceManager::IOSNotifyPowerButtonCallback(Core::System& syste
 
 void ProcessorInterfaceManager::ResetButton_Tap()
 {
+  // Orca: a reset on one player's machine only would desync the match.
+  if (Orca::SessionActive())
+    return;
   if (!Core::IsRunning(m_system))
     return;
 
@@ -303,6 +319,9 @@ void ProcessorInterfaceManager::ResetButton_Tap()
 
 void ProcessorInterfaceManager::PowerButton_Tap()
 {
+  // Orca: like the reset button, the power button would reach only this player's game.
+  if (Orca::SessionActive())
+    return;
   if (!Core::IsRunning(m_system))
     return;
 

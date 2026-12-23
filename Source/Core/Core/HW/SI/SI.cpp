@@ -211,7 +211,7 @@ void SerialInterfaceManager::DoState(PointerWrap& p)
 
     const std::unique_ptr<ISIDevice>& device = m_channel[i].device;
     SIDevices type = device->GetDeviceType();
-    p.Do(type);
+    p.DoSelector(type, type == SIDEVICE_GC_CONTROLLER || type == SIDEVICE_NONE);
 
     if (type != device->GetDeviceType())
     {
@@ -502,9 +502,8 @@ void SerialInterfaceManager::ChangeDeviceDeterministic(SIDevices device, int cha
   }
 }
 
-void SerialInterfaceManager::UpdateDevices()
+void SerialInterfaceManager::ApplyDeviceChanges()
 {
-  // Check for device change requests:
   for (int i = 0; i != MAX_SI_CHANNELS; ++i)
   {
     const SIDevices current_type = GetDeviceType(i);
@@ -515,6 +514,11 @@ void SerialInterfaceManager::UpdateDevices()
       ChangeDeviceDeterministic(desired_type, i);
     }
   }
+}
+
+void SerialInterfaceManager::UpdateDevices()
+{
+  ApplyDeviceChanges();
 
   // Hinting NetPlay that all controllers will be polled in
   // succession, in order to optimize networking
@@ -551,6 +555,24 @@ void SerialInterfaceManager::UpdateDevices()
 
   // Polling finished
   NetPlay::SetSIPollBatching(false);
+}
+
+void SerialInterfaceManager::RelatchInputs()
+{
+  // Orca: the game reads each channel's buffer a few ms after the frame hook, when the poll just
+  // before the hook set RDST. Writing the buffer here, without touching status bits or interrupts,
+  // puts this frame's session pads into that read. See ORCA.md, "Input latency".
+  // Verified for Brawl and Project+ only: a new game must be checked to read RDST the same way.
+  for (u32 i = 0; i != MAX_SI_CHANNELS; ++i)
+  {
+    u32 hi = 0, lo = 0;
+    if (m_channel[i].device->GetData(hi, lo) != DataResponse::Success)
+      continue;
+    const u32 errlatch = m_channel[i].in_hi.ERRLATCH.Value();
+    m_channel[i].in_hi.hex = hi;
+    m_channel[i].in_lo.hex = lo;
+    m_channel[i].in_hi.ERRLATCH = errlatch;
+  }
 }
 
 SIDevices SerialInterfaceManager::GetDeviceType(int channel) const
