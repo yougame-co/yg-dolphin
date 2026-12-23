@@ -1,0 +1,82 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Where a contract match (Core/Omc/Match.h) meets the game: hooks installed only when one is asked
+// for. The game comes through a launcher, so they do nothing until Brawl's main loop is in memory.
+
+#pragma once
+
+#include "Common/CommonTypes.h"
+
+namespace Core
+{
+class CPUThreadGuard;
+class System;
+}
+
+namespace Orca::UX
+{
+class GuestMemory;
+}
+
+namespace Orca
+{
+// Bo is Orca's scheduler. LegacyBo preserves the existing BO mode for comparison.
+enum class OnlineBackend
+{
+  None,
+  Omc,
+  Bo,
+  LegacyBo,
+};
+OnlineBackend GetOnlineBackend();
+}  // namespace Orca
+
+namespace Omc::Hooks
+{
+// Project+'s loaded record, including a new one before the first save.
+// stages=false leaves Brawl's 12 stage flags as the save has them (live Brawl Online: a
+// stock client's fresh save must offer the same stages as ours).
+void UnlockBrawl(Orca::UX::GuestMemory& memory, bool stages = true);
+
+void Reset();
+bool Enabled();
+// CPU thread, at the controller poll, before the game sees Y.
+bool BlockStageMusic(Core::System& system);
+// This copy has OMC's online menu (Find a match / Code), opened by Escape or Z and Start.
+bool MenuAvailable();
+// MenuAvailable, asked only of a match the boot has already made (Match::Made): never makes one,
+// so the app's caps line may ask before a boot or in a test without one. Any thread.
+bool MenuMade();
+// The game's Online -> Casual in a copy with that menu: Find a match. False: no menu, the pick stays
+// the game's own.
+bool FindFromMenu();
+
+struct FixedHook
+{
+  unsigned int address;
+  const char* name;
+};
+inline constexpr FixedHook FIXED_HOOKS[] = {
+    {0x800172D0, "OmcPacingElapsed"}, {0x8001730C, "OmcPacingSteps"}, {0x8002BA84, "OmcPadThread"},
+    {0x809435F0, "OmcStageCreate"},   {0x80949C20, "OmcStageFile"},   {0x806DCE94, "OmcMatchSetup"},
+};
+
+// True when LoopTop will deliver this frame boundary after guest I/O settles.
+bool DeferRegionBoundary(const Core::CPUThreadGuard& guard);
+void LoopTop(const Core::CPUThreadGuard& guard);
+// muProcTop tests confirm (bit 4) after handling cursor movement. PLAY ONLINE is button 2.
+constexpr bool FindOnPlayOnline(bool armed, u16 cursor, u32 presses)
+{
+  return armed && cursor == 2 && (presses & 0x10) != 0;
+}
+void PlayOnline(const Core::CPUThreadGuard& guard);
+// From Rollback::OnFrameBoundary.
+void FrameBoundary(const Core::CPUThreadGuard& guard);
+void PacingElapsed(const Core::CPUThreadGuard& guard);
+void PacingSteps(const Core::CPUThreadGuard& guard);
+void PadThread(const Core::CPUThreadGuard& guard);
+void StageCreate(const Core::CPUThreadGuard& guard);
+void StageFile(const Core::CPUThreadGuard& guard);
+void MatchSetup(const Core::CPUThreadGuard& guard);
+}  // namespace Omc::Hooks
