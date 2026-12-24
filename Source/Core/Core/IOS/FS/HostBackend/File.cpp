@@ -4,6 +4,7 @@
 #include "Core/IOS/FS/HostBackend/FS.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <expected>
 #include <memory>
 
@@ -11,6 +12,8 @@
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#include "Core/Rollback/Cow.h"
+#include "Core/WiiRoot.h"
 
 namespace IOS::HLE::FS
 {
@@ -55,6 +58,7 @@ std::shared_ptr<File::IOFile> HostFileSystem::OpenHostFile(const std::string& ho
     if (!try_again)
     {
       // We've failed to open the file:
+      Core::RecordWiiWriteFailure(m_root_path);
       ERROR_LOG_FMT(IOS_FS, "OpenHostFile {}", host_path);
       return nullptr;
     }
@@ -62,7 +66,12 @@ std::shared_ptr<File::IOFile> HostFileSystem::OpenHostFile(const std::string& ho
 
   // This code will be called when all references to the shared pointer below have been removed.
   auto deleter = [this, host_path](File::IOFile* ptr) {
-    delete ptr;                     // IOFile's deconstructor closes the file.
+    // Multiple IOS handles share this stream. Check the actual final close, including
+    // errors from earlier implicit flushes (e.g. seeking to get the size).
+    const bool stream_error = std::ferror(ptr->GetHandle()) != 0;
+    if (!ptr->Close() || stream_error)
+      Core::RecordWiiWriteFailure(m_root_path);
+    delete ptr;
     m_open_files.erase(host_path);  // erase the weak pointer from the list of open files.
   };
 
@@ -113,6 +122,8 @@ ResultCode HostFileSystem::Close(Fd fd)
   if (!handle)
     return ResultCode::Invalid;
 
+  if (handle->wrote_main_save)
+    Core::TrackWiiSaveWriter(m_root_path, handle->wii_path, false);
   // Let go of our pointer to the file, it will automatically close if we are the last handle
   // accessing it.
   *handle = Handle{};
@@ -135,6 +146,8 @@ Result<u32> HostFileSystem::ReadBytesFromFile(Fd fd, u8* ptr, u32 count)
 
   // File might be opened twice, need to seek before we read
   handle->host_file->Seek(handle->file_offset, File::SeekOrigin::Begin);
+  // `ptr` is usually guest RAM, which the read() under fread fills without faulting.
+  Rollback::Cow::PrepareHostWrite(ptr, count);
   const u32 actually_read = static_cast<u32>(fread(ptr, 1, count, handle->host_file->GetHandle()));
 
   if (actually_read != count && ferror(handle->host_file->GetHandle()))
@@ -155,11 +168,24 @@ Result<u32> HostFileSystem::WriteBytesToFile(Fd fd, const u8* ptr, u32 count)
   if ((u8(handle->mode) & u8(Mode::Write)) == 0)
     return std::unexpected{ResultCode::AccessDenied};
 
+  if (!ReserveClusters(handle->host_file->GetSize(), u64{handle->file_offset} + count))
+  {
+    Core::RecordWiiWriteFailure(m_root_path);
+    return std::unexpected{ResultCode::NoFreeSpace};
+  }
+  JournalWritten(BuildFilename(handle->wii_path).host_path, *handle->host_file,
+                 handle->file_offset, count);
   // File might be opened twice, need to seek before we read
-  handle->host_file->Seek(handle->file_offset, File::SeekOrigin::Begin);
-  if (!handle->host_file->WriteBytes(ptr, count))
+  if (!handle->host_file->Seek(handle->file_offset, File::SeekOrigin::Begin) ||
+      !handle->host_file->WriteBytes(ptr, count) || std::ferror(handle->host_file->GetHandle()))
+  {
+    Core::RecordWiiWriteFailure(m_root_path);
+    m_usage.reset();
     return std::unexpected{ResultCode::AccessDenied};
+  }
 
+  if (count && !handle->wrote_main_save)
+    handle->wrote_main_save = Core::TrackWiiSaveWriter(m_root_path, handle->wii_path, true);
   handle->file_offset += count;
   return count;
 }

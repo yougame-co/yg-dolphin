@@ -3,6 +3,7 @@
 
 #include "Core/HW/DVD/DVDThread.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#include "Common/PictureGap.h"
 #include "Common/SPSCQueue.h"
 #include "Common/Timer.h"
 
@@ -26,6 +28,7 @@
 #include "Core/IOS/ES/Formats.h"
 #include "Core/System.h"
 
+#include "DiscIO/Blob.h"
 #include "DiscIO/Enums.h"
 #include "DiscIO/Volume.h"
 
@@ -45,6 +48,7 @@ void DVDThread::Start()
   // much, because this will never get exposed to the emulated game.
   m_next_id = 0;
 
+  m_read_ahead_thread.Reset("DVD read-ahead", std::bind_front(&DVDThread::ProcessReadAhead, this));
   m_dvd_thread.Reset("DVD thread", std::bind_front(&DVDThread::ProcessReadRequest, this));
 }
 
@@ -52,6 +56,8 @@ void DVDThread::Stop()
 {
   m_dvd_thread.Cancel();
   m_dvd_thread.Shutdown();
+  m_read_ahead_thread.Cancel();
+  m_read_ahead_thread.Shutdown();
 
   m_result_queue.Clear();
   m_result_map.clear();
@@ -71,7 +77,9 @@ void DVDThread::DoState(PointerWrap& p)
   while (m_result_queue.Pop(result))
     m_result_map.emplace(result.first.id, std::move(result));
 
+  p.RequireLocal(m_result_map.empty());
   p.Do(m_result_map);
+  p.RequireLocal(m_result_map.empty());
   p.Do(m_next_id);
 
   // m_disc isn't savestated (because it points to files on the
@@ -80,7 +88,15 @@ void DVDThread::DoState(PointerWrap& p)
   // cases of having the wrong disc inserted, though.
   // TODO: Check the game ID, disc number, revision?
   bool had_disc = HasDisc();
-  p.Do(had_disc);
+  p.DoSelector(had_disc, had_disc);
+  if (p.Layout() && p.IsWriteMode() && m_disc)
+  {
+    const auto revision = m_disc->GetRevision();
+    const auto number = m_disc->GetDiscNumber();
+    p.RequireLocal(revision && number && m_disc->GetGameID() == "RSBE01");
+    p.Layout()->disc = fmt::format("{}-{}-{}", m_disc->GetGameID(), revision.value_or(0),
+                                   number.value_or(0));
+  }
   if (had_disc != HasDisc())
   {
     if (had_disc)
@@ -103,7 +119,17 @@ void DVDThread::DoState(PointerWrap& p)
 void DVDThread::SetDisc(std::unique_ptr<DiscIO::Volume> disc)
 {
   WaitUntilIdle();
+  m_read_ahead_thread.WaitForCompletion();
   m_disc = std::move(disc);
+  m_read_ahead_ranges.fill({});
+  m_read_ahead_disc.reset();
+  // A disc made from a folder has no one image to read ahead in.
+  if (m_disc && m_disc->GetBlobType() != DiscIO::BlobType::DIRECTORY &&
+      m_disc->GetBlobType() != DiscIO::BlobType::MOD_DESCRIPTOR)
+  {
+    if (auto reader = m_disc->GetBlobReader().CopyReader())
+      m_read_ahead_disc = DiscIO::CreateVolume(std::move(reader));
+  }
 }
 
 bool DVDThread::HasDisc() const
@@ -246,7 +272,11 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
   {
     while (true)
     {
-      m_result_queue.WaitForData();
+      if (m_result_queue.Empty())
+      {
+        const Common::PictureGap::Scope gap(Common::PictureGap::Work::DiscWait);
+        m_result_queue.WaitForData();
+      }
       m_result_queue.Pop(result);
       if (result.first.id == id)
         break;
@@ -298,11 +328,52 @@ void DVDThread::ProcessReadRequest(ReadRequest&& request)
   m_file_logger.Log(*m_disc, request.partition, request.dvd_offset);
 
   std::vector<u8> buffer(request.length);
-  if (!m_disc->Read(request.dvd_offset, request.length, buffer.data(), request.partition))
-    buffer.resize(0);
+  {
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Disc);
+    if (!m_disc->Read(request.dvd_offset, request.length, buffer.data(), request.partition))
+      buffer.resize(0);
+  }
 
   request.realtime_done_us = Common::Timer::NowUs();
 
+  QueueReadAhead(request);
   m_result_queue.Push(ReadResult(std::move(request), std::move(buffer)));
+}
+
+void DVDThread::QueueReadAhead(const ReadRequest& request)
+{
+  constexpr u64 AHEAD = 256 * 1024;
+  if (!m_read_ahead_disc)
+    return;
+  const u64 end = request.dvd_offset + request.length;
+  ReadAheadRange* range = nullptr;
+  for (ReadAheadRange& known : m_read_ahead_ranges)
+  {
+    if (known.end != 0 && known.partition == request.partition &&
+        request.dvd_offset >= known.begin && request.dvd_offset <= known.end + AHEAD / 2)
+    {
+      range = &known;
+    }
+  }
+  // Scattered reads, as in loading, aren't followed by more: wait for a second one nearby.
+  if (!range)
+  {
+    m_read_ahead_ranges[m_read_ahead_next++ % m_read_ahead_ranges.size()] = {request.partition, end,
+                                                                             end};
+    return;
+  }
+  if (range->end >= end + AHEAD / 2)
+    return;
+  const u64 from = std::max(range->end, end);
+  m_read_ahead_thread.Push(ReadAheadRange{range->partition, from, from + AHEAD});
+  range->end = from + AHEAD;
+}
+
+void DVDThread::ProcessReadAhead(ReadAheadRange&& range)
+{
+  m_read_ahead_buffer.resize(range.end - range.begin);
+  // Only the host's file cache keeps the data. A read past the disc's end fails, which is fine.
+  m_read_ahead_disc->Read(range.begin, m_read_ahead_buffer.size(), m_read_ahead_buffer.data(),
+                          range.partition);
 }
 }  // namespace DVD
