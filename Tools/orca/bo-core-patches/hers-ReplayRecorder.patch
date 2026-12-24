@@ -1,0 +1,24 @@
+--- a/core/src/Rollback/ReplayRecorder.cpp
++++ b/core/src/Rollback/ReplayRecorder.cpp
+@@ -688,9 +688,21 @@
+ {
+   return Config::Get(Config::ONLINE_SAVE_REPLAYS);
+ }
++
++// Orca's hers build (Orca, 2026-12-11): a YouGame match is never uploaded to Brawl Online's
++// spectating, so it never shows on her spectate list. Atomic so the rest stays reachable (/WX).
++// the vendored core plays her matchmaker's own matches, so it streams them to her spectate list as her client
++// does (the project, 2026-12-12).
++#if defined(ORCA_BO_SERVERS_HERS) && !defined(ORCA_BO_SERVERS_HERS_FULL)
++static std::atomic_bool s_never_streamed{true};
++#else
++static std::atomic_bool s_never_streamed{false};
++#endif
+ 
+ bool Streamed(const MatchMeta& meta)
+ {
++  if (s_never_streamed)
++    return false;
+   // Only a match mm made can be streamed (its id names it to mm).
+   if (meta.match_id.empty())
+     return false;
