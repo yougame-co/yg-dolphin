@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -18,16 +19,41 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/Host.h"
+#include "Core/Orca/JitWarm.h"
+#include "Core/Orca/PanicDiag.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 using namespace Gen;
+
+namespace
+{
+// Starts at 1, so 0 can stand for "unknown" in a snapshot.
+std::atomic<u64> s_code_generation{1};
+std::atomic<u64> s_blocks_compiled{0};
+}  // namespace
+
+u64 JitBaseBlockCache::BlocksCompiled()
+{
+  return s_blocks_compiled.load(std::memory_order_relaxed);
+}
+
+u64 JitBaseBlockCache::CodeGeneration()
+{
+  return s_code_generation.load(std::memory_order_relaxed);
+}
+
+void JitBaseBlockCache::NoteCodeChanged()
+{
+  s_code_generation.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool JitBlock::OverlapsPhysicalRange(u32 address, u32 length) const
 {
@@ -79,6 +105,9 @@ void JitBaseBlockCache::Clear()
 #if defined(_DEBUG) || defined(DEBUGFAST)
   Core::DisplayMessage("Clearing code cache.", 3000);
 #endif
+  if (Rollback::Diag::g_jit_code_log)
+    Rollback::Diag::JitCodeCleared("blocks");
+  NoteCodeChanged();
   m_jit.js.fifoWriteAddresses.clear();
   m_jit.js.pairedQuantizeAddresses.clear();
   m_jit.js.noSpeculativeConstantsAddresses.clear();
@@ -145,6 +174,7 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
                                       const PPCAnalyst::CodeBlock& code_block,
                                       const PPCAnalyst::CodeBuffer& code_buffer)
 {
+  s_blocks_compiled.fetch_add(1, std::memory_order_relaxed);
   size_t index = FastLookupIndexForAddress(block.effectiveAddress, block.feature_flags);
   if (m_entry_points_ptr)
   {
@@ -158,8 +188,19 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
   block.fast_block_map_index = index;
 
   block.physical_addresses = code_block.m_physical_addresses;
+  // Orca: what RAM held when this block was compiled, so a crash dump can tell stale code apart.
+  block.orca_code_hash =
+      Orca::PanicDiag::CodeHash(Orca::PanicDiag::RamOf(m_jit.m_system), block.physical_addresses);
 
   block.originalSize = code_block.m_num_instructions;
+  if (Rollback::Diag::g_jit_code_log)
+  {
+    std::vector<std::pair<u32, u32>> words;
+    words.reserve(block.originalSize);
+    for (u32 i = 0; i < block.originalSize; ++i)
+      words.emplace_back(code_buffer[i].address, code_buffer[i].inst.hex);
+    Rollback::Diag::JitCodeCompiled(block.effectiveAddress, words);
+  }
   if (m_jit.IsDebuggingEnabled())
   {
     // TODO C++23: Can do this all in one statement with `std::vector::assign_range`.
@@ -202,6 +243,9 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
     Common::JitRegister::Register(block.normalEntry, block.near_end - block.normalEntry,
                                   "JIT_PPC_{:08x}", block.physicalAddress);
   }
+
+  // Orca: a match's first compiles are remembered, to compile them while the next one loads.
+  Orca::JitWarm::OnBlockFinalized(block);
 }
 
 JitBlock* JitBaseBlockCache::GetBlockFromStartAddress(u32 addr, CPUEmuFeatureFlags feature_flags)
@@ -305,6 +349,8 @@ void JitBaseBlockCache::InvalidateICache(u32 initial_address, u32 initial_length
 void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 address, u32 length,
                                                  bool forced)
 {
+  if (Rollback::Diag::g_jit_code_log)
+    Rollback::Diag::JitCodeInvalidated(address, length, forced);
   // Optimization for the case of invalidating a single cache line, which is used by the dcb*
   // instructions. If the valid_block bit for that cacheline is not set, we can safely skip
   // the remaining invalidation logic.
@@ -338,12 +384,15 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
     // being in the right place between instructions).
     if (!forced)
     {
+      std::size_t forgotten = 0;
       for (u32 i = address; i < address + length; i += 4)
       {
-        m_jit.js.fifoWriteAddresses.erase(i);
-        m_jit.js.pairedQuantizeAddresses.erase(i);
-        m_jit.js.noSpeculativeConstantsAddresses.erase(i);
+        forgotten += m_jit.js.fifoWriteAddresses.erase(i);
+        forgotten += m_jit.js.pairedQuantizeAddresses.erase(i);
+        forgotten += m_jit.js.noSpeculativeConstantsAddresses.erase(i);
       }
+      if (forgotten != 0)
+        NoteCodeChanged();
     }
   }
 }
@@ -422,9 +471,45 @@ void JitBaseBlockCache::EraseSingleBlock(const JitBlock& block)
   block_map.erase(block_map_iter);  // The original JitBlock reference is now dangling.
 }
 
+void JitBaseBlockCache::DiscardUnfinalizedBlock(const JitBlock& block)
+{
+  const auto equal_range = block_map.equal_range(block.physicalAddress);
+  const auto block_map_iter = std::ranges::find(equal_range.first, equal_range.second, &block,
+                                                [](const auto& kv) { return &kv.second; });
+  if (block_map_iter != equal_range.second)
+    block_map.erase(block_map_iter);
+}
+
 u32* JitBaseBlockCache::GetBlockBitSet() const
 {
   return valid_block.m_valid_block.get();
+}
+
+bool JitBaseBlockCache::HasCode(u32 physical_address, u32 length) const
+{
+  if (length == 0)
+    return false;
+  const u64 end = u64{physical_address} + length;
+  // Every 32-byte line a live block covers has its valid_block bit set (bits of erased blocks may
+  // linger), so a range whose lines are all clear holds no code.
+  bool marked = false;
+  for (u64 line = physical_address / 32; line < (end + 31) / 32 && !marked; ++line)
+    marked = valid_block.Test(static_cast<u32>(line));
+  if (!marked)
+    return false;
+  // Confirm against the blocks themselves, as ErasePhysicalRange finds them.
+  const auto last = end > 0xFFFFFFFFull ? block_range_map.end() :
+                                          block_range_map.lower_bound(static_cast<u32>(end));
+  for (auto it = block_range_map.lower_bound(physical_address & BLOCK_RANGE_MAP_MASK); it != last;
+       ++it)
+  {
+    for (const JitBlock* block : it->second)
+    {
+      if (block->OverlapsPhysicalRange(physical_address, length))
+        return true;
+    }
+  }
+  return false;
 }
 
 void JitBaseBlockCache::WriteDestroyBlock(const JitBlock& block)
@@ -497,6 +582,7 @@ void JitBaseBlockCache::UnlinkBlock(const JitBlock& block)
 
 void JitBaseBlockCache::DestroyBlock(JitBlock& block)
 {
+  NoteCodeChanged();
   if (m_entry_points_ptr)
   {
     if (m_entry_points_ptr[block.fast_block_map_index] == block.normalEntry)

@@ -36,6 +36,7 @@
 #include "Core/HW/GCMemcard/GCMemcardUtils.h"
 #include "Core/HW/Sram.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/SoloSave.h"
 
 static const char* MC_HDR = "MC_SYSTEM_AREA";
 
@@ -623,10 +624,27 @@ bool GCMemcardDirectory::SetUsedBlocks(int save_index)
   return true;
 }
 
-void GCMemcardDirectory::FlushToFile()
+void GCMemcardDirectory::FlushToFile(void (*report)(const std::string&))
 {
   std::unique_lock l(m_write_mutex);
-  Memcard::DEntry invalid;
+  if (report)
+  {
+    if (std::ranges::none_of(m_saves, &Memcard::GCIFile::m_dirty))
+      return;
+    report("saving");
+  }
+  bool ok = true;
+  const auto until = Orca::Netplay::SoloSave::CardRetryLimit();
+  std::vector<std::string> retire;
+  if (report)
+  {
+    for (const auto& save : m_saves)
+    {
+      if (save.m_dirty && save.m_gci_header.m_gamecode == Memcard::DEntry::UNINITIALIZED_GAMECODE &&
+          !save.m_filename.empty())
+        retire.push_back(save.m_filename);
+    }
+  }
   for (Memcard::GCIFile& save : m_saves)
   {
     if (save.m_dirty)
@@ -636,6 +654,7 @@ void GCMemcardDirectory::FlushToFile()
         save.m_dirty = false;
         if (save.m_save_data.empty())
         {
+          ok = false;
           // The save's header has been changed but the actual save blocks haven't been read/written
           // to
           // skip flushing this file until actual save data is modified
@@ -651,16 +670,47 @@ void GCMemcardDirectory::FlushToFile()
           // Check to see if another file is using the same name
           // This seems unlikely except in the case of file corruption
           // otherwise what user would name another file this way?
-          for (int j = 0; File::Exists(default_save_name) && j < 10; ++j)
+          // Reuse the exact pathname being replaced. A second file with the same
+          // identity could hide a later good save after an interrupted retirement.
+          const auto replacement = std::ranges::find(retire, default_save_name);
+          const bool replacing = replacement != retire.end();
+          if (replacing)
+            retire.erase(replacement);
+          for (int j = 0; !replacing && j < 10 && File::Exists(default_save_name); ++j)
           {
             default_save_name.insert(default_save_name.end() - 4, '0');
           }
-          if (File::Exists(default_save_name))
+          if (!replacing && File::Exists(default_save_name))
           {
+            if (report)
+            {
+              ok = false;
+              continue;
+            }
             PanicAlertFmtT("Failed to find new filename.\n{0}\n will be overwritten",
                            default_save_name);
           }
           save.m_filename = default_save_name;
+        }
+        if (report)
+        {
+          if (save.m_save_data.size() != save.m_gci_header.m_block_count)
+          {
+            ok = false;
+            continue;
+          }
+          const size_t size = save.m_save_data.size() * Memcard::BLOCK_SIZE;
+          std::vector<u8> bytes(Memcard::DENTRY_SIZE + size);
+          std::memcpy(bytes.data(), &save.m_gci_header, Memcard::DENTRY_SIZE);
+          std::memcpy(bytes.data() + Memcard::DENTRY_SIZE, save.m_save_data.data(), size);
+          // Only stage a file in the listing. Keep Dolphin's direct write for
+          // an explicitly configured external card or linked folder.
+          const bool written = Orca::Netplay::InListing(save.m_filename) ?
+                                   Orca::Netplay::SoloSave::WriteCardFile(save.m_filename, bytes, until) :
+                                   Orca::Netplay::SoloSave::Write(save.m_filename, bytes);
+          if (!written)
+            ok = false;
+          continue;
         }
         File::IOFile gci(save.m_filename, "wb");
         if (gci)
@@ -692,6 +742,8 @@ void GCMemcardDirectory::FlushToFile()
       {
         save.m_dirty = false;
         std::string& old_name = save.m_filename;
+        if (report)
+          continue;
         std::string deleted_name = old_name + ".deleted";
         if (File::Exists(deleted_name))
           File::Delete(deleted_name);
@@ -699,6 +751,11 @@ void GCMemcardDirectory::FlushToFile()
         save.m_filename.clear();
         save.m_save_data.clear();
         save.m_used_blocks.clear();
+      }
+      else if (report)
+      {
+        // Created and deleted in this session. No file on disk to retire.
+        save.m_dirty = false;
       }
     }
 
@@ -714,6 +771,16 @@ void GCMemcardDirectory::FlushToFile()
       save.m_save_data.clear();
     }
   }
+  // Games can replace an old entry by creating a second one. An interrupted
+  // or failed replacement must not leave the player with neither file.
+  for (const auto& path : retire)
+  {
+    if (!ok)
+      break;
+    ok = Orca::Netplay::SoloSave::RetireCardFile(path, until);
+  }
+  if (report)
+    report(ok ? "saved" : "save_failed");
 #if _WRITE_MC_HEADER
   u8 mc[BLOCK_SIZE * MC_FST_BLOCKS];
   Read(0, BLOCK_SIZE * MC_FST_BLOCKS, mc);
