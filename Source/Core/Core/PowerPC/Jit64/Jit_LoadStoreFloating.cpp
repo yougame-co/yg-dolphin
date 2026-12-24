@@ -8,6 +8,7 @@
 #include "Common/x64Emitter.h"
 #include "Core/PowerPC/Jit64/RegCache/JitRegCache.h"
 #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
+#include "Core/PowerPC/MMU.h"
 
 using namespace Gen;
 
@@ -88,6 +89,27 @@ void Jit64::lfXXX(UGeckoInstruction inst)
   }
 }
 
+Jit64::GatherPipeStore Jit64::GetGatherPipeStore(int a, int b, bool indexed, s32 offset) const
+{
+  if (!m_fifo_fastpath || !jo.optimizeGatherPipe)
+    return GatherPipeStore::None;
+
+  if ((!a || gpr.IsImm(a)) && (!indexed || gpr.IsImm(b)))
+  {
+    const u32 addr = (a ? gpr.Imm32(a) : 0) + (indexed ? gpr.Imm32(b) : offset);
+    if (addr == GATHER_PIPE_ADDRESS && m_mmu.IsOptimizableGatherPipeWrite(addr))
+      return GatherPipeStore::Direct;
+    return GatherPipeStore::None;
+  }
+
+  // Profiling identifies a store PC, not an invariant effective address.
+  if (js.fifoWriteAddresses.contains(js.compilerPC) &&
+      m_mmu.IsOptimizableGatherPipeWrite(GATHER_PIPE_ADDRESS))
+    return GatherPipeStore::Guarded;
+
+  return GatherPipeStore::None;
+}
+
 void Jit64::stfXXX(UGeckoInstruction inst)
 {
   INSTRUCTION_START
@@ -157,6 +179,7 @@ void Jit64::stfXXX(UGeckoInstruction inst)
     return;
   }
 
+  const auto pipe = GetGatherPipeStore(a, b, indexed, imm);
   s32 offset = 0;
   RCOpArg Ra = update ? gpr.Bind(a, RCMode::ReadWrite) : gpr.Use(a, RCMode::Read);
   RegCache::Realize(Ra);
@@ -184,7 +207,7 @@ void Jit64::stfXXX(UGeckoInstruction inst)
   if (update)
     registersInUse[RSCRATCH2] = true;
 
-  SafeWriteRegToReg(RSCRATCH, RSCRATCH2, accessSize, offset, registersInUse);
+  WriteFloatToMemory(pipe, RSCRATCH2, accessSize, offset, registersInUse);
 
   if (update)
     MOV(32, Ra, R(RSCRATCH2));
@@ -202,6 +225,7 @@ void Jit64::stfiwx(UGeckoInstruction inst)
 
   FlushRegistersBeforeSlowAccess();
 
+  const auto pipe = GetGatherPipeStore(a, b, true, 0);
   RCOpArg Ra = a ? gpr.Use(a, RCMode::Read) : RCOpArg::Imm32(0);
   RCOpArg Rb = gpr.Use(b, RCMode::Read);
   RCOpArg Rs = fpr.Use(s, RCMode::Read);
@@ -213,5 +237,5 @@ void Jit64::stfiwx(UGeckoInstruction inst)
     MOVD_xmm(R(RSCRATCH), Rs.GetSimpleReg());
   else
     MOV(32, R(RSCRATCH), Rs);
-  SafeWriteRegToReg(RSCRATCH, RSCRATCH2, 32, 0, CallerSavedRegistersInUse());
+  WriteFloatToMemory(pipe, RSCRATCH2, 32, 0, CallerSavedRegistersInUse());
 }

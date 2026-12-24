@@ -105,6 +105,7 @@ void WiimoteDevice::DoState(PointerWrap& p)
 {
   p.Do(m_baseband_state);
   p.Do(m_hid_state);
+  const auto local = p.Position();
   p.Do(m_bd);
   p.Do(m_class);
   p.Do(m_features);
@@ -112,7 +113,9 @@ void WiimoteDevice::DoState(PointerWrap& p)
   p.Do(m_lmp_subversion);
   p.Do(m_link_key);
   p.Do(m_name);
+  p.JoinRange(Common::JoinField::Local, local);
   p.Do(m_channels);
+  p.RequireLocal(m_channels.empty());
   p.Do(m_connection_request_counter);
 }
 
