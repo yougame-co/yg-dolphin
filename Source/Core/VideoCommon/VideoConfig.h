@@ -131,9 +131,13 @@ struct BackendInfo
 
   std::vector<std::string> Adapters;  // for D3D
   std::vector<u32> AAModes;
+  // False only while AA capability queries are deferred until device creation.
+  bool bAAModesReady = true;
 
   // TODO: merge AdapterName and Adapters array
   std::string AdapterName;  // for OpenGL
+  // Orca: the adapter's driver version where the backend can read it (D3D, D3D12), else empty.
+  std::string DriverVersion;
 
   u32 MaxTextureSize = 16384;
   bool bUsesLowerLeftOrigin = false;
@@ -406,4 +410,7 @@ extern VideoConfig g_ActiveConfig;
 
 // Called every frame.
 void UpdateActiveConfig();
+// Orca: whether the player (or a game ini) set Hardware/Adapter. When nobody did, a backend may
+// skip a software adapter listed first (D3DCommon::PickAdapter, Vulkan's PickGPU).
+bool IsAdapterSetByPlayer();
 void CheckForConfigChanges();
