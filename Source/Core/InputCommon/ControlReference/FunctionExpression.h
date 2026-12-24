@@ -31,6 +31,11 @@ public:
   using ArgumentValidation = std::variant<ArgumentsAreValid, ExpectedArguments>;
 
   int CountNumControls() const override;
+  void VisitInputs(const InputVisitor& visit) const override
+  {
+    for (const auto& arg : m_args)
+      arg->VisitInputs(visit);
+  }
   void UpdateReferences(ControlEnvironment& env) override;
 
   void SetArguments(std::vector<std::unique_ptr<Expression>>&& args);
