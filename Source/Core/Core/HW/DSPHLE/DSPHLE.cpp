@@ -117,8 +117,10 @@ void DSPHLE::DoState(PointerWrap& p)
   int last_ucode_crc = UCodeInterface::GetCRC(m_last_ucode.get());
   int last_ucode_crc_before_load = last_ucode_crc;
 
-  p.Do(ucode_crc);
-  p.Do(last_ucode_crc);
+  p.DoSelector(ucode_crc, true);
+  p.DoSelector(last_ucode_crc, true);
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // if a different type of ucode was being used when the savestate was created,
   // we have to reconstruct the old type of ucode so that we have a valid thing to call DoState on.

@@ -1,0 +1,11 @@
+@scBoot mash 30 99999 1 40 A
+@muMenuMain:1 mash 30 99999 1 40 A
+@scSelctCharacter 60 63 1 A
+@scSelctCharacter 70 73 2 A
+@scSelctCharacter 90 116 1 SY=255
+@scSelctCharacter 90 116 2 SY=255
+@scSelctCharacter 140 143 1 A
+@scSelctCharacter 150 153 2 A
+@scSelctCharacter 200 203 1 START
+@scSelStage 40 44 1 SY=255
+@scSelStage 60 63 1 A

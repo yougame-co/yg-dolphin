@@ -22,6 +22,7 @@
 #include "Common/HostDisassembler.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/PictureGap.h"
 #include "Common/Swap.h"
 #include "Common/x64ABI.h"
 #include "Core/Core.h"
@@ -33,6 +34,7 @@
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/Host.h"
 #include "Core/MachineContext.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64/JitAsm.h"
@@ -46,6 +48,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -262,6 +265,8 @@ void Jit64::Init()
   EnableBlockLink();
 
   jo.optimizeGatherPipe = true;
+  m_fifo_fastpath = Orca::GetEnv("YG_FIFO_FASTPATH") != "0";
+  m_fifo_burst = Orca::GetEnv("YG_FIFO_BURST") != "0";
   jo.accurateSinglePrecision = true;
   js.fastmemLoadStore = nullptr;
   js.compilerPC = 0;
@@ -321,9 +326,15 @@ void Jit64::FreeRanges()
   // Check if any code blocks have been freed in the block cache and transfer this information to
   // the local rangesets to allow overwriting them with new code.
   for (const auto& [from, to] : blocks.GetRangesToFreeNear())
+  {
+    ForgetBackPatches(from, to);
     m_free_ranges_near.insert(from, to);
+  }
   for (const auto& [from, to] : blocks.GetRangesToFreeFar())
+  {
+    ForgetBackPatches(from, to);
     m_free_ranges_far.insert(from, to);
+  }
   blocks.ClearRangesToFree();
 }
 
@@ -420,9 +431,18 @@ void Jit64::HLEFunction(u32 hook_index)
 {
   gpr.Flush();
   fpr.Flush();
+  // See JitArm64::HLEFunction: settle pending cycles before the rollback frame boundary hook.
+  if (HLE::NeedsExactTime(hook_index))
+  {
+    SUB(32, PPCSTATE(downcount), Imm32(js.downcountAmount));
+    js.downcountAmount = 0;
+  }
   ABI_PushRegistersAndAdjustStack({}, 0);
   ABI_CallFunctionCCP(HLE::ExecuteFromJIT, js.compilerPC, hook_index, &m_system);
   ABI_PopRegistersAndAdjustStack({}, 0);
+  // See JitArm64::HLEFunction: a snapshot load replaces every register.
+  if (HLE::NeedsExactTime(hook_index))
+    m_constant_propagation.Clear();
 }
 
 void Jit64::DoNothing(UGeckoInstruction _inst)
@@ -781,6 +801,8 @@ void Jit64::Trace()
 
 void Jit64::Jit(u32 em_address)
 {
+  const Common::PictureGap::Scope gap(Common::PictureGap::Work::Jit);
+  const Rollback::Diag::PassScope pass(Rollback::Diag::PassWork::Jit);
   Jit(em_address, true);
 }
 
@@ -793,10 +815,14 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
     if (!SConfig::GetInstance().bJITNoBlockCache)
     {
       WARN_LOG_FMT(DYNA_REC, "flushing trampoline code cache, please report if this happens a lot");
+      if (Rollback::Diag::g_jit_code_log)
+        Rollback::Diag::JitCodeNote("trampolines full");
     }
     ClearCache();
   }
-  FreeRanges();
+  // Orca: not from a hook (JitBase::CompileFromHook).
+  if (!m_compiling_from_hook)
+    FreeRanges();
 
   std::size_t block_size = m_code_buffer.size();
 
@@ -846,7 +872,18 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
     u8* far_start = m_far_code.GetWritableCodePtr();
 
     JitBlock* b = blocks.AllocateBlock(em_address);
-    if (DoJit(em_address, b, nextPC))
+    const bool compiled = DoJit(em_address, b, nextPC);
+    if (!compiled && m_compiling_from_hook)
+    {
+      // Orca: never clear the cache under the hook's caller (JitBase::CompileFromHook). Drop the
+      // unfinished block and what its partial code registered; that code is in free space.
+      blocks.DiscardUnfinalizedBlock(*b);
+      ForgetBackPatches(near_start, GetWritableCodeEnd());
+      ForgetBackPatches(far_start, m_far_code.GetWritableCodeEnd());
+      m_hook_compile_dropped = true;
+      return;
+    }
+    if (compiled)
     {
       // Code generation succeeded.
 
@@ -873,12 +910,19 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
       return;
     }
   }
+  else if (m_compiling_from_hook)
+  {
+    m_hook_compile_dropped = true;  // no free code region: as above, never clear here
+    return;
+  }
 
   if (clear_cache_and_retry_on_failure)
   {
     // Code generation failed due to not enough free space in either the near or far code regions.
     // Clear the entire JIT cache and retry.
     WARN_LOG_FMT(DYNA_REC, "flushing code caches, please report if this happens a lot");
+    if (Rollback::Diag::g_jit_code_log)
+      Rollback::Diag::JitCodeNote("code space full");
     ClearCache();
     Jit(em_address, false);
     return;
@@ -1293,6 +1337,21 @@ void Jit64::EraseSingleBlock(const JitBlock& block)
 std::vector<JitBase::MemoryStats> Jit64::GetMemoryStats() const
 {
   return {{"near", m_free_ranges_near.get_stats()}, {"far", m_free_ranges_far.get_stats()}};
+}
+
+bool Jit64::CanCompileFromHook() const
+{
+  // Far more than any block: Common::CodeBlock::IsAlmostFull counts 64 KiB as more than the biggest
+  // block ever.
+  constexpr std::size_t ROOM = 1024 * 1024;
+  const auto largest = [](const Common::RangeSizeSet<u8*>& ranges) -> std::size_t {
+    const auto it = ranges.by_size_begin();
+    return it == ranges.by_size_end() ? 0 : static_cast<std::size_t>(it.to() - it.from());
+  };
+  // Jit() clears the cache when the trampolines are almost full or a stack fault is pending.
+  return !m_cleanup_after_stackfault && !IsDebuggingEnabled() &&
+         !SConfig::GetInstance().bJITNoBlockCache && !trampolines.IsAlmostFull() &&
+         largest(m_free_ranges_near) >= ROOM && largest(m_free_ranges_far) >= ROOM;
 }
 
 std::size_t Jit64::DisassembleNearCode(const JitBlock& block, std::ostream& stream) const
