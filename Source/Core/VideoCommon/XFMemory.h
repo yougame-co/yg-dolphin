@@ -374,6 +374,15 @@ union NumTexGen
   u32 hex;
 };
 
+// Orca: GX has 8 texture coordinate generators, and everything that reads the count keeps 8 of them
+// (the shader UIDs, the software transform). The register's 4 bits allow 15, so a guest's write
+// above 8 is kept as 8.
+constexpr u32 MAX_TEXGENS = 8;
+constexpr u32 ClampNumTexGenWrite(u32 value)
+{
+  return (value & 15) > MAX_TEXGENS ? (value & ~u32{15}) | MAX_TEXGENS : value;
+}
+
 union DualTexInfo
 {
   BitField<0, 1, bool, u32> enabled;
