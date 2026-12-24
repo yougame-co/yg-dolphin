@@ -720,9 +720,7 @@ bool PopulateConfig(GLContext* m_main_gl_context)
   g_Config.VerifyValidity();
   UpdateActiveConfig();
 
-  OSD::AddMessage(fmt::format("Video Info: {}, {}, {}", g_ogl_config.gl_vendor,
-                              g_ogl_config.gl_renderer, g_ogl_config.gl_version),
-                  5000);
+  // Orca: the driver line ("Video Info: ...") is shown only in the log below, never over the game.
 
   if (!g_ogl_config.bSupportsGLBufferStorage && !g_ogl_config.bSupportsGLPinnedMemory)
   {

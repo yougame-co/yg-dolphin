@@ -26,6 +26,7 @@
 #include "Common/Contains.h"
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
+#include "Common/LocaleUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/StringUtil.h"
@@ -45,6 +46,8 @@
 #include "Core/HW/Wiimote.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
@@ -85,11 +88,15 @@ static u32 s_last_state_size = 0;
 // 2. Prevent new tasks from starting.
 static Common::TransferableSharedMutex s_state_saves_in_progress;
 
+static constexpr bool s_use_compression = true;
+
 struct CompressAndDumpStateArgs
 {
   Common::UniqueBuffer<u8> buffer;
   std::string filename;
   std::shared_lock<decltype(s_state_saves_in_progress)> task_lock;
+  // False: the payload is written as is (Orca netplay's join state, compressed once for sending instead).
+  bool compress = s_use_compression;
 };
 
 // Queue for compressing and writing savestates to disk.
@@ -98,6 +105,34 @@ static Common::WorkQueueThreadSP<CompressAndDumpStateArgs> s_compress_and_dump_t
 
 // Don't forget to increase this after doing changes on the savestate system
 constexpr u32 STATE_VERSION = 192;  // Last changed in PR 14646
+
+u32 SavestateVersion()
+{
+  return STATE_VERSION;
+}
+
+// In-memory format only. A disk state can never satisfy this header.
+// Include the stream serializer and ABI even on builds sharing a source release.
+std::string JoinFormat()
+{
+  std::string features;
+#if defined(_WIN64) && defined(_M_X64) && !defined(_M_ARM64EC)
+  features = "win-x64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+  features = "mac-arm64";
+#elif defined(__linux__) && defined(__x86_64__)
+  features = "linux-x64";
+#else
+  return {};
+#endif
+#ifdef USE_RETRO_ACHIEVEMENTS
+  return {};
+#endif
+#ifdef HAS_LIBMGBA
+  features += "-mgba";
+#endif
+  return fmt::format("pplus2/{}/wii-stream-hle/{}/{}/", STATE_VERSION, features, sizeof(size_t));
+}
 
 // Increase this if the StateExtendedHeader definition changes
 constexpr u32 EXTENDED_HEADER_VERSION = 1;  // Last changed in PR 12217
@@ -122,8 +157,6 @@ static const std::map<u32, std::pair<std::string, std::string>> s_old_versions =
     {35, {"4.0-3409", "4.0-3603"}}, {36, {"4.0-3610", "4.0-4480"}}, {37, {"4.0-4484", "4.0-4943"}},
     {38, {"4.0-4963", "4.0-5267"}}, {39, {"4.0-5279", "4.0-5525"}}, {40, {"4.0-5531", "4.0-5809"}},
     {41, {"4.0-5811", "4.0-5923"}}, {42, {"4.0-5925", "4.0-5946"}}};
-
-static constexpr bool s_use_compression = true;
 
 // Acquired for tasks that will write state save data to the filesystem.
 // This allows for later waiting on completion of said tasks when necessary.
@@ -172,43 +205,65 @@ static void DoState(Core::System& system, PointerWrap& p)
   // state load, and the frame number must be up-to-date.
   system.GetMovie().DoState(p);
   p.DoMarker("Movie");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // Begin with video backend, so that it gets a chance to clear its caches and writeback modified
   // things to RAM
   g_video_backend->DoState(p);
   p.DoMarker("video_backend");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // CoreTiming needs to be restored before restoring Hardware because
   // the controller code might need to schedule an event if the controller has changed.
   system.GetCoreTiming().DoState(p);
   p.DoMarker("CoreTiming");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   // HW needs to be restored before PowerPC because the data cache might need to be flushed.
   HW::DoState(system, p);
   p.DoMarker("HW");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   system.GetPowerPC().DoState(p);
   p.DoMarker("PowerPC");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   if (system.IsWii())
     Wiimote::DoState(p);
   p.DoMarker("Wiimote");
+  if (p.Network() && !p.IsReadMode())
+    return;
   Gecko::DoState(p);
   p.DoMarker("Gecko");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().DoState(p);
 #endif  // USE_RETRO_ACHIEVEMENTS
 }
 
-static bool CheckIfStateLoadIsAllowed(Core::System& system)
+static bool CheckIfStateLoadIsAllowed(Core::System& system, bool at_boot = false)
 {
   if (!Core::IsRunningOrStarting(system))
     return false;
 
-  if (NetPlay::IsNetPlayRunning())
+  // Orca netplay's mid-game join boots every player from the host's state (NetPlayClient::StartGame): only that
+  // boot may load one under NetPlay. Any other NetPlay keeps upstream's refusal.
+  if (NetPlay::IsNetPlayRunning() && !(at_boot && Orca::Netplay::Active()))
   {
     OSD::AddMessage("Loading savestates is disabled in Netplay to prevent desyncs");
+    return false;
+  }
+
+  if (Orca::SessionActive())
+  {
+    OSD::AddMessage("Loading savestates is disabled in an online match");
     return false;
   }
 
@@ -221,23 +276,40 @@ static bool CheckIfStateLoadIsAllowed(Core::System& system)
   return true;
 }
 
-static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer)
+static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer, bool exact = false,
+                           Common::JoinLayout* layout = nullptr)
 {
   u8* ptr = buffer.data();
   PointerWrap p(&ptr, buffer.size(), PointerWrap::Mode::Read);
+  if (layout)
+    p.NetworkRead(layout);
   DoState(system, p);
-  return p.IsReadMode();
+  return p.IsReadMode() && (!exact || p.Complete());
 }
 
 // Returns the required size, or 0 on failure.
-static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& buffer)
+static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                Common::JoinLayout* layout = nullptr)
 {
   // Attempt to save to our provided buffer as-is.
   // If buffer isn't large enough, PointerWrap transitions to MeasureMode,
   //  and then we have our measurement for a second attempt.
   u8* ptr = buffer.data();
   PointerWrap pointer_wrap(&ptr, buffer.size(), PointerWrap::Mode::Write);
+  if (layout)
+  {
+    *layout = {};
+    pointer_wrap.TrackJoin(layout);
+  }
   DoState(system, pointer_wrap);
+  if (layout && pointer_wrap.IsWriteMode())
+  {
+    const auto& game = SConfig::GetInstance().GetGameID();
+    if (game.empty() || game.size() > 12 || layout->disc.empty() || !system.IsWii() ||
+        !Orca::SessionActive())
+      layout->safe = false;
+    layout->disc = fmt::format("{}/{}", game, layout->disc);
+  }
   const auto measured_size = pointer_wrap.GetOffsetFromPreviousPosition(buffer.data());
 
   if (pointer_wrap.IsWriteMode())
@@ -251,11 +323,23 @@ static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>& 
     DEBUG_LOG_FMT(CORE, "SaveToBuffer: Growing buffer from size {} to measured size {}",
                   buffer.size(), measured_size);
     buffer.reset(measured_size);
-    return SaveToBuffer(system, buffer);
+    return SaveToBuffer(system, buffer, layout);
   }
 
   // Buffer was large enough but we still failed for some other reason.
   return 0;
+}
+
+std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                    Common::JoinLayout* layout)
+{
+  return SaveToBuffer(system, buffer, layout);
+}
+
+bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer,
+                               Common::JoinLayout* layout)
+{
+  return LoadFromBuffer(system, buffer, true, layout);
 }
 
 namespace
@@ -300,7 +384,7 @@ static std::string SystemTimeAsDoubleToString(double time)
     return "";
 
   // fmt is locale agnostic by default, so explicitly use current locale.
-  return fmt::format(std::locale{""}, "{:%x %X}", *local_time);
+  return fmt::format(Common::GetEnvironmentLocale(), "{:%x %X}", *local_time);
 }
 
 static std::string MakeStateFilename(u32 number)
@@ -355,19 +439,20 @@ static void CompressBufferToFile(std::span<const u8> raw_buffer, File::IOFile& f
   }
 }
 
-static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size)
+static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size,
+                                 bool compress)
 {
   StateExtendedBaseHeader& base_header = extended_header.base_header;
   base_header.header_version = EXTENDED_HEADER_VERSION;
   base_header.compression_type =
-      s_use_compression ? CompressionType::LZ4 : CompressionType::Uncompressed;
+      compress ? CompressionType::LZ4 : CompressionType::Uncompressed;
   base_header.payload_offset = COMPRESSED_DATA_OFFSET;
   base_header.uncompressed_size = uncompressed_size;
 
   // If more fields are added to StateExtendedHeader, set them here.
 }
 
-static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
+static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f, bool compress)
 {
   StateHeader header{};
   SConfig::GetInstance().GetGameID().copy(header.legacy_header.game_id,
@@ -379,7 +464,7 @@ static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
   header.version_header.version_string_length = static_cast<u32>(header.version_string.length());
 
   StateExtendedHeader extended_header{};
-  CreateExtendedHeader(extended_header, uncompressed_size);
+  CreateExtendedHeader(extended_header, uncompressed_size, compress);
 
   f.WriteArray(&header.legacy_header, 1);
   f.WriteArray(&header.version_header, 1);
@@ -413,9 +498,9 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
     return;
   }
 
-  WriteHeadersToFile(buffer.size(), f);
+  WriteHeadersToFile(buffer.size(), f, save_args.compress);
 
-  if (s_use_compression)
+  if (save_args.compress)
     CompressBufferToFile(buffer, f);
   else
     f.WriteBytes(buffer.data(), buffer.size());
@@ -470,7 +555,7 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
   }
 }
 
-static void SaveAsFromCore(Core::System& system, std::string filename)
+static void SaveAsFromCore(Core::System& system, std::string filename, bool compress = s_use_compression)
 {
   // Try with a buffer a bit larger than the previous state.
   // This will often avoid the "Measure" step.
@@ -486,6 +571,7 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
         .buffer = std::move(buffer),
         .filename = std::move(filename),
         .task_lock = GetStateSaveTaskLock(),
+        .compress = compress,
     };
     Core::DisplayMessage("Saving State...", 1000);
     s_compress_and_dump_thread.EmplaceItem(std::move(dump_args));
@@ -496,12 +582,12 @@ static void SaveAsFromCore(Core::System& system, std::string filename)
   }
 }
 
-void SaveAs(Core::System& system, std::string filename)
+void SaveAs(Core::System& system, std::string filename, bool compress)
 {
-  Core::RunOnCPUThread(
-      system, [&system, filename = std::move(filename), lock = GetStateSaveTaskLock()]() mutable {
-        SaveAsFromCore(system, std::move(filename));
-      });
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename), compress,
+                                lock = GetStateSaveTaskLock()]() mutable {
+    SaveAsFromCore(system, std::move(filename), compress);
+  });
 }
 
 static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
@@ -809,6 +895,10 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
 
 static void LoadAsFromCore(Core::System& system, std::string filename)
 {
+  // Every path that loads a savestate file ends here (undo and "load last" too). A rollback
+  // session's own snapshots load through LoadFromBufferForRollback instead.
+  if (Orca::SessionActive())
+    return;
   // Ensure all data has reached the filesystem before trying to use it.
   s_compress_and_dump_thread.WaitForCompletion();
 
@@ -877,6 +967,22 @@ void LoadAs(Core::System& system, std::string filename)
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
     LoadAsFromCore(system, std::move(filename));
   });
+}
+
+void LoadAsAtBoot(Core::System& system, std::string filename)
+{
+  if (!CheckIfStateLoadIsAllowed(system, true))
+    return;
+
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
+    LoadAsFromCore(system, std::move(filename));
+  });
+}
+
+bool SavesDone()
+{
+  std::unique_lock lk{s_state_saves_in_progress, std::try_to_lock};
+  return lk.owns_lock();
 }
 
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)

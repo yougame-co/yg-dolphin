@@ -1,0 +1,128 @@
+# gp-v29 resolved at f1159 (ff.omr, P+ 3.2.1b): run <addr> <len> <label>; exclude <addr> <len>
+run 800030c8 8 OS module list head and tail (OSLink / OSUnlink of a fighter module)
+run 80494e00 3c0 scene/model render records (lbl_80494E00, lbl_80494EE8): pointers into fighter resource and instance heaps
+run 804953b0 20 gfSlowManager: s_gfSlowManager requests (.bss)
+run 804977b4 c g_mtPrngLogManager
+run 8049dedc c camera subject list head (cmSubjectList: count, first, last)
+run 8049e020 40 dolw-g1
+run 8049e570 30 ground collision object lists (grCollision: lbl_8049E570, g_grCollisionList, lbl_8049E588, lbl_8049E594)
+run 8049edd8 5068 nw4r::ef EffectSystem (lbl_8049EDD8): effect/emitter/particle lists and pools
+run 804a3e60 30 dolw-g1
+run 804a4580 40 dolw-g1
+run 804a4680 20 dolw-g1
+run 804a56c0 20 dolw-g1
+run 804a5700 20 dolw-g1
+run 804a5740 20 dolw-g1
+run 804a7f40 40 dolw-g1
+run 804a9a80 b20 dolw-g1
+run 804aa640 40 dolw-g1
+run 804aa6e0 40 dolw-g1
+run 804aa740 2e0 dolw-g1
+run 804adb20 140 dolw-g1
+run 804adc80 100 dolw-g1
+run 804afa80 20 dolw-g1
+run 80584080 20 P+ hold-to-pause: START hold timers (+8 * controller) and the pause-off word (+4)
+run 80588000 4c0 P+ All-Star Versus rosters (+0xA0 * port), 0x805882F4, their CSS twin (0x80588300 + 0x70 * port)
+run 8059c480 40 .sdata main-thread globals (gameProc)
+run 8059c690 8 gfSlowManager: s_maxSlowRate (.sdata)
+run 8059e900 40 .sdata main-thread globals
+run 8059ff58 4 libc rand next
+run 805a0000 40 .sbss main-thread globals
+run 805a0080 8 gfSlowManager: s_needsUpdate (.sbss)
+run 805a00b8 8 g_mtRand
+run 805a0100 80 .sbss main-thread globals
+run 805a0280 80 .sbss main-thread globals
+run 805a0340 40 .sbss main-thread globals
+run 805a03c0 40 .sbss main-thread globals
+run 805a0420 8 g_mtRandOther
+run 805a7400 2000 P+ scratch at the bottom of the boot stack (pad struct 0x805A9338)
+run 805b4e80 2e0 main thread stack above the game loop (outer frames)
+run 805b6200 200 AreaManager gfTask and the pad manager object owning WiiPad's lists (System FW)
+run 805b69e0 280 camera quake controller (System FW, *0x805A0280): quake flag +0x270, amplitude +0x268
+run 805b6d20 740 gfCameraManager (System FW): cameras the game logic reads
+run 805b7480 1e0 controller configuration and per-port stick state (System FW, *0x805A00C8)
+run 805b8a00 140 gfTaskScheduler (list heads, pending list)
+run 805baf04 700 gfPadSystem debug/game/menu/merged pads (input history, main thread)
+run 805bb608 238 gfPadSystem updateSystem bookkeeping (main thread)
+run 805bb860 20 gfArchiveManager (System FW, *0x8059FFA0): loaded archive list
+run 805bbfc0 4c8 controller config/ipSwitch pad struct (0x805BC060, main thread)
+run 805bf860 5760 file IO manager: request queues and request pool (System FW)
+run 805ca1c0 a0 file IO manager (gfFileIOManager, System FW)
+run 80611f60 61500 System
+run 8067b770 c rel16.data
+run 8067b780 298 rel16.data
+run 8067ba20 5060 rel16.data
+run 80680aa0 ac rel16.bss
+run 80680dbc 8 rel17.data
+run 80680de0 1920 rel17.data
+run 80682720 4 rel17.bss
+run 806a07f0 8e4 rel10.data
+run 806a10e0 2700 rel10.data
+run 806a3960 14 rel10.bss
+run 806ad1f8 370 rel18.data
+run 806ad580 3220 rel18.data
+run 806b07e0 4 rel18.bss
+run 806b9010 2a0 rel11.data
+run 806b92c0 20a0 rel11.data
+run 806bb380 14 rel11.bss
+run 806f8adc 30 rel1.data
+run 806f8b10 249c rel1.data
+run 806fafc0 b500 rel1.data
+run 80708c40 1c08 rel1.bss
+run 807824d4 4 P+ code-embedded variable in sora_melee .text
+run 80ad6854 528 rel27.data
+run 80ad6d80 8108 rel27.data
+run 80adeea0 a5680 rel27.data
+run 80b84dc0 8ce8 rel27.bss
+run 80b8db60 9ed00 Effect
+run 80da3a60 232800 CommonResource
+run 81049e60 a7c00 Tmp
+run 81161820 14 rel45.data
+run 81161838 648 rel45.data
+run 811624a0 14 rel45.bss
+run 811aa160 604700 OverlayFighter3
+run 817c6c38 c rel8195.data
+run 817c6c48 148 rel8195.data
+run 817c6dc0 4 rel8195.bss
+run 817c74c0 c rel8192.data
+run 817c74d0 98 rel8192.data
+run 817c7580 4f4 rel8192.bss
+run 817c8f3c 18 rel202.data
+run 817c8f58 18c rel202.data
+run 817c9220 2c rel202.bss
+run 817ca2d4 1a4 rel224.data
+run 817ca4c0 3c rel224.bss
+run 90167400 32400 GameGlobal
+run 9033d840 1224 nw4r group address table
+run 904336c0 f4c0 sound heap 10
+run 90442c40 f4c0 sound heap 9
+run 904521c0 f4c0 sound heap 8
+run 90461740 665e0 sound heap 7
+run 904c7de0 f4780 sound heap 6
+run 905bc600 f4780 sound heap 5
+run 906b0e20 f4780 sound heap 4
+run 907a5640 f4780 sound heap 3
+run 90899e60 151c40 sound heap 2
+run 909ebb60 1332a0 sound heap 1
+run 90b1eec0 2c6900 sound heap 0
+run 90de5880 258 sndHeapSys groups
+run 90de5af4 10 sndHeapSys frame heap
+run 90de5b20 10 sndHeapSys frame heap
+run 90de5b4c 10 sndHeapSys frame heap
+run 90de5b78 10 sndHeapSys frame heap
+run 90de5ba4 10 sndHeapSys frame heap
+run 90de5bd0 10 sndHeapSys frame heap
+run 90de5bfc 10 sndHeapSys frame heap
+run 90de5c28 10 sndHeapSys frame heap
+run 90de5c54 10 sndHeapSys frame heap
+run 90de5c80 10 sndHeapSys frame heap
+run 90de5cac 10 sndHeapSys frame heap
+run 90de5cd8 ac sndHeapSys frame heap
+run 90e61400 16100 WiiPad
+run 90fbad00 36f000 GlobalMode
+run 914c9f00 20fba00 FighterEffect
+run 935f0000 2000 P+ per-port records above the heaps (input buffers, counters; stride 0x880, 4 ports)
+exclude 80611f40 20
+exclude 805b7660 20
+exclude 804a3e90 578
+exclude 805b5034 20
