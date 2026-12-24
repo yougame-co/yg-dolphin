@@ -16,7 +16,8 @@ class QuantizedMemoryRoutines : public EmuCodeBlock
 public:
   explicit QuantizedMemoryRoutines(Jit64& jit) : EmuCodeBlock(jit) {}
   void GenQuantizedLoad(bool single, EQuantizeType type, int quantize);
-  void GenQuantizedStore(bool single, EQuantizeType type, int quantize);
+  void GenQuantizedStore(bool single, EQuantizeType type, int quantize,
+                         GatherPipeStore pipe = GatherPipeStore::None);
 
 private:
   void GenQuantizedLoadFloat(bool single, bool isInline);
