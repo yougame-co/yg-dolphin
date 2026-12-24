@@ -5,9 +5,11 @@
 
 #include <cstdio>
 #include <string>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <io.h>
+#include <share.h>
 
 #include "Common/CommonFuncs.h"
 #include "Common/StringUtil.h"
@@ -77,6 +79,11 @@ bool IOFile::Open(const std::string& filename, const char openmode[],
     m_file = _tfsopen(UTF8ToTStr(filename).c_str(), UTF8ToTStr(openmode).c_str(), SH_DENYWR);
     m_good = m_file != nullptr;
   }
+  else if (sh == SharedAccess::ReadWrite)
+  {
+    m_file = _tfsopen(UTF8ToTStr(filename).c_str(), UTF8ToTStr(openmode).c_str(), SH_DENYNO);
+    m_good = m_file != nullptr;
+  }
 #else
 #ifdef ANDROID
   if (IsPathAndroidContent(filename))
@@ -113,6 +120,23 @@ u64 IOFile::GetSize() const
     return File::GetSize(m_file);
   else
     return 0;
+}
+
+std::optional<u64> IOFile::GetSizeOnDisk() const
+{
+  if (!IsOpen())
+    return std::nullopt;
+
+  struct stat info;
+  if (fstat(fileno(m_file), &info) != 0 || info.st_size < 0)
+    return std::nullopt;
+#ifdef _WIN32
+  if ((info.st_mode & _S_IFMT) != _S_IFREG)
+#else
+  if (!S_ISREG(info.st_mode))
+#endif
+    return std::nullopt;
+  return static_cast<u64>(info.st_size);
 }
 
 bool IOFile::Seek(s64 offset, SeekOrigin origin)
