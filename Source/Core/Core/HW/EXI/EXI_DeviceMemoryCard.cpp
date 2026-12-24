@@ -96,6 +96,16 @@ void CEXIMemoryCard::Init(CoreTiming::CoreTimingManager& core_timing)
   }
 }
 
+void CEXIMemoryCard::FlushHostCard(Core::System& system, void (*report)(const std::string&))
+{
+  auto* device = system.GetExpansionInterface().GetDevice(Slot::A);
+  if (!device || device->m_device_type != EXIDeviceType::MemoryCardFolder)
+    return;
+  // EXIDevice_Create constructs this exact pair for MemoryCardFolder.
+  auto* card = static_cast<CEXIMemoryCard*>(device);
+  static_cast<GCMemcardDirectory*>(card->m_memory_card.get())->FlushToFile(report);
+}
+
 void CEXIMemoryCard::Shutdown()
 {
   s_et_cmd_done.fill(nullptr);

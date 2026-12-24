@@ -9,6 +9,11 @@ add_library(inputcommon
   InputConfig.h
   InputProfile.cpp
   InputProfile.h
+  LocalInput.h
+  MenuClick.cpp
+  MenuClick.h
+  Shortcuts.cpp
+  Shortcuts.h
   ControllerEmu/ControllerEmu.cpp
   ControllerEmu/ControllerEmu.h
   ControllerEmu/StickGate.cpp

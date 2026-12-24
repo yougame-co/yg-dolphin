@@ -1,0 +1,52 @@
+--- a/core/src/Online/Ranked.cpp
++++ b/core/src/Online/Ranked.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
+@@ -82,6 +83,14 @@
+   Clock::time_point not_before{};
+ };
+ 
++// Orca's hers build (Orca, 2026-12-11): its matches are YouGame's, never Brawl Online's, so none
++// is reported to Brawl Online's accounts API (no ladder, no match history, no result to ask for).
++// An atomic, not a constant: the code after the check stays reachable for /W4 /WX.
++#ifdef ORCA_BO_SERVERS_HERS
++std::atomic_bool s_off_the_record{true};
++#else
++std::atomic_bool s_off_the_record{false};
++#endif
+ std::mutex s_mutex;  // guards everything below
+ std::condition_variable s_cv;
+ std::deque<Job> s_jobs;
+@@ -191,6 +200,12 @@
+ 
+ Outcome Post(const std::string& what, const std::string& path, picojson::object body)
+ {
++  if (s_off_the_record)
++  {
++    NOTICE_LOG_FMT(NETPLAY, "Ranked: {} not sent: a YouGame match is never reported to Brawl Online",
++                   what);
++    return Outcome::Done;
++  }
+   if (!AddCredentials(&body))
+   {
+     WARN_LOG_FMT(NETPLAY, "Ranked: {}: not logged in", what);
+@@ -228,6 +243,13 @@
+ // The set's result for this player: Retry while the server has not decided it.
+ Outcome FetchResult(const std::string& match_id)
+ {
++  if (s_off_the_record)
++  {
++    std::lock_guard lk(s_mutex);
++    s_result_pending = false;
++    NOTICE_LOG_FMT(NETPLAY, "Ranked: no result asked for {}: a YouGame match", match_id);
++    return Outcome::Done;
++  }
+   const std::string uid = Client::GetUser().GetUserInfo().uid;
+   if (uid.empty())
+     return Outcome::Fail;

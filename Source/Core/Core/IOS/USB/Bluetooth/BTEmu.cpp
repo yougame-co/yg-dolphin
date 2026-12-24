@@ -82,7 +82,7 @@ BluetoothEmuDevice::~BluetoothEmuDevice() = default;
 void BluetoothEmuDevice::DoState(PointerWrap& p)
 {
   bool passthrough_bluetooth = false;
-  p.Do(passthrough_bluetooth);
+  p.DoSelector(passthrough_bluetooth, true);
   if (passthrough_bluetooth && p.IsReadMode())
   {
     Core::DisplayMessage("State needs Bluetooth passthrough to be enabled. Aborting load.", 4000);
@@ -91,14 +91,20 @@ void BluetoothEmuDevice::DoState(PointerWrap& p)
   }
 
   Device::DoState(p);
+  const auto address = p.Position();
   p.Do(m_controller_bd);
+  p.JoinRange(Common::JoinField::Local, address);
   DoStateForMessage(GetEmulationKernel(), p, m_hci_endpoint);
   DoStateForMessage(GetEmulationKernel(), p, m_acl_endpoint);
   p.Do(m_last_ticks);
   p.DoArray(m_packet_count);
   p.Do(m_scan_enable);
+  // HCI events and ACL payloads can include identities. A session with
+  // outstanding Bluetooth data is ineligible even with no remote attached.
+  p.RequireLocal(m_event_queue.empty() && m_acl_pool.IsEmpty());
   p.Do(m_event_queue);
   m_acl_pool.DoState(p);
+  p.RequireLocal(m_event_queue.empty() && m_acl_pool.IsEmpty());
 
   for (unsigned int i = 0; i < MAX_BBMOTES; i++)
     m_wiimotes[i]->DoState(p);
