@@ -5,6 +5,7 @@
 
 #include <algorithm>
 
+#include <enet_inprocess.h>
 #include <fmt/format.h>
 #include <lzo/lzo1x.h>
 
@@ -13,9 +14,17 @@
 #include "Common/IOFile.h"
 #include "Common/MsgHandler.h"
 #include "Common/SFMLHelper.h"
+#include "Core/Config/NetplaySettings.h"
 
 namespace NetPlay
 {
+bool ShouldUseQoS(ENetSocket socket)
+{
+  // Stopping for a mid-game join clears the current config layer. Virtual ports
+  // must never reach the system's QoS calls, even when QoS defaults back to on.
+  return !ENetInProcess::IsSocket(socket) && Config::Get(Config::NETPLAY_ENABLE_QOS);
+}
+
 constexpr u32 LZO_IN_LEN = 1024 * 64;
 constexpr u32 LZO_OUT_LEN = LZO_IN_LEN + (LZO_IN_LEN / 16) + 64 + 3;
 
