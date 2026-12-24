@@ -185,7 +185,7 @@ public:
     Version = 6
   };
 
-  IOSC(ConsoleType console_type = ConsoleType::Retail);
+  IOSC(ConsoleType console_type = ConsoleType::Retail, bool load_console_keys = true);
   ~IOSC();
 
   // Create an object for use with the other functions that operate on objects.
@@ -265,6 +265,7 @@ private:
   ReturnCode DecryptEncrypt(Common::AES::Mode mode, Handle key_handle, u8* iv, const u8* input,
                             size_t size, u8* output, u32 pid) const;
 
+  bool m_synthetic = false;
   ConsoleType m_console_type{ConsoleType::Retail};
   KeyEntries m_key_entries;
   KeyEntry m_root_key_entry;
