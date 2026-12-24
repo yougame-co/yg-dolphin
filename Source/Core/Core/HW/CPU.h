@@ -66,6 +66,10 @@ public:
   // Enable or Disable Stepping.
   void SetStepping(bool stepping);
 
+  // CPU thread, inside a blocking game hook. Acknowledge a pause without unwinding the hook.
+  // Returns false on power down.
+  bool WaitForResume();
+
   // Breakpoint activation for system threads. Similar to SetStepping(true).
   // NOTE: Unlike SetStepping, this does NOT synchronize with the CPU Thread
   //   which enables it to avoid deadlocks but also makes it less safe so it

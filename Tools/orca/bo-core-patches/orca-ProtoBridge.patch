@@ -1,0 +1,55 @@
+--- a/core/src/Online/GameBridge.cpp
++++ b/core/src/Online/GameBridge.cpp
+@@ -50,6 +50,7 @@
+ #include "Core/PowerPC/MMU.h"
+ #include "BrawlOnline/Rollback/GameplayRollback.h"
+ #include "BrawlOnline/Rollback/GameplaySession.h"
++#include "Core/Orca/BrawlOnline/ProtoBackend.h"
+ #include "Core/Rollback/ClipRecorder.h"
+ #include "Core/Rollback/MachineSession.h"
+ #include "BrawlOnline/Rollback/PeerData.h"
+@@ -1082,7 +1083,7 @@
+   int previewed = 0;
+   if (v.active)
+   {
+-    const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++    const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+     std::vector<std::pair<int, Gprb::Session::LockIn>> players;
+     for (int port = 0; port < Gprb::Session::MAX_LOBBY_PLAYERS; ++port)
+     {
+@@ -1610,7 +1611,7 @@
+       {
+         NOTICE_LOG_FMT(NETPLAY, "GameBridge: the opponent stopped answering the game setup; "
+                                 "cleaning up");
+-        Ranked::OnPeerGone(Gprb::Session::GetLobby().early);
++        Ranked::OnPeerGone(Orca::BoProto::Backend::GetLobby().early);
+         Client::Cleanup();
+       }
+       break;
+@@ -2545,7 +2546,7 @@
+     // the CSS) is the pair room's one match, the session's game 1.
+     if (Client::PairRoomSession() && l.ready)
+       l.game = 1;
+-    Gprb::Session::SetLocalLock(l);
++    Orca::BoProto::Backend::SetLocalLock(l);
+     if (lock_seq != s_lock_seq)
+     {
+       s_lock_seq = lock_seq;
+@@ -2581,7 +2582,7 @@
+     }
+   }
+
+-  const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++  const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+   std::vector<std::string> names(SESSION_PLAYERS), codes(SESSION_PLAYERS);
+   std::string peer_name;
+   s_port_names = {};
+@@ -2763,7 +2764,7 @@
+       own.y = std::clamp<s16>(static_cast<s16>(local[L_OWN_CURSOR + CUR_Y] << 8 | local[L_OWN_CURSOR + CUR_Y + 1]),
+                               -Gprb::Session::SSS_CURSOR_RANGE, Gprb::Session::SSS_CURSOR_RANGE);
+     }
+-    Gprb::Session::SetLocalSssCursor(own);
++    Orca::BoProto::Backend::SetLocalSssCursor(own);
+     for (int i = 0; i < SESSION_PLAYERS; ++i)
+     {
+       const auto& c = lobby.sss_cursors[i];
