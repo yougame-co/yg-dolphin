@@ -50,7 +50,8 @@ void DIDevice::DoState(PointerWrap& p)
   Device::DoState(p);
   p.Do(m_commands_to_execute);
   p.Do(m_executing_command);
-  p.Do(m_current_partition);
+  p.RequireLocal(m_commands_to_execute.empty() && !m_executing_command);
+  p.DoSelector(m_current_partition, true);
   p.Do(m_has_initialized);
   p.Do(m_last_length);
 }
