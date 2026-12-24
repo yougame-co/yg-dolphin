@@ -245,7 +245,9 @@ void LoadXFReg(u16 base_address, u8 transfer_size, const u8* data)
   {
     for (u32 address = base_address; address < end_address; address++)
     {
-      const u32 value = Common::swap32(data);
+      u32 value = Common::swap32(data);
+      if (address == XFMEM_SETNUMTEXGENS)
+        value = ClampNumTexGenWrite(value);
 
       XFRegWritten(system, xf_state_manager, address, value);
       ((u32*)&xfmem)[address] = value;

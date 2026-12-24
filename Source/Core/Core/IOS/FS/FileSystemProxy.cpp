@@ -4,6 +4,7 @@
 #include "Core/IOS/FS/FileSystemProxy.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <expected>
 #include <string_view>
@@ -109,7 +110,35 @@ void FSDevice::DoState(PointerWrap& p)
   p.Do(m_core.m_cache_chain_index);
   p.Do(m_core.m_cache_fd);
   p.Do(m_core.m_next_fd);
-  p.Do(m_core.m_fd_map);
+  const auto handles = p.Position();
+  if (p.Layout() && p.IsWriteMode())
+  {
+    // The local rollback ABI stores Handle as a raw struct. Its padding
+    // varies between boots and can contain process bytes. Keep the exact
+    // layout for local loads but emit only named fields into zeroed storage.
+    u32 count = static_cast<u32>(m_core.m_fd_map.size());
+    p.Do(count);
+    for (const auto& [fd, handle] : m_core.m_fd_map)
+    {
+      u64 descriptor = fd;
+      p.Do(descriptor);
+      std::array<u8, sizeof(Handle)> bytes{};
+      const auto field = [&](size_t offset, const auto& value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+      };
+      field(offsetof(Handle, gid), handle.gid);
+      field(offsetof(Handle, uid), handle.uid);
+      field(offsetof(Handle, fs_fd), handle.fs_fd);
+      field(offsetof(Handle, name), handle.name);
+      field(offsetof(Handle, superblock_flush_needed), handle.superblock_flush_needed);
+      p.Do(bytes);
+    }
+  }
+  else
+  {
+    p.Do(m_core.m_fd_map);
+  }
+  p.JoinRange(Common::JoinField::Handles, handles);
 }
 
 template <typename... Args>

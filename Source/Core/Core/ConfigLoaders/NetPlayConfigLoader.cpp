@@ -22,6 +22,8 @@
 #include "Core/HW/SI/SI_Device.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/Profile.h"
 
 #include "InputCommon/GCAdapter.h"
 
@@ -132,6 +134,10 @@ public:
       layer->Set(Config::GFX_MSAA, 1);
       layer->Set(Config::GFX_SSAA, false);
     }
+
+    // The host also boots from this layer. Keep its negotiated FMA and AccurateFmadds.
+    if (Orca::Netplay::Active())
+      Orca::ApplyCrossPlaySettings(layer, m_settings.cpu_thread);
 
     u8 local_pad = 0;
     for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)

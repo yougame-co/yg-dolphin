@@ -1,0 +1,16 @@
+Open Match Contract library (libomc)
+
+The library (include/, src/ except src/gpl/, tools/, examples/, tests/) is MIT OR Apache-2.0:
+see LICENSE-MIT and LICENSE-APACHE.
+
+src/gpl/brawl_pplus0_ram.c builds the separate omc-bpp0-ram library and is GPL-2.0-or-later. Its
+Brawl P+ guest-memory readers (the Code Menu reader, the setup and start-value readers and writer,
+the L1 fighter reader) are ported from Brawl Online's core (brawlonline.net), which is
+GPL-2.0-or-later. Link omc-bpp0-ram only into a GPL-compatible program, such as a Dolphin fork.
+Build with -DOMC_GPL=OFF to leave it out.
+
+kits/dolphin/profiles/ holds the Dolphin kit's game profile modules; those that port GPL code say
+so in their headers and are GPL-2.0-or-later.
+
+Super Smash Bros. Brawl is Nintendo's. Project+ is made by the Project+ Development Team.
+No game data is included.
