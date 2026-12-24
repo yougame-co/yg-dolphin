@@ -24,6 +24,9 @@
 #include "Core/HW/VideoInterface.h"
 #include "Core/HW/WII_IPC.h"
 #include "Core/IOS/IOS.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
 #include "Core/State.h"
 #include "Core/System.h"
 
@@ -59,6 +62,10 @@ void Init(Core::System& system, const Sram* override_sram)
   }
 
   system.GetMemory().InitMMIO(system);
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: a new boot for the Brawl Online core's game bridge.
+  Orca::BoMode::OnHardwareInit();
+#endif
 }
 
 void Shutdown(Core::System& system)
@@ -87,31 +94,55 @@ void DoState(Core::System& system, PointerWrap& p)
 {
   system.GetMemory().DoState(p);
   p.DoMarker("Memory");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetMemoryInterface().DoState(p);
   p.DoMarker("MemoryInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetVideoInterface().DoState(p);
   p.DoMarker("VideoInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetSerialInterface().DoState(p);
   p.DoMarker("SerialInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetProcessorInterface().DoState(p);
   p.DoMarker("ProcessorInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetDSP().DoState(p);
   p.DoMarker("DSP");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetDVDInterface().DoState(p);
   p.DoMarker("DVDInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetGPFifo().DoState(p);
   p.DoMarker("GPFifo");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetExpansionInterface().DoState(p);
   p.DoMarker("ExpansionInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetAudioInterface().DoState(p);
   p.DoMarker("AudioInterface");
+  if (p.Network() && !p.IsReadMode())
+    return;
   system.GetHSP().DoState(p);
   p.DoMarker("HSP");
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   if (system.IsWii())
   {
     system.GetWiiIPC().DoState(p);
     p.DoMarker("IOS");
+    if (p.Network() && !p.IsReadMode())
+      return;
     system.GetIOS()->DoState(p);
     p.DoMarker("IOS::HLE");
   }

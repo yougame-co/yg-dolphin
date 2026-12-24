@@ -9,6 +9,7 @@
 
 #include "Common/Functional.h"
 #include "Common/SPSCQueue.h"
+#include "Core/Orca/VideoWait.h"
 
 struct EfbPokeData;
 class PointerWrap;
@@ -36,6 +37,15 @@ public:
     QueueEvent(Event{std::forward<F>(callback)});
   }
 
+#ifdef ORCA_BRAWL_ONLINE
+  // Brawl Online core API surface: the same as PushEvent until the online port wires it.
+  template <std::invocable<> F>
+  void PushEventWhileStopped(F&& callback)
+  {
+    PushEvent(std::forward<F>(callback));
+  }
+#endif
+
   template <std::invocable<> F>
   auto PushBlockingEvent(F&& callback) -> std::invoke_result_t<F>
   {
@@ -45,8 +55,13 @@ public:
     std::packaged_task task{std::forward<F>(callback)};
     QueueEvent(Event{[&] { task(); }});
 
-    return task.get_future().get();
+    auto result = task.get_future();
+    const Orca::VideoWait::Scope wait(Orca::VideoWait::Cause::Other);
+    return result.get();
   }
+
+  // Drops queued events without running them. Only while the video thread is stopped.
+  void DropEvents();
 
   // Not thread-safe. Only set during initialization.
   void SetPassthrough(bool enable);
