@@ -33,7 +33,7 @@ public:
 
   static std::vector<std::string> GetFileNamesForGameID(const std::string& directory,
                                                         const std::string& game_id);
-  void FlushToFile();
+  void FlushToFile(void (*report)(const std::string&) = nullptr);
   void FlushThread();
   s32 Read(u32 src_address, s32 length, u8* dest_address) override;
   s32 Write(u32 dest_address, s32 length, const u8* src_address) override;
