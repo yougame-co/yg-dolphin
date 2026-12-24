@@ -86,6 +86,9 @@ public:
                                    GCPadStatus* pad_status);
 
 protected:
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+  bool ReadBoPad(GCPadStatus* status);
+#endif
   void SetOrigin(const GCPadStatus& pad_status);
 };
 

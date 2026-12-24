@@ -100,7 +100,11 @@ void STMEventHookDevice::DoState(PointerWrap& p)
 {
   Device::DoState(p);
   u32 address = s_event_hook_request ? s_event_hook_request->address : 0;
-  p.Do(address);
+  p.DoSelector(address, true);
+  // Keep the local endpoint and request object. The request address has
+  // already been checked against the local origin and the live session.
+  if (p.Network())
+    return;
   if (address != 0)
   {
     s_event_hook_request = std::make_unique<IOCtlRequest>(GetSystem(), address);
