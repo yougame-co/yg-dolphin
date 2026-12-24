@@ -3,6 +3,9 @@
 
 #include "Core/WiiRoot.h"
 
+#include <algorithm>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,10 +25,13 @@
 #include "Core/HW/WiiSave.h"
 #include "Core/IOS/ES/ES.h"
 #include "Core/IOS/FS/FileSystem.h"
+#include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayClient.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/SysConf.h"
 #include "Core/System.h"
 
@@ -33,7 +39,10 @@ namespace Core
 {
 namespace FS = IOS::HLE::FS;
 
+static std::string s_temp_directory;
 static std::string s_temp_wii_root;
+static bool s_session_write_failed = false;
+static unsigned int s_open_save_writers = 0;
 static std::string s_temp_redirect_root;
 static bool s_wii_root_initialized = false;
 static std::vector<IOS::HLE::FS::NandRedirect> s_nand_redirects;
@@ -86,13 +95,71 @@ static void RestoreFile(const std::string& path_in_nand)
     DeleteBackupFile(file_name);
 }
 
-static void CopySave(FS::FileSystem* source, FS::FileSystem* dest, const u64 title_id)
+static bool CopySave(FS::FileSystem* source, FS::FileSystem* dest, const u64 title_id)
 {
   dest->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL, Common::GetTitleDataPath(title_id) + '/',
                        0, {FS::Mode::ReadWrite, FS::Mode::ReadWrite, FS::Mode::ReadWrite});
   const auto source_save = WiiSave::MakeNandStorage(source, title_id);
   const auto dest_save = WiiSave::MakeNandStorage(dest, title_id);
-  WiiSave::Copy(source_save.get(), dest_save.get());
+  return WiiSave::Copy(source_save.get(), dest_save.get()) == WiiSave::CopyResult::Success;
+}
+
+// Orca: writes `files` (Orca::SaveFiles) as the title's save in `dest`.
+static bool WriteSaveFiles(FS::FileSystem* dest, u64 title_id, const Orca::SaveFiles& files)
+{
+  const FS::Modes modes{FS::Mode::ReadWrite, FS::Mode::ReadWrite, FS::Mode::ReadWrite};
+  const std::string root = Common::GetTitleDataPath(title_id);
+  dest->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL, root + '/', 0, modes);
+  for (const auto& [name, data] : files)
+  {
+    const std::string path = root + '/' + name;
+    dest->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL, path, 0, modes);
+    const auto handle = dest->CreateAndOpenFile(IOS::PID_KERNEL, IOS::PID_KERNEL, path, modes);
+    if (!handle || (!data.empty() && !handle->Write(data.data(), data.size())))
+      return false;
+  }
+  return true;
+}
+
+std::optional<Orca::SaveFiles> ReadConfiguredSave(u64 title_id)
+{
+  const auto fs = FS::MakeFileSystem(FS::Location::Configured);
+  const std::string root = Common::GetTitleDataPath(title_id);
+  Orca::SaveFiles files;
+  const std::function<bool(const std::string&)> walk = [&](const std::string& folder) {
+    const std::string dir = folder.empty() ? root : root + '/' + folder;
+    const auto names = fs->ReadDirectory(IOS::PID_KERNEL, IOS::PID_KERNEL, dir);
+    // No data folder: no save.
+    if (!names)
+      return folder.empty();
+    std::vector<std::string> sorted = *names;
+    std::sort(sorted.begin(), sorted.end());
+    for (const std::string& name : sorted)
+    {
+      const std::string relative = folder.empty() ? name : folder + '/' + name;
+      const std::string path = root + '/' + relative;
+      const auto metadata = fs->GetMetadata(IOS::PID_KERNEL, IOS::PID_KERNEL, path);
+      if (!metadata)
+        return false;
+      if (!metadata->is_file)
+      {
+        if (!walk(relative))
+          return false;
+        continue;
+      }
+      const auto handle = fs->OpenFile(IOS::PID_KERNEL, IOS::PID_KERNEL, path, FS::Mode::Read);
+      if (!handle)
+        return false;
+      std::vector<u8> data(metadata->size);
+      if (!data.empty() && !handle->Read(data.data(), data.size()))
+        return false;
+      files.emplace_back(relative, std::move(data));
+    }
+    return true;
+  };
+  if (!walk(""))
+    return std::nullopt;
+  return files;
 }
 
 static bool CopyNandFile(FS::FileSystem* source_fs, const std::string& source_file,
@@ -124,11 +191,54 @@ static bool CopyNandFile(FS::FileSystem* source_fs, const std::string& source_fi
   return true;
 }
 
+// Orca: a save in the player's NAND counts only when its banner is there and not empty. A save
+// the game never finished writing, or an old copy cut short, counts as none: it is neither seeded
+// nor kept in place of a good one.
+static bool UsableSave(FS::FileSystem* fs, u64 title_id)
+{
+  const auto banner = fs->GetMetadata(IOS::PID_KERNEL, IOS::PID_KERNEL,
+                                      Common::GetTitleDataPath(title_id) + "/banner.bin");
+  return banner && banner->is_file && banner->size > 0;
+}
+
+static std::map<u64, Orca::Netplay::SoloSave> s_solo_saves;
+
+void SeedNetplayWiiSaves(FS::FileSystem* source, FS::FileSystem* session,
+                         const BootSessionData& boot_session_data)
+{
+  const auto* settings = boot_session_data.GetNetplaySettings();
+  const auto& titles = boot_session_data.GetWiiSyncTitles();
+  const bool track = !s_temp_directory.empty() && settings && settings->is_hosting &&
+                     settings->savedata_load && !settings->savedata_write && titles.size() == 1 &&
+                     Orca::Netplay::SoloSaveTitle(titles.front()) &&
+                     !boot_session_data.GetWiiSyncFS() && Orca::Netplay::SoloHost();
+  s_solo_saves.clear();
+  for (const u64 title : titles)
+  {
+    INFO_LOG_FMT(CORE, "Wii Save Init: Copying {0:016x}.", title);
+    if (track)
+      s_solo_saves.try_emplace(title,
+                               Common::GetTitleDataPath(title, Common::FromWhichRoot::Configured));
+    const bool copied = CopySave(source, session, title);
+    if (track && !s_solo_saves.at(title).CheckWiiSeed(
+                     Common::GetTitleDataPath(title, Common::FromWhichRoot::Session), copied))
+    {
+      WARN_LOG_FMT(CORE, "Solo save: incomplete or unreadable seed for {:016x}, keeping original",
+                   title);
+      s_solo_saves.erase(title);
+      Orca::Netplay::WarnSaveFailed();
+    }
+  }
+}
+
 static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
                                             const BootSessionData& boot_session_data)
 {
   auto& movie = Core::System::GetInstance().GetMovie();
-  const u64 title_id = SConfig::GetInstance().GetTitleID();
+  u64 title_id = SConfig::GetInstance().GetTitleID();
+  // Orca: a launcher profile boots a loader (title 0) that boots the game; seed the game's save.
+  if (const Orca::Profile* profile = Orca::ActiveProfile(); profile && profile->save_title)
+    title_id = *profile->save_title;
   const auto configured_fs = FS::MakeFileSystem(FS::Location::Configured);
   if (movie.IsRecordingInput())
   {
@@ -144,11 +254,39 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
     }
   }
 
+  // Orca: mod sessions start clean. Legacy sessions keep the save prepared in the session's
+  // user directory (or, in Orca.app, none). Hash the resulting seed exactly as before.
+  if (Orca::SessionActive())
+  {
+    // A save handed in for this boot (Orca::SetSeedSaveFiles) replaces the player's own.
+    const std::optional<Orca::SaveFiles> given = Orca::TakeSeedSaveFiles();
+    if (Orca::SeedSessionSave() && given)
+    {
+      NOTICE_LOG_FMT(CORE, "Orca: seeding save {:016x} from {} given files", title_id,
+                     given->size());
+      if (!WriteSaveFiles(session_fs, title_id, *given))
+        ERROR_LOG_FMT(CORE, "Orca: couldn't write the given save into the session NAND");
+    }
+    else if (Orca::SeedSessionSave() && !UsableSave(configured_fs.get(), title_id))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Orca: no usable save {:016x} in the player's NAND to seed",
+                     title_id);
+    }
+    else if (Orca::SeedSessionSave())
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Orca: copying save {:016x} into the session NAND", title_id);
+      CopySave(configured_fs.get(), session_fs, title_id);
+    }
+    Orca::SetSeedSaveHash(Orca::HashSessionSave(title_id));
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: session save {:016x} hash {:016x} (0 = no save)", title_id,
+                   Orca::GetSeedSaveHash());
+    return;
+  }
+
   if ((NetPlay::IsNetPlayRunning() && SConfig::GetInstance().bCopyWiiSaveNetplay) ||
       (movie.IsMovieActive() && !movie.IsStartingFromClearSave()))
   {
     auto* sync_fs = boot_session_data.GetWiiSyncFS();
-    auto& sync_titles = boot_session_data.GetWiiSyncTitles();
 
     auto* source_fs = sync_fs ? sync_fs : configured_fs.get();
     INFO_LOG_FMT(CORE, "Wii Save Init: Copying from {} to session_fs.",
@@ -162,11 +300,7 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
     }
     else
     {
-      for (const u64 title : sync_titles)
-      {
-        INFO_LOG_FMT(CORE, "Wii Save Init: Copying {0:016x}.", title);
-        CopySave(source_fs, session_fs, title);
-      }
+      SeedNetplayWiiSaves(source_fs, session_fs, boot_session_data);
     }
 
     // Copy Mii data
@@ -203,11 +337,57 @@ static void MoveToBackupIfExists(const std::string& path)
   }
 }
 
-void InitializeWiiRoot(bool use_temporary)
+// A writable handle is not evidence of a write. Count only handles that
+// actually wrote main data, until IOS receives a real close from the game.
+bool TrackWiiSaveWriter(const std::string& root, const std::string& path, bool writing)
+{
+  if (s_solo_saves.empty() || root != Common::RootUserPath(Common::FromWhichRoot::Session))
+    return false;
+  const auto title = s_solo_saves.begin()->first;
+  const auto* name = (title >> 8) == 0x00010004524d43 ? "/rksys.dat" : "/backup.bin";
+  if (path != Common::GetTitleDataPath(title) + name)
+    return false;
+  if (writing)
+    ++s_open_save_writers;
+  else if (s_open_save_writers)
+    --s_open_save_writers;
+  return true;
+}
+
+void RecordWiiWriteFailure(const std::string& root)
+{
+  // IOS can replace the entire HostFileSystem during a boot. Keep this on the root,
+  // independent of the handle, IOS instance and any loaded save state.
+  if (WiiRootIsTemporary() && root == Common::RootUserPath(Common::FromWhichRoot::Session))
+    s_session_write_failed = true;
+}
+
+bool WantsTemporaryWiiRoot(System& system)
+{
+  // A profile controls how the game runs. Only movies, netplay and sessions isolate saves.
+  return system.GetMovie().IsMovieActive() || NetPlay::IsNetPlayRunning() || Orca::SessionActive();
+}
+
+bool InitializeWiiRoot(bool use_temporary, u64 netplay_title)
 {
   ASSERT(!s_wii_root_initialized);
 
-  if (use_temporary)
+  if (use_temporary && Orca::Netplay::SoloSaveTitle(netplay_title))
+  {
+    // A second engine can start in this same user folder. Never rename, read or
+    // clean up another boot's NAND or redirects, even if that boot crashed.
+    const auto directory = Orca::Netplay::BeginWiiSession();
+    if (!directory)
+    {
+      ERROR_LOG_FMT(IOS_FS, "Cannot create a private Wii session directory");
+      return false;
+    }
+    s_temp_directory = *directory;
+    s_temp_redirect_root = s_temp_directory + "/Redirect/";
+    File::SetUserPath(D_SESSION_WIIROOT_IDX, s_temp_directory + "/Wii/");
+    INFO_LOG_FMT(IOS_FS, "Using private Wii session directory");
+  }
+  else if (use_temporary)
   {
     s_temp_wii_root = File::GetUserPath(D_USER_IDX) + "WiiSession" DIR_SEP;
     s_temp_redirect_root = File::GetUserPath(D_USER_IDX) + "RedirectSession" DIR_SEP;
@@ -226,12 +406,23 @@ void InitializeWiiRoot(bool use_temporary)
   }
 
   s_nand_redirects.clear();
+  s_session_write_failed = false;
+  s_open_save_writers = 0;
   s_wii_root_initialized = true;
+  return true;
 }
 
 void ShutdownWiiRoot()
 {
-  if (WiiRootIsTemporary())
+  s_solo_saves.clear();
+  if (!s_temp_directory.empty())
+  {
+    Orca::Netplay::EndWiiSession(s_temp_directory);
+    s_temp_directory.clear();
+    s_temp_redirect_root.clear();
+    s_temp_nand_redirects.clear();
+  }
+  else if (WiiRootIsTemporary())
   {
     File::DeleteDirRecursively(s_temp_wii_root);
     s_temp_wii_root.clear();
@@ -251,7 +442,7 @@ bool WiiRootIsInitialized()
 
 bool WiiRootIsTemporary()
 {
-  return !s_temp_wii_root.empty();
+  return !s_temp_directory.empty() || !s_temp_wii_root.empty();
 }
 
 void BackupWiiSettings()
@@ -369,8 +560,15 @@ void InitializeWiiFileSystemContents(
 
 void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
 {
+  // Orca: the session NAND is thrown away; only a first save goes back to the player's own NAND.
+  if (Orca::SessionActive())
+  {
+    KeepFirstSessionSave("clean shutdown");
+    return;
+  }
+
   // In TAS mode, copy back always.
-  // In Netplay, only copy back when we're the host and writing back is enabled.
+  // The full netplay copy (including redirects and Miis) requires explicit write permission.
   const bool wii_root_is_temporary = WiiRootIsTemporary();
   const auto* netplay_settings = boot_session_data.GetNetplaySettings();
   const bool is_netplay_write = netplay_settings && netplay_settings->savedata_write;
@@ -385,7 +583,39 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
                is_netplay_host);
 
   if (!cleanup_required)
+  {
+    // The solo exception is title data only. Leave redirected saves and the shared Mii
+    // database alone. A guest may have arrived since boot, even if nobody is here now.
+    if (wii_root_is_temporary && is_netplay_host && Orca::Netplay::SoloHost() &&
+        !s_solo_saves.empty() && s_temp_nand_redirects.empty())
+    {
+      auto* ios = Core::System::GetInstance().GetIOS();
+      auto* fs = ios ? static_cast<FS::HostFileSystem*>(ios->GetFS().get()) : nullptr;
+      // Flush open handles and release Windows sharing locks for the snapshot.
+      if (fs)
+      {
+        if (!fs->FlushHostFiles())
+          s_session_write_failed = true;
+        fs->CloseHostFiles();
+      }
+      // The last close can itself be the first indication that the disk filled up.
+      if (s_open_save_writers || s_session_write_failed)
+      {
+        WARN_LOG_FMT(CORE, "Solo save refused: {}",
+                     s_open_save_writers ? "main save written without game close" :
+                                           "session write or flush failed");
+        Orca::Netplay::WarnSaveFailed();
+      }
+      else
+      {
+        for (const auto& [title, save] : s_solo_saves)
+          save.KeepWii(title, Common::GetTitleDataPath(title, Common::FromWhichRoot::Session));
+      }
+      if (fs)
+        fs->ReopenHostFiles();
+    }
     return;
+  }
 
   INFO_LOG_FMT(CORE, "Wii FS Cleanup: Copying from temporary FS to configured_fs.");
 
@@ -437,6 +667,164 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
     // Backup the existing save just in case it's still needed.
     WiiSave::Copy(user_save.get(), backup_save.get());
     WiiSave::Copy(session_save.get(), user_save.get());
+  }
+}
+
+// Copies a NAND file or folder with its owner and modes. On failure, `why` names the step, its
+// result code and the path.
+static bool CopyNandTree(FS::FileSystem* source, FS::FileSystem* dest, const std::string& from,
+                         const std::string& to, std::string* why)
+{
+  const auto meta = source->GetMetadata(IOS::PID_KERNEL, IOS::PID_KERNEL, from);
+  if (!meta)
+  {
+    *why = fmt::format("read metadata of {}: {}", from, meta.error());
+    return false;
+  }
+  const FS::ResultCode created =
+      meta->is_file ?
+          dest->CreateFile(IOS::PID_KERNEL, IOS::PID_KERNEL, to, meta->attribute, meta->modes) :
+          dest->CreateDirectory(IOS::PID_KERNEL, IOS::PID_KERNEL, to, meta->attribute,
+                                meta->modes);
+  if (created != FS::ResultCode::Success)
+  {
+    *why = fmt::format("create {}: {}", to, created);
+    return false;
+  }
+  // Give it the source's owner while it is still empty: IOS lets a file change owner only then
+  // (SetMetadata answers FileNotEmpty once it has data), and the kernel writes it regardless.
+  const FS::ResultCode owned =
+      dest->SetMetadata(IOS::PID_KERNEL, to, meta->uid, meta->gid, meta->attribute, meta->modes);
+  if (owned != FS::ResultCode::Success)
+  {
+    *why = fmt::format("set owner {:08x}:{:04x} of {}: {}", meta->uid, meta->gid, to, owned);
+    return false;
+  }
+  if (meta->is_file)
+  {
+    if (meta->size == 0)
+      return true;
+    const auto in = source->OpenFile(IOS::PID_KERNEL, IOS::PID_KERNEL, from, FS::Mode::Read);
+    if (!in)
+    {
+      *why = fmt::format("open {}: {}", from, in.error());
+      return false;
+    }
+    const auto out = dest->OpenFile(IOS::PID_KERNEL, IOS::PID_KERNEL, to, FS::Mode::Write);
+    if (!out)
+    {
+      *why = fmt::format("open {}: {}", to, out.error());
+      return false;
+    }
+    std::vector<u8> buffer(meta->size);
+    const auto read = in->Read(buffer.data(), buffer.size());
+    if (!read || *read != buffer.size())
+    {
+      *why = fmt::format("read {} ({} bytes): {}", from, buffer.size(),
+                         read ? FS::ResultCode::ShortRead : read.error());
+      return false;
+    }
+    const auto written = out->Write(buffer.data(), buffer.size());
+    if (!written || *written != buffer.size())
+    {
+      *why = fmt::format("write {} ({} bytes): {}", to, buffer.size(),
+                         written ? FS::ResultCode::ShortRead : written.error());
+      return false;
+    }
+    return true;
+  }
+  const auto names = source->ReadDirectory(IOS::PID_KERNEL, IOS::PID_KERNEL, from);
+  if (!names)
+  {
+    *why = fmt::format("list {}: {}", from, names.error());
+    return false;
+  }
+  for (const std::string& name : *names)
+  {
+    if (!CopyNandTree(source, dest, from + '/' + name, to + '/' + name, why))
+      return false;
+  }
+  return true;
+}
+
+KeepSaveResult KeepSessionSave(FS::FileSystem* session, FS::FileSystem* player, u64 title_id)
+{
+  using Outcome = KeepSaveResult::Outcome;
+  const bool session_save = UsableSave(session, title_id);
+  const bool player_save = UsableSave(player, title_id);
+  if (!session_save || player_save)
+  {
+    return {Outcome::NothingToKeep,
+            fmt::format("session {}, player {}", session_save ? "has one" : "has none",
+                        player_save ? "has one" : "has none")};
+  }
+  // Copy into a folder beside the save, then rename it into place: a kill mid-copy leaves only
+  // that folder, which the next keep clears, never a half save.
+  const std::string data = Common::GetTitleDataPath(title_id);
+  const std::string parent = data.substr(0, data.rfind('/'));
+  const std::string temp = parent + "/orcakeep";
+  const auto failed = [&](std::string why) {
+    player->Delete(IOS::PID_KERNEL, IOS::PID_KERNEL, temp);
+    return KeepSaveResult{Outcome::Failed, std::move(why)};
+  };
+  // A brand-new NAND has no folder for the title yet. Make only the parent: the save folder
+  // itself comes from the rename.
+  const FS::ResultCode made =
+      player->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL, parent + '/', 0,
+                             {FS::Mode::ReadWrite, FS::Mode::ReadWrite, FS::Mode::ReadWrite});
+  if (made != FS::ResultCode::Success)
+    return failed(fmt::format("create {}: {}", parent, made));
+  // A folder left by a keep that was cut short.
+  player->Delete(IOS::PID_KERNEL, IOS::PID_KERNEL, temp);
+  std::string why;
+  if (!CopyNandTree(session, player, data, temp, &why))
+    return failed("copy: " + why);
+  const auto banner = player->GetMetadata(IOS::PID_KERNEL, IOS::PID_KERNEL, temp + "/banner.bin");
+  if (!banner || !banner->is_file || banner->size == 0)
+    return failed(fmt::format("copy: no usable {}/banner.bin after the copy", temp));
+  // Rename replaces a folder already at `data` (one without a usable save, checked above).
+  const FS::ResultCode renamed = player->Rename(IOS::PID_KERNEL, IOS::PID_KERNEL, temp, data);
+  if (renamed != FS::ResultCode::Success)
+    return failed(fmt::format("rename {} to {}: {}", temp, data, renamed));
+  if (!UsableSave(player, title_id))
+    return failed(fmt::format("no usable save at {} after the rename", data));
+  return {Outcome::Kept, data};
+}
+
+bool KeepFirstSessionSave(const char* when)
+{
+  // Orca: the first start asks to create a save in the session NAND, which is thrown away. Keep
+  // the player's new save in their own NAND, once, so later sessions seed it and never ask again.
+  // Called at safe points only (the first match start, a clean shutdown), when the game has long
+  // finished writing it.
+  if (!Orca::SessionActive() || !Orca::SeedSessionSave())
+    return false;
+  const Orca::Profile* profile = Orca::ActiveProfile();
+  const u64 title_id = profile && profile->save_title ? *profile->save_title :
+                                                        SConfig::GetInstance().GetTitleID();
+  auto& system = Core::System::GetInstance();
+  if (!system.GetIOS())
+    return false;
+  const auto session_fs = system.GetIOS()->GetFS();
+  const auto configured_fs = FS::MakeFileSystem(FS::Location::Configured);
+  if (!session_fs || !configured_fs)
+    return false;
+  const KeepSaveResult result = KeepSessionSave(session_fs.get(), configured_fs.get(), title_id);
+  switch (result.outcome)
+  {
+  case KeepSaveResult::Outcome::Kept:
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: kept the new save {:016x} in the player's NAND ({})", title_id,
+                   when);
+    return true;
+  case KeepSaveResult::Outcome::NothingToKeep:
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: no new save {:016x} to keep ({}): {}", title_id, when,
+                   result.detail);
+    return false;
+  case KeepSaveResult::Outcome::Failed:
+  default:
+    WARN_LOG_FMT(ROLLBACK, "Orca: couldn't keep the new save {:016x} ({}): {}", title_id, when,
+                 result.detail);
+    return false;
   }
 }
 }  // namespace Core
