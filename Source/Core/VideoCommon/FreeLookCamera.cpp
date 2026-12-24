@@ -305,15 +305,16 @@ void FreeLookCamera::DoState(PointerWrap& p)
   else
   {
     const auto old_type = m_current_type;
-    p.Do(m_current_type);
-    if (old_type == m_current_type)
+    auto candidate = old_type;
+    p.Do(candidate);
+    if (old_type == candidate)
     {
       m_camera_controller->DoState(p);
     }
     else if (p.IsReadMode())
     {
       const std::string old_type_name = old_type ? to_string(*old_type) : "";
-      const std::string loaded_type_name = m_current_type ? to_string(*m_current_type) : "";
+      const std::string loaded_type_name = candidate ? to_string(*candidate) : "";
       const std::string message =
           fmt::format("State needs same free look camera type. Settings value '{}', loaded value "
                       "'{}'.  Aborting load state",

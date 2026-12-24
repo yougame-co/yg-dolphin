@@ -3,6 +3,8 @@
 
 #include "AudioCommon/NullSoundStream.h"
 
+#include "Core/BroadcastSink.h"
+
 bool NullSound::Init()
 {
   // Make Mixer aware that audio output is disabled.
@@ -13,6 +15,8 @@ bool NullSound::Init()
 
 bool NullSound::SetRunning(bool running)
 {
+  // Like a device callback, only mix after the inputs are initialized and until the stream stops.
+  Broadcast::SetLiveNullMixer(running ? GetMixer() : nullptr);
   return true;
 }
 
