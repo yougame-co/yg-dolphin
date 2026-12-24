@@ -1,0 +1,16 @@
+# Both real drivers log one summary each. The kit's final boundary must exit successfully.
+set(ENV{ORCA_TEST_COMMANDS} 1)
+set(ENV{ORCA_TEST_END_AT_FRAME} 157)
+execute_process(COMMAND "${KIT}" --test-end RESULT_VARIABLE result ERROR_VARIABLE log)
+message("${log}")
+if(NOT result EQUAL 0 OR NOT log MATCHES "peer agreed at 157")
+  message(FATAL_ERROR "Kit did not exit after agreement")
+endif()
+foreach(line "test end at frame 157 [(]confirmed[)]" "test end: result not reported [(]test[)]"
+             "checkpoints: 2 compared, 2 equal" "frames at most" "omc: pacing:" "omc: suggest:" "omc: arrival slack:")
+  string(REGEX MATCHALL "${line}" hits "${log}")
+  list(LENGTH hits count)
+  if(NOT count EQUAL 2)
+    message(FATAL_ERROR "Expected one per seat: ${line}")
+  endif()
+endforeach()

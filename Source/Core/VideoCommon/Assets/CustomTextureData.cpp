@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 
 #include "Common/Align.h"
 #include "Common/IOFile.h"
@@ -155,9 +156,8 @@ struct DDSLoadInfo
   u32 width = 0;
   u32 height = 0;
   u32 mip_count = 0;
-  u32 array_size = 0;
+  u32 slice_count = 0;
   AbstractTextureFormat format = AbstractTextureFormat::RGBA8;
-  size_t first_mip_offset = 0;
   size_t first_mip_size = 0;
   u32 first_mip_row_length = 0;
 
@@ -182,6 +182,25 @@ static u32 CalculateMipCount(u32 width, u32 height)
   }
 
   return mip_count;
+}
+
+struct DDSMipLayout
+{
+  u32 width;
+  u32 height;
+  u32 row_length;
+  size_t size;
+};
+
+// Only the first mip can specify a pitch. Use the same layout for validation and reading.
+static DDSMipLayout GetPackedMipLayout(const DDSLoadInfo& info, u32 mip)
+{
+  const u32 width = std::max(info.width >> mip, 1u);
+  const u32 height = std::max(info.height >> mip, 1u);
+  const u32 blocks_wide = GetBlockCount(width, info.block_size);
+  const u32 blocks_high = GetBlockCount(height, info.block_size);
+  return {width, height, blocks_wide * info.block_size,
+          static_cast<size_t>(blocks_wide) * info.bytes_per_block * blocks_high};
 }
 
 static void ConvertTexture_X8B8G8R8(VideoCommon::CustomTextureData::ArraySlice::Level* level)
@@ -234,18 +253,20 @@ static void ConvertTexture_X8R8G8B8(VideoCommon::CustomTextureData::ArraySlice::
 
 static void ConvertTexture_R8G8B8(VideoCommon::CustomTextureData::ArraySlice::Level* level)
 {
-  Common::UniqueBuffer<u8> new_data(level->row_length * level->height * sizeof(u32));
+  const size_t source_pitch = level->data.size() / level->height;
+  const size_t output_pitch = static_cast<size_t>(level->row_length) * sizeof(u32);
+  Common::UniqueBuffer<u8> new_data(output_pitch * level->height);
 
-  const u8* rgb_data_ptr = level->data.data();
   u8* data_ptr = new_data.data();
 
   for (u32 row = 0; row < level->height; row++)
   {
+    const u8* rgb_data_ptr = level->data.data() + row * source_pitch;
     for (u32 x = 0; x < level->row_length; x++)
     {
       // This is BGR in memory.
-      u32 val;
-      std::memcpy(&val, rgb_data_ptr, sizeof(val));
+      u32 val = 0;
+      std::memcpy(&val, rgb_data_ptr, 3);
       val = ((val & 0x0000FF00) | ((val >> 16) & 0xFF) | ((val << 16) & 0xFF0000)) | 0xFF000000;
       std::memcpy(data_ptr, &val, sizeof(u32));
       data_ptr += sizeof(u32);
@@ -256,17 +277,27 @@ static void ConvertTexture_R8G8B8(VideoCommon::CustomTextureData::ArraySlice::Le
   level->data = std::move(new_data);
 }
 
+static u64 DDSBytesRemaining(const File::IOFile& file)
+{
+  const u64 position = file.Tell();
+  const u64 size = file.GetSize();
+  if (size == std::numeric_limits<u64>::max() || position > size)
+    return 0;
+  return size - position;
+}
+
 static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
 {
   // Exit as early as possible for non-DDS textures, since all extensions are currently
   // passed through this function.
   u32 magic;
+  DDS_HEADER header;
+  if (DDSBytesRemaining(file) < sizeof(magic) + sizeof(header))
+    return false;
   if (!file.ReadBytes(&magic, sizeof(magic)) || magic != DDS_MAGIC)
     return false;
 
-  DDS_HEADER header;
-  size_t header_size = sizeof(header);
-  if (!file.ReadBytes(&header, header_size) || header.dwSize < header_size)
+  if (!file.ReadBytes(&header, sizeof(header)) || header.dwSize < sizeof(header))
     return false;
 
   // Required fields.
@@ -280,17 +311,23 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
   // Presence of width/height fields is already tested by DDS_HEADER_FLAGS_TEXTURE.
   info->width = header.dwWidth;
   info->height = header.dwHeight;
-  if (info->width == 0 || info->height == 0)
+
+  // Bound the image and padded row so RGB24 expansion fits in size_t.
+  constexpr u32 max_dds_dimension = 16384;
+  const u32 max_dimension = std::min(g_backend_info.MaxTextureSize, max_dds_dimension);
+  if (info->width == 0 || info->height == 0 || info->width > max_dimension ||
+      info->height > max_dimension)
+  {
     return false;
+  }
 
   // Check for mip levels.
   if (header.dwFlags & DDS_HEADER_FLAGS_MIPMAP)
   {
-    info->mip_count = header.dwMipMapCount;
-    if (header.dwMipMapCount != 0)
-      info->mip_count = header.dwMipMapCount;
-    else
-      info->mip_count = CalculateMipCount(info->width, info->height);
+    const u32 max_mip_count = CalculateMipCount(info->width, info->height);
+    if (header.dwMipMapCount > max_mip_count)
+      return false;
+    info->mip_count = header.dwMipMapCount != 0 ? header.dwMipMapCount : max_mip_count;
   }
   else
   {
@@ -307,11 +344,21 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
     if (header.ddspf.dwFourCC == MAKEFOURCC('D', 'X', '1', '0'))
     {
       DDS_HEADER_DXT10 dxt10_header;
-      if (!file.ReadBytes(&dxt10_header, sizeof(dxt10_header)))
+      if (DDSBytesRemaining(file) < sizeof(dxt10_header) ||
+          !file.ReadBytes(&dxt10_header, sizeof(dxt10_header)))
+      {
         return false;
+      }
 
-      info->array_size = dxt10_header.arraySize;
-      header_size += sizeof(dxt10_header);
+      // DX10 counts cubes, but the file stores a full mip chain for each face.
+      constexpr u32 texture_cube = 0x4;  // D3D11_RESOURCE_MISC_TEXTURECUBE
+      const u32 faces = (dxt10_header.miscFlag & texture_cube) ? 6 : 1;
+      if (dxt10_header.resourceDimension != DDS_DIMENSION_TEXTURE2D ||
+          dxt10_header.arraySize > std::numeric_limits<u32>::max() / faces)
+      {
+        return false;
+      }
+      info->slice_count = dxt10_header.arraySize * faces;
       dxt10_format = dxt10_header.dxgiFormat;
     }
     else
@@ -323,11 +370,11 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
           return false;
         }
 
-        info->array_size = 6;
+        info->slice_count = 6;
       }
       else
       {
-        info->array_size = 1;
+        info->slice_count = 1;
       }
     }
 
@@ -402,11 +449,11 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
         return false;
       }
 
-      info->array_size = 6;
+      info->slice_count = 6;
     }
     else
     {
-      info->array_size = 1;
+      info->slice_count = 1;
     }
 
     // All these formats are RGBA, just with byte swapping.
@@ -420,39 +467,40 @@ static bool ParseDDSHeader(File::IOFile& file, DDSLoadInfo* info)
   if (needs_s3tc && !g_backend_info.bSupportsST3CTextures)
     return false;
 
-  // Mip levels smaller than the block size are padded to multiples of the block size.
-  u32 blocks_wide = GetBlockCount(info->width, info->block_size);
-  u32 blocks_high = GetBlockCount(info->height, info->block_size);
-
-  // Pitch can be specified in the header, otherwise we can derive it from the dimensions. For
-  // compressed formats, both DDS_HEADER_FLAGS_LINEARSIZE and DDS_HEADER_FLAGS_PITCH should be
-  // set. See https://msdn.microsoft.com/en-us/library/windows/desktop/bb943982(v=vs.85).aspx
-  if (header.dwFlags & DDS_HEADER_FLAGS_PITCH && header.dwFlags & DDS_HEADER_FLAGS_LINEARSIZE)
+  // Compressed dwPitchOrLinearSize describes the entire top level, never a row.
+  // Only uncompressed level zero can override the packed byte stride.
+  const auto first = GetPackedMipLayout(*info, 0);
+  info->first_mip_row_length = first.row_length;
+  info->first_mip_size = first.size;
+  if (!has_fourcc && (header.dwFlags & DDS_HEADER_FLAGS_PITCH))
   {
-    // Convert pitch (in bytes) to texels/row length.
-    if (header.dwPitchOrLinearSize < info->bytes_per_block)
-    {
-      // Likely a corrupted or invalid file.
+    const u32 pitch = header.dwPitchOrLinearSize;
+    const u32 bpp = info->bytes_per_block;
+    if (pitch < info->width * bpp || pitch > max_dimension * bpp)
       return false;
+
+    // Preserve whole-pixel padding for legacy files with both flags. RGB24 writers
+    // using DDSD_PITCH alone can align rows to a DWORD with one or two extra bytes.
+    if (bpp != 3 || (header.dwFlags & DDS_HEADER_FLAGS_LINEARSIZE))
+    {
+      if (pitch % bpp != 0)
+        return false;
+      info->first_mip_row_length = pitch / bpp;
     }
-
-    info->first_mip_row_length =
-        std::max(header.dwPitchOrLinearSize / info->bytes_per_block, 1u) * info->block_size;
-    info->first_mip_size = static_cast<size_t>(info->first_mip_row_length / info->block_size) *
-                           info->block_size * blocks_high;
-  }
-  else
-  {
-    // Assume no padding between rows of blocks.
-    info->first_mip_row_length = blocks_wide * info->block_size;
-    info->first_mip_size = blocks_wide * static_cast<size_t>(info->bytes_per_block) * blocks_high;
+    info->first_mip_size = static_cast<size_t>(pitch) * info->height;
   }
 
-  // Check for truncated or corrupted files.
-  info->first_mip_offset = sizeof(magic) + header_size;
-  if (info->first_mip_offset >= file.GetSize())
+  // Budget one identical chain per slice without multiplying by the layer count.
+  if (info->slice_count == 0)
     return false;
-
+  u64 remaining = DDSBytesRemaining(file) / info->slice_count;
+  for (u32 i = 0; i < info->mip_count; ++i)
+  {
+    const size_t size = i == 0 ? info->first_mip_size : GetPackedMipLayout(*info, i).size;
+    if (size > remaining)
+      return false;
+    remaining -= size;
+  }
   return true;
 }
 
@@ -474,6 +522,9 @@ static bool ReadMipLevel(VideoCommon::CustomTextureData::ArraySlice::Level* leve
   }
 
   // Copy to the final storage location.
+  if (size > DDSBytesRemaining(file))
+    return false;
+
   level->width = width;
   level->height = height;
   level->format = info.format;
@@ -504,10 +555,7 @@ bool LoadDDSTexture(CustomTextureData* texture, const std::string& filename)
   if (!ParseDDSHeader(file, &info))
     return false;
 
-  if (!file.Seek(info.first_mip_offset, File::SeekOrigin::Begin))
-    return false;
-
-  for (u32 arr_i = 0; arr_i < info.array_size; arr_i++)
+  for (u32 arr_i = 0; arr_i < info.slice_count; arr_i++)
   {
     auto& slice = texture->m_slices.emplace_back();
     // Read first mip level, as it may have a custom pitch.
@@ -521,23 +569,13 @@ bool LoadDDSTexture(CustomTextureData* texture, const std::string& filename)
     slice.m_levels.push_back(std::move(first_level));
 
     // Read in any remaining mip levels in the file.
-    // If the .dds file does not contain a full mip chain, we'll fall back to the old path.
-    u32 mip_width = info.width;
-    u32 mip_height = info.height;
     for (u32 i = 1; i < info.mip_count; i++)
     {
-      mip_width = std::max(mip_width / 2, 1u);
-      mip_height = std::max(mip_height / 2, 1u);
-
-      // Pitch can't be specified with each mip level, so we have to calculate it ourselves.
-      u32 blocks_wide = GetBlockCount(mip_width, info.block_size);
-      u32 blocks_high = GetBlockCount(mip_height, info.block_size);
-      u32 mip_row_length = blocks_wide * info.block_size;
-      size_t mip_size = blocks_wide * static_cast<size_t>(info.bytes_per_block) * blocks_high;
+      const auto mip = GetPackedMipLayout(info, i);
       CustomTextureData::ArraySlice::Level level;
-      if (!ReadMipLevel(&level, file, filename, i, info, mip_width, mip_height, mip_row_length,
-                        mip_size))
-        break;
+      if (!ReadMipLevel(&level, file, filename, i, info, mip.width, mip.height, mip.row_length,
+                        mip.size))
+        return false;
 
       slice.m_levels.push_back(std::move(level));
     }
