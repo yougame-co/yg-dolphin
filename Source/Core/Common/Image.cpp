@@ -10,6 +10,7 @@
 
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
+#include "Common/FileUtil.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/Timer.h"
@@ -56,7 +57,7 @@ bool LoadPNG(std::span<const u8> input, Common::UniqueBuffer<u8>* data_out, u32*
 }
 
 bool SavePNG(const std::string& path, const u8* input, ImageByteFormat format, u32 width,
-             u32 height, u32 stride, int level)
+             u32 height, u32 stride, int level, bool (*cancel)())
 {
   Common::Timer timer;
   timer.Start();
@@ -101,6 +102,13 @@ bool SavePNG(const std::string& path, const u8* input, ImageByteFormat format, u
   }
   for (u32 row = 0; row < height; row++)
   {
+    // A cancelled frame must not look like a completed PNG to the capture harness.
+    if (cancel && cancel())
+    {
+      outfile.Close();
+      File::Delete(path);
+      return false;
+    }
     const int err = spng_encode_row(ctx.get(), &input[row * stride], stride);
     if (err == SPNG_EOI)
       break;
@@ -116,10 +124,11 @@ bool SavePNG(const std::string& path, const u8* input, ImageByteFormat format, u
   spng_decoded_image_size(ctx.get(), SPNG_FMT_PNG, &image_len);
   INFO_LOG_FMT(FRAMEDUMP, "{} byte {} by {} image saved to {} at level {} in {} ms", image_len,
                width, height, path, level, timer.ElapsedMs());
-  return true;
+  return outfile.Close();
 }
 
-static Common::UniqueBuffer<u8> RGBAToRGB(const u8* input, u32 width, u32 height, u32 row_stride)
+static Common::UniqueBuffer<u8> RGBAToRGB(const u8* input, u32 width, u32 height,
+                                         u32 row_stride, bool (*cancel)())
 {
   Common::UniqueBuffer<u8> buffer;
   buffer.reset(width * height * 3);
@@ -127,6 +136,8 @@ static Common::UniqueBuffer<u8> RGBAToRGB(const u8* input, u32 width, u32 height
   std::size_t buffer_index = 0;
   for (u32 y = 0; y < height; ++y)
   {
+    if (cancel && cancel())
+      return {};
     const u8* pos = input + y * row_stride;
     for (u32 x = 0; x < width; ++x)
     {
@@ -139,9 +150,10 @@ static Common::UniqueBuffer<u8> RGBAToRGB(const u8* input, u32 width, u32 height
 }
 
 bool ConvertRGBAToRGBAndSavePNG(const std::string& path, const u8* input, u32 width, u32 height,
-                                u32 stride, int level)
+                                u32 stride, int level, bool (*cancel)())
 {
-  const auto data = RGBAToRGB(input, width, height, stride);
-  return SavePNG(path, data.data(), ImageByteFormat::RGB, width, height, width * 3, level);
+  const auto data = RGBAToRGB(input, width, height, stride, cancel);
+  return data.data() &&
+         SavePNG(path, data.data(), ImageByteFormat::RGB, width, height, width * 3, level, cancel);
 }
 }  // namespace Common
