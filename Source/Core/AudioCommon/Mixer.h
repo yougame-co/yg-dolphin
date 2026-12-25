@@ -184,7 +184,8 @@ private:
       MixerFifo{this, GBA_SAMPLE_RATE_DIVIDEND / 65536, GBA_SAMPLE_RATE_DIVIDEND},
       MixerFifo{this, GBA_SAMPLE_RATE_DIVIDEND / 65536, GBA_SAMPLE_RATE_DIVIDEND},
   };
-  u32 m_output_sample_rate;
+  // The broadcast control thread can enable or disable NullSound while producers push samples.
+  std::atomic<u32> m_output_sample_rate;
 
   AudioCommon::SurroundDecoder m_surround_decoder;
 
