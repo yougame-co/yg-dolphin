@@ -3,12 +3,14 @@
 
 #include "Core/HW/EXI/EXI.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/IOFile.h"
+#include "Common/Logging/Log.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
@@ -21,6 +23,7 @@
 #include "Core/HW/Sram.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayProto.h"
 #include "Core/System.h"
 
 #include "DiscIO/Enums.h"
@@ -197,12 +200,29 @@ void ExpansionInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
   }
 }
 
+// The event can come from the state that every player online starts from. Then a
+// slot only gets the device it has in this session, or none.
+static bool IsDeviceOfSession(u8 channel, u8 device_num, EXIDeviceType type)
+{
+  return std::ranges::any_of(SLOTS, [&](Slot slot) {
+    return SlotToEXIChannel(slot) == channel && SlotToEXIDevice(slot) == device_num &&
+           (type == EXIDeviceType::None || type == Config::Get(Config::GetInfoForEXIDevice(slot)));
+  });
+}
+
 void ExpansionInterfaceManager::ChangeDeviceCallback(Core::System& system, u64 userdata,
                                                      s64 cycles_late)
 {
   u8 channel = (u8)(userdata >> 32);
   u8 type = (u8)(userdata >> 16);
   u8 num = (u8)userdata;
+
+  if (NetPlay::IsNetPlayRunning() &&
+      !IsDeviceOfSession(channel, num, static_cast<EXIDeviceType>(type)))
+  {
+    ERROR_LOG_FMT(NETPLAY, "Device {} doesn't belong in slot {}/{}", type, channel, num);
+    return;
+  }
 
   system.GetExpansionInterface().m_channels.at(channel)->AddDevice(static_cast<EXIDeviceType>(type),
                                                                    num);

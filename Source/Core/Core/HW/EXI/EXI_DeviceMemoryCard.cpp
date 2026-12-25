@@ -32,6 +32,7 @@
 #include "Core/HW/Sram.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayProto.h"
 #include "Core/System.h"
 #include "DiscIO/Enums.h"
 
@@ -503,6 +504,15 @@ void CEXIMemoryCard::DoState(PointerWrap& p)
   // aligned with them).
   bool storeContents = m_system.GetMovie().IsMovieActive();
   p.Do(storeContents);
+
+  // Online, every player keeps the card this session gave them. Only a movie
+  // puts one in a state, and Orca records none online.
+  if (storeContents && p.IsReadMode() && NetPlay::IsNetPlayRunning())
+  {
+    ERROR_LOG_FMT(NETPLAY, "The state has a memory card in it. Aborting load state.");
+    p.SetVerifyMode();
+    return;
+  }
 
   if (storeContents)
   {

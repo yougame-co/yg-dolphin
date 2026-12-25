@@ -213,6 +213,18 @@ void SerialInterfaceManager::DoState(PointerWrap& p)
     SIDevices type = device->GetDeviceType();
     p.Do(type);
 
+    // Online, players differ in the kind of controller only. The next poll puts
+    // this player's own back.
+    if (p.IsReadMode() && NetPlay::IsNetPlayRunning() && type != device->GetDeviceType() &&
+        type != SIDEVICE_NONE &&
+        (!SIDevice_IsGCController(type) || type == SIDEVICE_AM_BASEBOARD))
+    {
+      ERROR_LOG_FMT(NETPLAY, "The state has device {} in port {}, not {}. Aborting load state.",
+                    static_cast<int>(type), i, static_cast<int>(device->GetDeviceType()));
+      p.SetVerifyMode();
+      return;
+    }
+
     if (type != device->GetDeviceType())
     {
       AddDevice(SIDevice_Create(m_system, type, i));

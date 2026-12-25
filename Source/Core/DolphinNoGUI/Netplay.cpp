@@ -451,6 +451,8 @@ public:
       if (!m_ui.m_end_reason.empty())
         return Finish(m_ui.m_end_reason);
     }
+    if (m_joining && Orca::Netplay::JoinStateRefused())
+      return Finish("refused_state");
     const auto state = m_room->GetState();
     if (state == Orca::Net::RoomState::Ended)
     {

@@ -104,6 +104,13 @@ void LoadAs(Core::System& system, std::string filename);
 // NetPlay: a boot state there is the one every player received before the start (Orca netplay's
 // join mid-game), so all of them boot from the same state.
 void LoadAsAtBoot(Core::System& system, std::string filename);
+
+// `received`: another player's Orca wrote the file. Only the format it writes today is read.
+// Whether such a file's headers are fine. Reads nothing else, and needs no running game.
+bool CheckReceivedHeaders(const std::string& filename);
+// The file's state data, or nothing if the file is refused.
+void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data,
+                       bool received);
 // True once every state save already asked for is written to its file. Never waits.
 bool SavesDone();
 

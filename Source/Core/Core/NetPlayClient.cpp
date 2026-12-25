@@ -70,6 +70,7 @@
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayCommon.h"
+#include "Core/State.h"
 #include "Core/SyncIdentifier.h"
 #include "Core/System.h"
 #include "DiscIO/Blob.h"
@@ -985,6 +986,11 @@ void NetPlayClient::OnStartGame(sf::Packet& packet)
     m_initial_rtc = Common::PacketReadU64(packet);
 
     packet >> m_net_settings.save_data_region;
+    if (!Orca::Netplay::CheckHostSettings(m_net_settings))
+    {
+      Orca::Netplay::RefuseJoinState();
+      return;
+    }
     packet >> m_net_settings.sync_codes;
 
     packet >> m_net_settings.golf_mode;
@@ -1115,9 +1121,14 @@ void NetPlayClient::OnSyncSaveData(sf::Packet& packet)
   {
     const std::string dir = File::GetUserPath(D_STATESAVES_IDX);
     const std::string path = dir + "orca-join.sav";
-    const bool ok = File::CreateFullPath(dir) &&
-                    (!File::Exists(path) || File::Delete(path)) &&
-                    Orca::Netplay::UnpackJoinState(packet, path);
+    bool ok = File::CreateFullPath(dir) && (!File::Exists(path) || File::Delete(path)) &&
+              Orca::Netplay::UnpackJoinState(packet, path);
+    if (ok && !State::CheckReceivedHeaders(path))
+    {
+      ok = false;
+      File::Delete(path);
+      Orca::Netplay::RefuseJoinState();
+    }
     INFO_LOG_FMT(NETPLAY, "Orca netplay: join state {}", ok ? "received" : "failed");
     if (ok)
       SetJoinStatePath(path);

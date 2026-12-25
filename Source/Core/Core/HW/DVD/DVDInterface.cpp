@@ -38,6 +38,7 @@
 #include "Core/IOS/DI/DI.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayProto.h"
 #include "Core/Orca/Profile.h"
 #include "Core/System.h"
 
@@ -121,6 +122,9 @@ void DVDInterface::DoState(PointerWrap& p)
   p.Do(m_read_buffer_end_offset);
 
   p.Do(m_disc_path_to_insert);
+  // Online, the path is one on the computer that saved the state.
+  if (p.IsReadMode() && NetPlay::IsNetPlayRunning())
+    m_disc_path_to_insert.clear();
 
   m_system.GetDVDThread().DoState(p);
 

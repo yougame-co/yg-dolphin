@@ -18,8 +18,13 @@
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/SFMLHelper.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/HW/EXI/EXI.h"
+#include "Core/HW/EXI/EXI_Device.h"
 #include "Core/NetPlayCommon.h"
+#include "Core/NetPlayProto.h"
 #include "Core/Orca/Profile.h"
+#include "DiscIO/Enums.h"
 
 namespace Orca::Netplay
 {
@@ -79,7 +84,7 @@ u32 JoinWindow()
 {
   static const u32 window = [] {
     const std::string v = GetEnv("ORCA_JOIN_WINDOW");
-    const long long n = v.empty() ? 1024ll * 1024 : std::atoll(v.c_str());
+    const long long n = v.empty() ? 1024ll * 1024 : std::strtoll(v.c_str(), nullptr, 10);
     return n <= 0 ? 0u : static_cast<u32>(std::min<long long>(n, 8ll * 1024 * 1024));
   }();
   return window;
@@ -98,6 +103,62 @@ void SetRelayInUse(bool relay)
 bool RelayInUse()
 {
   return s_relay_in_use.load(std::memory_order_relaxed);
+}
+
+bool DeviceAllowed(ExpansionInterface::EXIDeviceType device)
+{
+  using ExpansionInterface::EXIDeviceType;
+  switch (device)
+  {
+  case EXIDeviceType::None:
+  case EXIDeviceType::Dummy:
+  case EXIDeviceType::MemoryCard:
+  case EXIDeviceType::MemoryCardFolder:
+  case EXIDeviceType::Microphone:
+  case EXIDeviceType::AGP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool CheckHostSettings(NetPlay::NetSettings& settings)
+{
+  bool allowed = true;
+  for (const auto slot : ExpansionInterface::SLOTS)
+  {
+    auto& device = settings.exi_device[slot];
+    if (DeviceAllowed(device))
+      continue;
+    ERROR_LOG_FMT(NETPLAY, "Orca netplay: the host's settings have device {} in slot {}",
+                  static_cast<int>(device), static_cast<int>(slot));
+    device = ExpansionInterface::EXIDeviceType::None;
+    allowed = false;
+  }
+  // It becomes part of a card's file name (NetPlayConfigLoader).
+  const auto regions = {DiscIO::Region::NTSC_J, DiscIO::Region::NTSC_U, DiscIO::Region::PAL,
+                        DiscIO::Region::DEV};
+  if (std::ranges::none_of(regions, [&](DiscIO::Region region) {
+        return settings.save_data_region == Config::GetDirectoryForRegion(region);
+      }))
+  {
+    ERROR_LOG_FMT(NETPLAY, "Orca netplay: the host's settings have no known save region");
+    settings.save_data_region = Config::GetDirectoryForRegion(DiscIO::Region::NTSC_U);
+    allowed = false;
+  }
+  return allowed;
+}
+
+static std::atomic<bool> s_join_state_refused{false};
+
+void RefuseJoinState()
+{
+  s_join_state_refused = true;
+}
+
+bool JoinStateRefused()
+{
+  return s_join_state_refused;
 }
 
 bool PackJoinState(const std::string& path, sf::Packet& packet)

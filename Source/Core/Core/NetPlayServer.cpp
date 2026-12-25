@@ -1543,6 +1543,8 @@ bool NetPlayServer::SetupNetSettings()
     else
     {
       device = Config::Get(Config::GetInfoForEXIDevice(slot));
+      if (!Orca::Netplay::DeviceAllowed(device))
+        device = ExpansionInterface::EXIDeviceType::None;
     }
     settings.exi_device[slot] = device;
   }
