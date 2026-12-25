@@ -1,12 +1,12 @@
 Brawl Online's shared online core (core/), copied unchanged from github.com/sarahkittyy/brawlonline.net.
 Licence: GPL-2.0-or-later (every source file's SPDX line; NOTICE beside this file is the repository's).
 
-commit  7ba262c1d4f7c8ed31139db08ec95dd8e6fa7839   (release 0.2.74, client.yml run 216)
-tree    dfb1bf31ecccc843b0a116e95cf09089e97b1a1d   (git rev-parse <commit>:core)
+commit  fe8af732341377dfdeb89cd872cbff6bc293d6b6   (release 0.2.75, client.yml run 217)
+tree    baa5bbc9f517ed5dbb4d5d61bb0c211a44beead1   (git rev-parse <commit>:core)
 
 Beside core/, from the same commit and also unchanged (MANIFEST.txt lists each file's git blob id):
   dolphin-side/  files of her dolphin/Source/Core that core/ includes and Orca lacks, plus her
-                 Core/Brawlback headers and GekkoNet (MIT, its LICENSE kept; asio left out, unused
+                 Core/Brawlback headers and GekkoNet (BSD 2-Clause, its LICENSE kept; asio left out, unused
                  with GEKKONET_NO_ASIO)
   monocypher/    her dolphin/Externals/monocypher (Monocypher 4.0.2, LICENCE.md kept)
   enet-ipv6/     her dolphin/Externals/enet/ipv6

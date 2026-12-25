@@ -1,4 +1,4 @@
-# Her files outside core/, copied unchanged from 7ba262c1d4f7c8ed31139db08ec95dd8e6fa7839: git blob id, path here, path in her repo.
+# Her files outside core/, copied unchanged from fe8af732341377dfdeb89cd872cbff6bc293d6b6: git blob id, path here, path in her repo.
 # Tools/orca/bo-core-check.sh re-hashes each one.
 cf52aee9f318bca819af5304b6840af00ba73dff dolphin-side/Core/Brawlback/include/brawlback-common/.gitignore <- dolphin/Source/Core/Core/Brawlback/include/brawlback-common/.gitignore
 64257ac5670340d9727f481895a6bbb85f4e0a1c dolphin-side/Core/Brawlback/include/brawlback-common/BrawlbackConstants.h <- dolphin/Source/Core/Core/Brawlback/include/brawlback-common/BrawlbackConstants.h

@@ -107,10 +107,10 @@ check the filesystem, then generate the overlay from the original and the copy.
 python3 Tools/orca/make-card-overlay.py "$BASE_CARD" "$COPY" Data/Sys/Orca/BrawlOnline/card-overlay.bin
 ```
 
-For 7ba262c1d4 the base SHA-256 is `c0bb317ac40e50ab5fb30b0af42cfa292226088c7c8c016b330417dcf5c7043a`.
+For fe8af73234 the base SHA-256 is `c0bb317ac40e50ab5fb30b0af42cfa292226088c7c8c016b330417dcf5c7043a`.
 The Linux build of the packed plugin has SHA-256
-`75d9052a4fbb4f23dbaa53d8530b396b28dd5c1460fd8dcb8dc107b5825c97e6`.
-The 1312-sector overlay has SHA-256
-`2ff7e9b3b7fdb6236955ae23886a81b05892273494dbf00a507549a3c6901eaf`.
+`3af8bde06cf3af9161d44c1de8b0ea18655baab911fc49db72e82d34f5ffb011`.
+The 1316-sector overlay has SHA-256
+`3f036bfa88c35efa8727ee5857c56a1adb580c92e3fc4bfc3d4db7e6e13d1ae3`.
 Applying it to the base must reproduce the copy byte for byte, with SHA-256
-`f4f7d6898b5e9fab8feda4e55cdb76bf3aaed39f8871b6d4eb191dd28ee8559b`.
+`3591fabf239a4c07d98cd6f33695d8f29ed344c5bf5acaf96a52928b49aafa7a`.

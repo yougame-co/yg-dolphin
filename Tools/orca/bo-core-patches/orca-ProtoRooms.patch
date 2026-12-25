@@ -8,7 +8,7 @@
  #include "BrawlOnline/Rollback/ReplayRecorder.h"
  #include "Core/Rollback/MachineSession.h"
  #include "VideoCommon/OnScreenDisplay.h"
-@@ -1009,7 +1010,7 @@
+@@ -1009,6 +1010,6 @@
    b.searching = ms.state == Matchmaking::State::Initializing ||
                  ms.state == Matchmaking::State::Matchmaking ||
                  ms.state == Matchmaking::State::OpponentConnecting;
@@ -16,7 +16,6 @@
 +  const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
    b.session = lobby.active || (ms.state == Matchmaking::State::ConnectionSuccess);
    // A 2v2 party's pair room is the search's waiting room played together, no match (the
-   // launcher's "searching": Sarah's, 2026-11-03, it counts only in the queue).
 @@ -1430,7 +1431,7 @@
      return;
    }

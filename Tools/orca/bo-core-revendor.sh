@@ -16,7 +16,7 @@
 # pass (setup-hash barrier and a full match against stock), then commit.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-REPO=""; COMMIT=""; VERSION=""; RUN=""; GH_REPO=sarahkittyy/brawlonline.net
+REPO=""; COMMIT=""; VERSION=""; RUN=""; GH_REPO=$(sed -n '1s|.* github[.]com/\(.*\)[.]$|\1|p' Externals/BrawlOnlineCore/PIN.txt)  # Brawl Online's repository
 while [ $# -gt 0 ]; do case $1 in
   --repo) REPO=$2; shift 2;; --commit) COMMIT=$2; shift 2;; --version) VERSION=$2; shift 2;; --run) RUN=$2; shift 2;;
   *) echo "usage: $0 --repo <her client clone> [--commit <sha>] [--version x.y.z] [--run <n>]" >&2; exit 2;; esac; done

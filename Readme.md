@@ -26,6 +26,8 @@ rendering, with per-game profiles.
   testing and each subsystem.
 - **License:** like Dolphin, GPL-2.0-or-later, with per-file SPDX tags; in aggregate the repository
   is GPLv3-compatible ([COPYING](COPYING), [LICENSES/](LICENSES)).
+- **Brawl Online:** the Brawl Online build contains the online core of
+  [Brawl Online](https://brawlonline.net). [CREDITS.txt](CREDITS.txt) lists what comes from it and the licences.
 
 YG Dolphin is not affiliated with or endorsed by the Dolphin project or Nintendo. Dolphin's own
 readme follows.
