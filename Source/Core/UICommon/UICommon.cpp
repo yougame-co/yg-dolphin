@@ -4,8 +4,10 @@
 #include "UICommon/UICommon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <clocale>
 #include <cmath>
+#include <cstdio>
 #include <locale>
 #include <memory>
 #ifdef _WIN32
@@ -23,6 +25,7 @@
 #include "Common/Logging/LogManager.h"
 #include "Common/MathUtil.h"
 #include "Common/MsgHandler.h"
+#include "Common/Network.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
@@ -37,11 +40,16 @@
 #include "Core/HotkeyManager.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/STM/STM.h"
+#include "Core/Omc/CupLive.h"
+#include "Core/Omc/LocalPad.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/Sandbox.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/GCAdapter.h"
+#include "InputCommon/LocalInput.h"
 
 #include "UICommon/DiscordPresence.h"
 
@@ -123,6 +131,18 @@ static void RefreshConfig()
   Common::SetAbortOnPanicAlert(Config::Get(Config::MAIN_ABORT_ON_PANIC_ALERT));
 }
 
+void ReportInputMode()
+{
+  static bool reported = false;
+  if (InputCommon::VirtualPadOnly() && !reported)
+  {
+    reported = true;
+    std::fputs("orca input virtual-pad-only\n", stdout);
+    std::fflush(stdout);
+    NOTICE_LOG_FMT(COMMON, "orca input virtual-pad-only");
+  }
+}
+
 void Init()
 {
   Core::RestoreWiiSettings(Core::RestoreReason::CrashRecovery);
@@ -138,6 +158,11 @@ void Init()
   g_Config.Init();
   Discord::Init();
   Common::Log::LogManager::Init();
+  ReportInputMode();
+  if (InputCommon::LocalInputDisabled() && !InputCommon::VirtualPadOnly())
+    NOTICE_LOG_FMT(COMMON, "local input off (ORCA_NO_LOCAL_INPUT)");
+  if (Common::OfflineReplay())
+    NOTICE_LOG_FMT(COMMON, "replay offline (file source): network off");
   VideoBackendBase::ActivateBackend(Config::Get(Config::MAIN_GFX_BACKEND));
   Statistics::Init();
 
@@ -146,6 +171,8 @@ void Init()
 
 void Shutdown()
 {
+  // What is left of a finished match can take a minute to send. Closing the game doesn't wait for it.
+  Omc::CupLive::Drain(std::chrono::milliseconds(0));
   Config::RemoveConfigChangedCallback(s_config_changed_callback_id);
 
   Statistics::Shutdown();
@@ -183,7 +210,13 @@ void InitControllers(const WindowSystemInfo& wsi)
                                       "mappings intended for the default device may not work.");
   }
 
-  GCAdapter::Init();
+  // Orca: in a session the app's helper owns the GameCube adapter (Orca/Sandbox.h). A contract match
+  // reads it itself when the player's ports are set to it.
+  const bool match_adapter = Omc::WantsAdapter();
+  if (match_adapter)
+    GCAdapter::AlwaysWant();
+  if (match_adapter || Orca::Sandbox::AdapterAllowed(Orca::SessionActive()))
+    GCAdapter::Init();
   Pad::Initialize();
   Pad::InitializeGBA();
   Keyboard::Initialize();
@@ -484,6 +517,10 @@ void SetUserDirectory(std::string custom_path)
 
 bool TriggerSTMPowerEvent()
 {
+  // Orca: the power button would reach only this player's game; callers stop the core instead.
+  if (Orca::SessionActive())
+    return false;
+
   const auto ios = Core::System::GetInstance().GetIOS();
   if (!ios)
     return false;
