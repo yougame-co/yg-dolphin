@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <locale>
 #include <map>
 #include <mutex>
@@ -113,6 +114,16 @@ constexpr u32 EXTENDED_HEADER_VERSION = 1;  // Last changed in PR 12217
 constexpr u32 COMPRESSED_DATA_OFFSET = 0;
 
 constexpr u32 COOKIE_BASE = 0xBAADBABE;
+
+// Limits for the sizes a state file names, checked before anything is reserved for them.
+constexpr u32 MAX_VERSION_STRING = 1024;
+constexpr u64 MAX_STATE_SIZE = std::numeric_limits<u32>::max();  // s_last_state_size is a u32.
+constexpr u64 MAX_RECEIVED_STATE_SIZE = 512ull << 20;            // As Orca::Netplay's own limit.
+
+static u64 MaxStateSize(bool received)
+{
+  return received ? MAX_RECEIVED_STATE_SIZE : MAX_STATE_SIZE;
+}
 
 // Maps savestate versions to Dolphin versions.
 // Versions after 42 don't need to be added to this list,
@@ -521,11 +532,12 @@ static void SaveAsFromCore(Core::System& system, std::string filename, bool comp
   }
 }
 
-void SaveAs(Core::System& system, std::string filename, bool compress)
+void SaveAs(Core::System& system, std::string filename, bool compress, std::function<bool()> before)
 {
   Core::RunOnCPUThread(system, [&system, filename = std::move(filename), compress,
-                                lock = GetStateSaveTaskLock()]() mutable {
-    SaveAsFromCore(system, std::move(filename), compress);
+                                before = std::move(before), lock = GetStateSaveTaskLock()]() mutable {
+    if (!before || before())
+      SaveAsFromCore(system, std::move(filename), compress);
   });
 }
 
@@ -533,13 +545,13 @@ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
 {
   // Just read the first block, since it will contain the full revision string
   lzo_uint32 cur_len = 0;  // size of compressed bytes
-  lzo_uint new_len = 0;    // size of uncompressed bytes
-  Common::UniqueBuffer<u8> buffer(header.legacy_header.lzo_size);
+  Common::UniqueBuffer<u8> buffer(std::min(header.legacy_header.lzo_size, IN_LEN));
+  lzo_uint new_len = buffer.size();  // room in the buffer, then size of uncompressed bytes
 
-  if (!f.ReadArray(&cur_len, 1) || !f.ReadBytes(out, cur_len))
+  if (!f.ReadArray(&cur_len, 1) || cur_len > OUT_LEN || !f.ReadBytes(out, cur_len))
     return false;
 
-  const int res = lzo1x_decompress(out, cur_len, buffer.data(), &new_len, nullptr);
+  const int res = lzo1x_decompress_safe(out, cur_len, buffer.data(), &new_len, nullptr);
   if (res != LZO_E_OK)
   {
     // This doesn't seem to happen anymore.
@@ -550,7 +562,7 @@ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
   }
 
   // Read in cookie and string length
-  if (buffer.size() >= sizeof(StateHeaderVersion))
+  if (new_len >= sizeof(StateHeaderVersion))
   {
     memcpy(&header.version_header, buffer.data(), sizeof(StateHeaderVersion));
   }
@@ -558,12 +570,12 @@ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
   {
     PanicAlertFmtT("Internal LZO Error - failed to parse decompressed version cookie and version "
                    "string length ({0})",
-                   buffer.size());
+                   new_len);
     return false;
   }
 
   // Read in the string
-  if (buffer.size() >= sizeof(StateHeaderVersion) + header.version_header.version_string_length)
+  if (header.version_header.version_string_length <= new_len - sizeof(StateHeaderVersion))
   {
     header.version_string.assign(
         reinterpret_cast<char*>(buffer.data() + sizeof(StateHeaderVersion)),
@@ -572,7 +584,7 @@ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
   else
   {
     PanicAlertFmtT("Internal LZO Error - failed to parse decompressed version string ({0} / {1})",
-                   header.version_header.version_string_length, buffer.size());
+                   header.version_header.version_string_length, new_len);
     return false;
   }
 
@@ -580,7 +592,7 @@ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
 }
 
 static bool ReadStateHeaderFromFile(StateHeader& header, File::IOFile& f,
-                                    bool get_version_header = true)
+                                    bool get_version_header = true, bool received = false)
 {
   if (!f.IsOpen())
   {
@@ -599,6 +611,12 @@ static bool ReadStateHeaderFromFile(StateHeader& header, File::IOFile& f,
   if (!get_version_header)
     return true;
 
+  if (received && header.legacy_header.lzo_size != 0)
+  {
+    Core::DisplayMessage("The received state has an old format", 2000);
+    return false;
+  }
+
   if (header.legacy_header.lzo_size != 0)
   {
     // Parse out version from legacy LZO compressed states
@@ -610,6 +628,12 @@ static bool ReadStateHeaderFromFile(StateHeader& header, File::IOFile& f,
     if (!f.ReadArray(&header.version_header, 1))
     {
       Core::DisplayMessage("Failed to read state version header", 2000);
+      return false;
+    }
+
+    if (header.version_header.version_string_length > MAX_VERSION_STRING)
+    {
+      Core::DisplayMessage("State version string is too long", 2000);
       return false;
     }
 
@@ -663,6 +687,11 @@ u64 GetUnixTimeOfSlot(u32 slot)
 
 static bool DecompressLZ4(Common::UniqueBuffer<u8>& raw_buffer, u64 size, File::IOFile& f)
 {
+  if (size == 0)
+  {
+    PanicAlertFmt("State has no data");
+    return false;
+  }
   raw_buffer.reset(size);
 
   u64 total_bytes_read = 0;
@@ -681,15 +710,22 @@ static bool DecompressLZ4(Common::UniqueBuffer<u8>& raw_buffer, u64 size, File::
       return false;
     }
 
+    const auto max_decompress_size =
+        static_cast<int>(std::min((u64)LZ4_MAX_INPUT_SIZE, size - total_bytes_read));
+
+    if (compressed_data_len > LZ4_compressBound(max_decompress_size) ||
+        static_cast<u64>(compressed_data_len) > f.GetSize() - f.Tell())
+    {
+      PanicAlertFmt("State data length corrupted");
+      return false;
+    }
+
     Common::UniqueBuffer<char> compressed_data(compressed_data_len);
     if (!f.ReadBytes(compressed_data.get(), compressed_data_len))
     {
       PanicAlertFmt("Could not read state data");
       return false;
     }
-
-    const auto max_decompress_size =
-        static_cast<int>(std::min((u64)LZ4_MAX_INPUT_SIZE, size - total_bytes_read));
 
     int bytes_read = LZ4_decompress_safe(
         compressed_data.get(), reinterpret_cast<char*>(raw_buffer.data()) + total_bytes_read,
@@ -765,28 +801,51 @@ static bool ValidateHeaders(const StateHeader& header)
   return success;
 }
 
-static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data)
+static bool ReadExtendedHeader(StateExtendedHeader& extended_header, File::IOFile& f, bool received)
 {
-  File::IOFile f;
-  f.Open(filename, "rb");
-
-  StateHeader header;
-  if (!ReadStateHeaderFromFile(header, f) || !ValidateHeaders(header))
-    return;
-
-  StateExtendedHeader extended_header;
   if (!f.ReadArray(&extended_header.base_header, 1))
   {
     PanicAlertFmt("Unable to read state header");
-    return;
+    return false;
   }
   // If StateExtendedHeader is amended to include more than the base, add ReadBytes() calls here.
 
   if (extended_header.base_header.header_version != EXTENDED_HEADER_VERSION)
   {
     PanicAlertFmt("State header corrupted");
-    return;
+    return false;
   }
+
+  if (extended_header.base_header.uncompressed_size > MaxStateSize(received))
+  {
+    PanicAlertFmt("State size corrupted");
+    return false;
+  }
+  return true;
+}
+
+bool CheckReceivedHeaders(const std::string& filename)
+{
+  File::IOFile f(filename, "rb");
+  StateHeader header;
+  StateExtendedHeader extended_header;
+  return ReadStateHeaderFromFile(header, f, true, true) &&
+         ReadExtendedHeader(extended_header, f, true);
+}
+
+void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data,
+                       bool received)
+{
+  File::IOFile f;
+  f.Open(filename, "rb");
+
+  StateHeader header;
+  if (!ReadStateHeaderFromFile(header, f, true, received) || !ValidateHeaders(header))
+    return;
+
+  StateExtendedHeader extended_header;
+  if (!ReadExtendedHeader(extended_header, f, received))
+    return;
 
   Common::UniqueBuffer<u8> buffer;
 
@@ -814,6 +873,11 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
     }
 
     const auto size = static_cast<size_t>(file_size - header_len);
+    if (size > MaxStateSize(received))
+    {
+      PanicAlertFmt("State size corrupted");
+      return;
+    }
     buffer.reset(size);
 
     if (!f.ReadBytes(buffer.data(), size))
@@ -832,7 +896,7 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
   ret_data.swap(buffer);
 }
 
-static void LoadAsFromCore(Core::System& system, std::string filename)
+static void LoadAsFromCore(Core::System& system, std::string filename, bool received = false)
 {
   // Every path that loads a savestate file ends here (undo and "load last" too). A rollback
   // session's own snapshots load through LoadFromBufferForRollback instead.
@@ -859,7 +923,7 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   // brackets here are so buffer gets freed ASAP
   {
     Common::UniqueBuffer<u8> buffer;
-    LoadFileStateData(filename, buffer);
+    LoadFileStateData(filename, buffer, received);
 
     if (!buffer.empty())
     {
@@ -894,6 +958,10 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
     }
   }
 
+  // The others play on from this state. Without it this player can only leave.
+  if (received && !loaded_successfully)
+    Orca::Netplay::RefuseJoinState();
+
   if (s_on_after_load_callback)
     s_on_after_load_callback();
 }
@@ -913,8 +981,10 @@ void LoadAsAtBoot(Core::System& system, std::string filename)
   if (!CheckIfStateLoadIsAllowed(system, true))
     return;
 
-  Core::RunOnCPUThread(system, [&system, filename = std::move(filename)]() mutable {
-    LoadAsFromCore(system, std::move(filename));
+  // A boot under NetPlay has no other state than the host's.
+  Core::RunOnCPUThread(system, [&system, filename = std::move(filename),
+                                received = NetPlay::IsNetPlayRunning()]() mutable {
+    LoadAsFromCore(system, std::move(filename), received);
   });
 }
 

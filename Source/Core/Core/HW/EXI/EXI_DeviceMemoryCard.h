@@ -60,6 +60,9 @@ public:
   // not already registered first.
   static void Init(CoreTiming::CoreTimingManager& core_timing);
   static void Shutdown();
+  static void FlushHostCard(Core::System& system, void (*report)(const std::string&));
+  // Before a join stops the host's game. False means that a card file could not be written.
+  static bool KeepHostCards(Core::System& system);
 
   static std::pair<std::string /* path */, bool /* migrate */>
   GetGCIFolderPath(Slot card_slot, AllowMovieFolder allow_movie_folder, Movie::MovieManager& movie);

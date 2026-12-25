@@ -774,7 +774,7 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
     p.Do(id);
 
     auto& entry = GetEntry(id);
-    if (entry)
+    if (entry && index < m_bound_textures.size())
       m_bound_textures[index] = entry;
   }
 }

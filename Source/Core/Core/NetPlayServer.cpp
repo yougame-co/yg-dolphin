@@ -532,6 +532,8 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
   // force a ping on first netplay loop
   m_update_pings = true;
 
+  if (!new_player.IsHost())
+    m_guests.AdmitGuest();
   AssignNewUserAPad(new_player);
 
   // tell other players a new player joined
@@ -1543,6 +1545,8 @@ bool NetPlayServer::SetupNetSettings()
     else
     {
       device = Config::Get(Config::GetInfoForEXIDevice(slot));
+      if (!Orca::Netplay::DeviceAllowed(device))
+        device = ExpansionInterface::EXIDeviceType::None;
     }
     settings.exi_device[slot] = device;
   }
@@ -1880,6 +1884,10 @@ std::optional<SaveSyncInfo> NetPlayServer::CollectSaveSyncInfo()
     PanicAlertFmtT("Selected game doesn't exist in game list!");
     return std::nullopt;
   }
+
+  // Use the effective game settings before the host can open the card.
+  m_card_backup.BeforeStart(Orca::Netplay::Active() && m_dialog->IsHosting(),
+                            sync_info.game->GetPlatform(), sync_info.game->GetRegion(), m_settings);
 
   sync_info.has_wii_save = false;
   if (m_settings.savedata_load && (sync_info.game->GetPlatform() == DiscIO::Platform::WiiDisc ||

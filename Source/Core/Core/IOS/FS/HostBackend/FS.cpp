@@ -224,14 +224,18 @@ void HostFileSystem::SaveFst()
   {
     // This temporary file must be closed before it can be renamed.
     File::IOFile file{temp_path, "wb"};
-    if (!file.WriteArray(to_write.data(), to_write.size()))
+    if (!file.WriteArray(to_write.data(), to_write.size()) || !file.Close())
     {
+      Core::RecordWiiWriteFailure(m_root_path);
       PanicAlertFmt("IOS_FS: Failed to write new FST");
       return;
     }
   }
   if (!File::Rename(temp_path, dest_path))
+  {
+    Core::RecordWiiWriteFailure(m_root_path);
     PanicAlertFmt("IOS_FS: Failed to rename temporary FST file");
+  }
 }
 
 HostFileSystem::FstEntry* HostFileSystem::GetFstEntryForPath(const std::string& path)
@@ -392,6 +396,16 @@ void HostFileSystem::DoState(PointerWrap& p)
   }
 }
 
+bool HostFileSystem::FlushHostFiles()
+{
+  for (const Handle& handle : m_handles)
+  {
+    if (handle.host_file && (u8(handle.mode) & u8(Mode::Write)) && !handle.host_file->Flush())
+      return false;
+  }
+  return true;
+}
+
 void HostFileSystem::CloseHostFiles()
 {
   for (Handle& handle : m_handles)
@@ -451,12 +465,16 @@ ResultCode HostFileSystem::CreateFileOrDirectory(Uid uid, Gid gid, const std::st
     return ResultCode::AlreadyExists;
 
   if (!ReserveInode())
+  {
+    Core::RecordWiiWriteFailure(m_root_path);
     return ResultCode::FstFull;
+  }
 
   JournalFst();
-  const bool ok = is_file ? File::CreateEmptyFile(host_path) : File::CreateDir(host_path);
+  const bool ok = is_file ? File::IOFile(host_path, "wb").Close() : File::CreateDir(host_path);
   if (!ok)
   {
+    Core::RecordWiiWriteFailure(m_root_path);
     m_usage.reset();
     ERROR_LOG_FMT(IOS_FS, "Failed to create file or directory: {}", host_path);
     return ResultCode::UnknownError;
@@ -472,6 +490,8 @@ ResultCode HostFileSystem::CreateFileOrDirectory(Uid uid, Gid gid, const std::st
   child->data.gid = gid;
   child->data.attribute = attr;
   SaveFst();
+  if (is_file)
+    Core::NoteWiiSavePlaced(m_root_path, path);
   return ResultCode::Success;
 }
 
@@ -624,6 +644,7 @@ ResultCode HostFileSystem::Rename(Uid uid, Gid gid, const std::string& old_path,
     }
     else
     {
+      Core::RecordWiiWriteFailure(m_root_path);
       ERROR_LOG_FMT(IOS_FS, "Rename {} to {} - failed", host_old_path, host_new_path);
       return ResultCode::NotFound;
     }
@@ -645,6 +666,7 @@ ResultCode HostFileSystem::Rename(Uid uid, Gid gid, const std::string& old_path,
   }
 
   SaveFst();
+  Core::NoteWiiSavePlaced(m_root_path, new_path);
 
   return ResultCode::Success;
 }

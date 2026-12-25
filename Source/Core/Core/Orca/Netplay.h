@@ -7,7 +7,16 @@
 #include <string_view>
 
 #include "Common/CommonTypes.h"
+#include "DiscIO/Enums.h"
 
+namespace NetPlay
+{
+struct NetSettings;
+}
+namespace ExpansionInterface
+{
+enum class EXIDeviceType : int;
+}
 namespace sf
 {
 class Packet;
@@ -22,6 +31,17 @@ namespace Orca::Netplay
 {
 // ORCA_NETPLAY=1 and no rollback session.
 bool Active();
+
+// Owned by the server, which outlives the stop/reboot of a late join.
+class CardBackup
+{
+public:
+  void BeforeStart(bool host, DiscIO::Platform platform, DiscIO::Region region,
+                   const NetPlay::NetSettings& settings);
+
+private:
+  bool m_attempted = false;
+};
 
 // ENet's MTU in netplay mode: every datagram fits one direct-link payload (DirectLink::MAX_PAYLOAD,
 // less the tag byte) and the relay's batches stay small.
@@ -49,4 +69,12 @@ int JoinZstdLevel();
 bool PackJoinState(const std::string& path, sf::Packet& packet);
 // Joiner: `packet` (after the sub id) into the state file at `path`. False on any failure, or a state over 512 MB.
 bool UnpackJoinState(sf::Packet& packet, const std::string& path);
+// What a host may put in a card slot or serial port for every player: a memory card, an empty slot, or the microphone
+// and GBA cartridge a host can have in its settings. Not network adapters: they can't stay in sync either.
+bool DeviceAllowed(ExpansionInterface::EXIDeviceType device);
+// Player: takes out of the host's start settings what no host sends. False if there was any.
+bool CheckHostSettings(NetPlay::NetSettings& settings);
+// Joiner: what the host sent can't be used. Its Orca then leaves the room ("ended refused_state").
+void RefuseJoinState();
+bool JoinStateRefused();
 }  // namespace Orca::Netplay

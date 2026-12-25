@@ -8,18 +8,39 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/file.h>
+#endif
 
 #include <SFML/Network/Packet.hpp>
 #include <enet/enet.h>
+#include <xxh3.h>
 #include <zstd.h>
 
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/SFMLHelper.h"
+#include "Common/Random.h"
+#include "Common/ScopeGuard.h"
+#include "Common/StringUtil.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/HW/EXI/EXI.h"
+#include "Core/HW/EXI/EXI_Device.h"
 #include "Core/NetPlayCommon.h"
+#include "Core/NetPlayProto.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/SoloSave.h"
+#include "DiscIO/Enums.h"
 
 namespace Orca::Netplay
 {
@@ -32,7 +53,236 @@ enum class JoinCodec : u8
 };
 // A joiner never allocates more than this for a state (a Wii state is about 100 MB raw).
 constexpr u64 MAX_JOIN_STATE = 512ull * 1024 * 1024;
+
+namespace fs = std::filesystem;
+using Files = std::map<fs::path, std::pair<u64, u64>>;
+
+// Empty and missing cards are normal. A failed read is never an empty card.
+std::optional<Files> InspectCard(const fs::path& path, bool raw, const fs::path& stage = {})
+{
+  Files files;
+  std::error_code ec;
+  auto add = [&](const fs::path& file) {
+    if (!fs::is_regular_file(fs::symlink_status(file, ec)) || ec)
+      return false;
+    File::IOFile input(PathToString(file), "rb");
+    const auto size = input.GetSizeOnDisk();
+    if (!size)
+      return false;
+    // A zero-length or malformed GCI can persist next to a new valid save.
+    // Copy regular files as-is, without allocating their reported size.
+    File::IOFile output;
+    if (!stage.empty() && !output.Open(PathToString(stage / file.filename()), "wb"))
+      return false;
+    auto* digest = XXH3_createState();
+    if (!digest)
+      return false;
+    Common::ScopeGuard release([&] { XXH3_freeState(digest); });
+    XXH3_64bits_reset(digest);
+    std::vector<u8> buffer(64 * 1024);
+    for (u64 remaining = *size; remaining;)
+    {
+      const size_t count = static_cast<size_t>(std::min<u64>(remaining, buffer.size()));
+      if (!input.ReadBytes(buffer.data(), count) ||
+          (output.IsOpen() && !output.WriteBytes(buffer.data(), count)))
+        return false;
+      XXH3_64bits_update(digest, buffer.data(), count);
+      remaining -= count;
+    }
+    if (input.GetSizeOnDisk() != size || (output.IsOpen() && !SoloSave::SyncAndClose(output)))
+      return false;
+    files.emplace(file.filename(), std::pair{*size, XXH3_64bits_digest(digest)});
+    return true;
+  };
+  const auto type = fs::symlink_status(path, ec);
+  if (type.type() == fs::file_type::not_found)
+    return files;
+  if (ec)
+    return std::nullopt;
+  if (raw)
+  {
+    if (!add(path))
+      return std::nullopt;
+  }
+  else
+  {
+    if (!fs::is_directory(type))
+      return std::nullopt;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
+    {
+      if (Common::CaseInsensitiveEquals(PathToString(it->path().extension()), ".gci") &&
+          !add(it->path()))
+        return std::nullopt;
+    }
+    if (ec)
+      return std::nullopt;
+  }
+  return files;
+}
+
+// Only engine-created generations are eligible. Move them out of the numbered
+// set first, so an interrupted removal cannot block a later backup.
+bool Marked(const fs::path& path)
+{
+  std::error_code ec;
+  return fs::is_directory(fs::symlink_status(path, ec)) && !ec &&
+         fs::is_regular_file(fs::symlink_status(path / ".orca-card-backup", ec)) && !ec;
+}
+
+bool Retire(const fs::path& generation)
+{
+  if (!Marked(generation))
+    return false;
+  std::error_code ec;
+  const auto old = generation.parent_path() /
+                   fmt::format("old-{:08x}", Common::Random::GenerateValue<u32>());
+  if (!SoloSave::InstallHistory(generation, old))
+    return false;
+  fs::remove_all(old, ec);
+  return !ec;
+}
+
+bool CopyCard(const std::string& path, bool raw)
+{
+  std::error_code ec;
+  if (!InListing(path) || !InListing(path + ".orca-history/lock"))
+    return false;
+  const auto live = StringToPath(path);
+  const auto before = InspectCard(live, raw);
+  const auto history = StringToPath(path + ".orca-history");
+  if (!before || (before->empty() && !fs::exists(history, ec)))
+    return before.has_value() && !ec;
+  fs::create_directory(history, ec);
+  if (ec || !fs::is_directory(fs::symlink_status(history, ec)) || ec)
+    return false;
+  File::IOFile lock(PathToString(history / "lock"), "ab");
+  if (!lock)
+    return false;
+#ifndef _WIN32
+  if (flock(fileno(lock.GetHandle()), LOCK_EX | LOCK_NB) != 0)
+    return false;
+#endif
+  std::map<u64, fs::path> copies, recent;
+  std::set<u64> occupied;
+  for (fs::directory_iterator it(history, ec), end; !ec && it != end; it.increment(ec))
+  {
+    const auto name = PathToString(it->path().filename());
+    const bool protected_copy = name.starts_with("protected-");
+    const std::string_view prefix = protected_copy ? "protected-" : "save-";
+    u64 number = 0;
+    if (!name.starts_with(prefix) || !TryParse(name.substr(prefix.size()), &number) ||
+        name != fmt::format("{}{}", prefix, number))
+      continue;
+    if (Marked(it->path()))
+      (protected_copy ? recent : copies).emplace(number, it->path());
+    occupied.insert(number);
+  }
+  if (ec)
+    return false;
+
+  const auto inspect = [&](const fs::path& dir) {
+    return InspectCard(raw ? dir / live.filename() : dir, raw);
+  };
+  const auto pinned = history / "protected";
+  const auto previous = copies.empty() ? std::nullopt : inspect(copies.rbegin()->second);
+  const bool restored = Marked(pinned) && !before->empty() && inspect(pinned) == before;
+  const bool lost = previous && std::ranges::any_of(*previous, [&](const auto& entry) {
+    const auto current = before->find(entry.first);
+    return current == before->end() || current->second.first < entry.second.first;
+  });
+
+  // Protect the first and latest incidents independently. Never advance the
+  // numbered generation when a move fails, so the next launch can retry.
+  const auto protect = [&] {
+    if (!lost || restored)
+      return true;
+    auto prior = std::prev(copies.end());
+    const bool first = !fs::exists(pinned, ec);
+    const auto dest = first ? pinned : history / fmt::format("protected-{}", prior->first);
+    if (ec || !SoloSave::InstallHistory(prior->second, dest))
+      return false;
+    if (!first)
+      recent.emplace(prior->first, dest);
+    copies.erase(prior);
+    return true;
+  };
+
+  if (before->empty())
+  {
+    if (!protect())
+      return false;
+  }
+  else if (previous != before)
+  {
+    u64 next = copies.empty() ? 0 : copies.rbegin()->first;
+    if (!recent.empty())
+      next = std::max(next, recent.rbegin()->first);
+    do
+    {
+      if (next == std::numeric_limits<u64>::max())
+        return false;
+      ++next;
+    } while (occupied.contains(next));
+    const auto stage = history / fmt::format("writing-{:08x}", Common::Random::GenerateValue<u32>());
+    if (!fs::create_directory(stage, ec))
+      return false;
+    Common::ScopeGuard cleanup([&] { fs::remove_all(stage, ec); });
+    if (InspectCard(live, raw, stage) != before || inspect(stage) != before ||
+        InspectCard(live, raw) != before ||
+        !SoloSave::Write(PathToString(stage / ".orca-card-backup"), {}))
+      return false;
+    if (!protect())
+      return false;
+    const auto dest = history / fmt::format("save-{}", next);
+    if (!SoloSave::InstallHistory(stage, dest))
+      return false;
+    cleanup.Dismiss();
+    copies.emplace(next, dest);
+  }
+
+  // Retire only after successful verification and installation. An unmarked
+  // directory is never included in either set.
+  bool ok = true;
+  if (restored && !Retire(pinned))
+    ok = false;
+  if (!recent.empty() && !before->empty() && inspect(recent.rbegin()->second) == before)
+  {
+    if (!Retire(recent.rbegin()->second))
+      ok = false;
+    recent.erase(std::prev(recent.end()));
+  }
+  const auto prune = [&](auto& generations, size_t limit) {
+    while (generations.size() > limit)
+    {
+      if (!Retire(generations.begin()->second))
+        ok = false;
+      generations.erase(generations.begin());
+    }
+  };
+  prune(copies, 3);
+  prune(recent, 1);
+  return ok;
+}
 }  // namespace
+
+void CardBackup::BeforeStart(bool host, DiscIO::Platform platform, DiscIO::Region region,
+                             const NetPlay::NetSettings& settings)
+{
+  if (!host || platform != DiscIO::Platform::GameCubeDisc || std::exchange(m_attempted, true))
+    return;
+  using Device = ExpansionInterface::EXIDeviceType;
+  constexpr auto slot = ExpansionInterface::Slot::A;
+  const auto device = settings.exi_device[slot];
+  if (device != Device::MemoryCard && device != Device::MemoryCardFolder)
+    return;
+  const bool raw = device == Device::MemoryCard;
+  const int size = settings.memcard_size_override;
+  const u16 mbits = size >= 0 && size <= 4 ? static_cast<u16>(4 << size) : 128;
+  const auto path = raw ? Config::GetMemcardPath(slot, region, mbits) :
+                          Config::GetGCIFolderPath(slot, Config::ToGameCubeRegion(region));
+  if (!CopyCard(path, raw))
+    WARN_LOG_FMT(NETPLAY, "Could not back up the memory card before play.");
+}
 
 bool Active()
 {
@@ -79,7 +329,7 @@ u32 JoinWindow()
 {
   static const u32 window = [] {
     const std::string v = GetEnv("ORCA_JOIN_WINDOW");
-    const long long n = v.empty() ? 1024ll * 1024 : std::atoll(v.c_str());
+    const long long n = v.empty() ? 1024ll * 1024 : std::strtoll(v.c_str(), nullptr, 10);
     return n <= 0 ? 0u : static_cast<u32>(std::min<long long>(n, 8ll * 1024 * 1024));
   }();
   return window;
@@ -98,6 +348,62 @@ void SetRelayInUse(bool relay)
 bool RelayInUse()
 {
   return s_relay_in_use.load(std::memory_order_relaxed);
+}
+
+bool DeviceAllowed(ExpansionInterface::EXIDeviceType device)
+{
+  using ExpansionInterface::EXIDeviceType;
+  switch (device)
+  {
+  case EXIDeviceType::None:
+  case EXIDeviceType::Dummy:
+  case EXIDeviceType::MemoryCard:
+  case EXIDeviceType::MemoryCardFolder:
+  case EXIDeviceType::Microphone:
+  case EXIDeviceType::AGP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool CheckHostSettings(NetPlay::NetSettings& settings)
+{
+  bool allowed = true;
+  for (const auto slot : ExpansionInterface::SLOTS)
+  {
+    auto& device = settings.exi_device[slot];
+    if (DeviceAllowed(device))
+      continue;
+    ERROR_LOG_FMT(NETPLAY, "Orca netplay: the host's settings have device {} in slot {}",
+                  static_cast<int>(device), static_cast<int>(slot));
+    device = ExpansionInterface::EXIDeviceType::None;
+    allowed = false;
+  }
+  // It becomes part of a card's file name (NetPlayConfigLoader).
+  const auto regions = {DiscIO::Region::NTSC_J, DiscIO::Region::NTSC_U, DiscIO::Region::PAL,
+                        DiscIO::Region::DEV};
+  if (std::ranges::none_of(regions, [&](DiscIO::Region region) {
+        return settings.save_data_region == Config::GetDirectoryForRegion(region);
+      }))
+  {
+    ERROR_LOG_FMT(NETPLAY, "Orca netplay: the host's settings have no known save region");
+    settings.save_data_region = Config::GetDirectoryForRegion(DiscIO::Region::NTSC_U);
+    allowed = false;
+  }
+  return allowed;
+}
+
+static std::atomic<bool> s_join_state_refused{false};
+
+void RefuseJoinState()
+{
+  s_join_state_refused = true;
+}
+
+bool JoinStateRefused()
+{
+  return s_join_state_refused;
 }
 
 bool PackJoinState(const std::string& path, sf::Packet& packet)

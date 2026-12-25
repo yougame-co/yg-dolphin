@@ -32,6 +32,7 @@
 #include "Core/HW/Sram.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayProto.h"
 #include "Core/System.h"
 #include "DiscIO/Enums.h"
 
@@ -94,6 +95,44 @@ void CEXIMemoryCard::Init(CoreTiming::CoreTimingManager& core_timing)
         fmt::format("memcardTransferComplete{}", s_card_short_names[slot]),
         TransferCompleteCallback);
   }
+}
+
+void CEXIMemoryCard::FlushHostCard(Core::System& system, void (*report)(const std::string&))
+{
+  auto* device = system.GetExpansionInterface().GetDevice(Slot::A);
+  if (!device || (device->m_device_type != EXIDeviceType::MemoryCardFolder &&
+                  device->m_device_type != EXIDeviceType::MemoryCard))
+    return;
+  // EXIDevice_Create constructs exactly these pairs for the two device types.
+  auto* card = static_cast<CEXIMemoryCard*>(device);
+  if (device->m_device_type == EXIDeviceType::MemoryCardFolder)
+    return static_cast<GCMemcardDirectory*>(card->m_memory_card.get())->FlushToFile(report);
+  auto* file = static_cast<MemoryCard*>(card->m_memory_card.get());
+  if (!file->IsHost() || !file->IsDirty())
+    return;
+  report("saving");
+  report(file->KeepHostCard() ? "saved" : "save_failed");
+}
+
+bool CEXIMemoryCard::KeepHostCards(Core::System& system)
+{
+  bool ok = true;
+  for (const Slot slot : MEMCARD_SLOTS)
+  {
+    auto* device = system.GetExpansionInterface().GetDevice(slot);
+    if (!device || (device->m_device_type != EXIDeviceType::MemoryCardFolder &&
+                    device->m_device_type != EXIDeviceType::MemoryCard))
+      continue;
+    auto* card = static_cast<CEXIMemoryCard*>(device);
+    if (device->m_device_type == EXIDeviceType::MemoryCardFolder)
+    {
+      ok &= static_cast<GCMemcardDirectory*>(card->m_memory_card.get())->KeepHostCard();
+      continue;
+    }
+    auto* file = static_cast<MemoryCard*>(card->m_memory_card.get());
+    ok &= !file->IsHost() || file->KeepHostCard();
+  }
+  return ok;
 }
 
 void CEXIMemoryCard::Shutdown()
@@ -503,6 +542,15 @@ void CEXIMemoryCard::DoState(PointerWrap& p)
   // aligned with them).
   bool storeContents = m_system.GetMovie().IsMovieActive();
   p.Do(storeContents);
+
+  // Online, every player keeps the card this session gave them. Only a movie
+  // puts one in a state, and Orca records none online.
+  if (storeContents && p.IsReadMode() && NetPlay::IsNetPlayRunning())
+  {
+    ERROR_LOG_FMT(NETPLAY, "The state has a memory card in it. Aborting load state.");
+    p.SetVerifyMode();
+    return;
+  }
 
   if (storeContents)
   {

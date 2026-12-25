@@ -85,6 +85,7 @@ public:
   // Windows opens host files unshared: while the game has a NAND file open, nothing can read,
   // copy or delete it by path. These close (and so flush) every open host file, and reopen them
   // for the handles still open. Loading a keyframe's state reopens them itself.
+  bool FlushHostFiles();
   void CloseHostFiles();
   void ReopenHostFiles();
   void ReloadFst()
@@ -111,6 +112,7 @@ private:
   struct Handle
   {
     bool opened = false;
+    bool wrote_main_save = false;  // Host-only bookkeeping, never serialized.
     Mode mode = Mode::None;
     std::string wii_path;
     std::shared_ptr<File::IOFile> host_file;

@@ -3913,6 +3913,57 @@ TEST(OrcaDropIn, PacketFieldsRoundTrip)
   EXPECT_EQ(pending->history.size(), 3u);
 }
 
+namespace Orca::Test
+{
+void CheckVersusDropIn(const std::vector<Net::Pads>& log, int keyframe)
+{
+  const int live = static_cast<int>(log.size());
+  FakeNet net;
+  net.latency = 2;
+  auto config = DropInConfig(0, live);
+  config.start_pad = log.back()[0];
+  DropInPlayer host(config, net, 0, live);
+  // Model the menu's room-dependent writes as well as the SI pads. The solo host had
+  // one room player even while both local controllers were playing.
+  std::vector<u64> hashes;
+  for (int frame = 0; frame < live; ++frame)
+  {
+    host.game.SetPads(frame, log[frame]);
+    host.game.Run();
+    host.game.m_state = Mix(host.game.m_state, 1);
+    hashes.push_back(host.game.m_state);
+  }
+  host.session.SetLog(keyframe, {log.begin() + keyframe, log.end()});
+  host.session.AddPeer(1, live, keyframe);
+  DropInPlayer joiner(DropInConfig(1, keyframe), net, 1, keyframe);
+  joiner.seat = 1;
+  joiner.game.m_state = At(host.game.m_history, keyframe);
+  for (int tick = 0; tick < 300 && joiner.completed < live - 1; ++tick)
+  {
+    net.now = tick;
+    host.Tick(tick, 1);
+    for (int i = 0; i < 8 && joiner.completed < live - 1; ++i)
+    {
+      if (!joiner.Tick(tick, 1))
+        break;
+      const int frame = joiner.completed;
+      SCOPED_TRACE(frame);
+      int players = 0;
+      for (int seat = 0; seat < MAX_SEATS; ++seat)
+        players += joiner.session.Plugged(seat, frame);
+      EXPECT_EQ(players, 1);
+      EXPECT_EQ(log[frame][1], UNPLUGGED_PAD);
+      EXPECT_EQ(At(joiner.game.m_ran_pads, frame), log[frame]);
+      joiner.game.m_state = Mix(joiner.game.m_state, players);
+      ASSERT_EQ(joiner.game.m_state, hashes[frame]);
+    }
+    ASSERT_TRUE(host.session.Error().empty()) << host.session.Error();
+    ASSERT_TRUE(joiner.session.Error().empty()) << joiner.session.Error();
+  }
+  EXPECT_EQ(joiner.completed, live - 1);
+}
+}  // namespace Orca::Test
+
 // The host plays solo; a friend loads the keyframe of frame 240, replays the host's frames since,
 // plugs in, both run identical frames with matching checksums, the friend leaves and the host plays
 // on alone; then a second friend joins from a later keyframe.

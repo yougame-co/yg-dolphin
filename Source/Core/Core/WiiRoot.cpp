@@ -3,6 +3,8 @@
 
 #include "Core/WiiRoot.h"
 
+#include <atomic>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,14 +21,17 @@
 #include "Core/Boot/Boot.h"
 #include "Core/CommonTitles.h"
 #include "Core/ConfigManager.h"
+#include "Core/HW/EXI/EXI_DeviceMemoryCard.h"
 #include "Core/HW/WiiSave.h"
 #include "Core/IOS/ES/ES.h"
 #include "Core/IOS/FS/FileSystem.h"
+#include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/Uids.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayClient.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/SysConf.h"
 #include "Core/System.h"
 
@@ -34,7 +39,10 @@ namespace Core
 {
 namespace FS = IOS::HLE::FS;
 
+static std::string s_temp_directory;
 static std::string s_temp_wii_root;
+static bool s_session_write_failed = false;
+static std::atomic<unsigned int> s_open_save_writers = 0;
 static std::string s_temp_redirect_root;
 static bool s_wii_root_initialized = false;
 static std::vector<IOS::HLE::FS::NandRedirect> s_nand_redirects;
@@ -87,13 +95,13 @@ static void RestoreFile(const std::string& path_in_nand)
     DeleteBackupFile(file_name);
 }
 
-static void CopySave(FS::FileSystem* source, FS::FileSystem* dest, const u64 title_id)
+static bool CopySave(FS::FileSystem* source, FS::FileSystem* dest, const u64 title_id)
 {
   dest->CreateFullPath(IOS::PID_KERNEL, IOS::PID_KERNEL, Common::GetTitleDataPath(title_id) + '/',
                        0, {FS::Mode::ReadWrite, FS::Mode::ReadWrite, FS::Mode::ReadWrite});
   const auto source_save = WiiSave::MakeNandStorage(source, title_id);
   const auto dest_save = WiiSave::MakeNandStorage(dest, title_id);
-  WiiSave::Copy(source_save.get(), dest_save.get());
+  return WiiSave::Copy(source_save.get(), dest_save.get()) == WiiSave::CopyResult::Success;
 }
 
 static bool CopyNandFile(FS::FileSystem* source_fs, const std::string& source_file,
@@ -123,6 +131,42 @@ static bool CopyNandFile(FS::FileSystem* source_fs, const std::string& source_fi
     return false;
 
   return true;
+}
+
+static std::map<u64, Orca::Netplay::SoloSave> s_solo_saves;
+// The host's title when its save can't be put back by the check above.
+static std::optional<u64> s_beside_title;
+
+void SeedNetplayWiiSaves(FS::FileSystem* source, FS::FileSystem* session,
+                         const BootSessionData& boot_session_data)
+{
+  const auto* settings = boot_session_data.GetNetplaySettings();
+  const auto& titles = boot_session_data.GetWiiSyncTitles();
+  const bool track = !s_temp_directory.empty() && settings && settings->is_hosting &&
+                     settings->savedata_load && titles.size() == 1 &&
+                     Orca::Netplay::SoloSaveTitle(titles.front()) &&
+                     !boot_session_data.GetWiiSyncFS() && Orca::Netplay::SaveHost();
+  s_solo_saves.clear();
+  s_beside_title.reset();
+  if (WiiRootIsTemporary() && settings && settings->is_hosting && titles.size() == 1 && !track)
+    s_beside_title = titles.front();
+  for (const u64 title : titles)
+  {
+    INFO_LOG_FMT(CORE, "Wii Save Init: Copying {0:016x}.", title);
+    if (track)
+      s_solo_saves.try_emplace(title,
+                               Common::GetTitleDataPath(title, Common::FromWhichRoot::Configured));
+    const bool copied = CopySave(source, session, title);
+    if (track && !s_solo_saves.at(title).CheckWiiSeed(
+                     Common::GetTitleDataPath(title, Common::FromWhichRoot::Session), copied))
+    {
+      WARN_LOG_FMT(CORE, "Host save: incomplete or unreadable seed for {:016x}, keeping original",
+                   title);
+      s_solo_saves.erase(title);
+      s_beside_title = title;
+      Orca::Netplay::WarnSaveFailed();
+    }
+  }
 }
 
 static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
@@ -167,7 +211,6 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
       (movie.IsMovieActive() && !movie.IsStartingFromClearSave()))
   {
     auto* sync_fs = boot_session_data.GetWiiSyncFS();
-    auto& sync_titles = boot_session_data.GetWiiSyncTitles();
 
     auto* source_fs = sync_fs ? sync_fs : configured_fs.get();
     INFO_LOG_FMT(CORE, "Wii Save Init: Copying from {} to session_fs.",
@@ -181,11 +224,7 @@ static void InitializeDeterministicWiiSaves(FS::FileSystem* session_fs,
     }
     else
     {
-      for (const u64 title : sync_titles)
-      {
-        INFO_LOG_FMT(CORE, "Wii Save Init: Copying {0:016x}.", title);
-        CopySave(source_fs, session_fs, title);
-      }
+      SeedNetplayWiiSaves(source_fs, session_fs, boot_session_data);
     }
 
     // Copy Mii data
@@ -222,11 +261,127 @@ static void MoveToBackupIfExists(const std::string& path)
   }
 }
 
-void InitializeWiiRoot(bool use_temporary)
+// The part of `path` after the tracked title's data directory. Empty for any other file.
+static std::string TrackedSaveFile(const std::string& root, const std::string& path)
+{
+  if (s_solo_saves.empty() || root != Common::RootUserPath(Common::FromWhichRoot::Session))
+    return {};
+  const auto data = Common::GetTitleDataPath(s_solo_saves.begin()->first) + "/";
+  return path.starts_with(data) ? path.substr(data.size()) : std::string{};
+}
+
+// A writable handle is not evidence of a write. Count only handles that
+// actually wrote main data, until IOS receives a real close from the game.
+bool TrackWiiSaveWriter(const std::string& root, const std::string& path, bool writing)
+{
+  const auto file = TrackedSaveFile(root, path);
+  if (file.empty() || file != Orca::Netplay::MainSaveFile(s_solo_saves.begin()->first))
+    return false;
+  if (writing)
+    ++s_open_save_writers;
+  else if (s_open_save_writers)
+    --s_open_save_writers;
+  Orca::Netplay::NoteSaveWrite();
+  return true;
+}
+
+bool WiiSaveOpen()
+{
+  return s_open_save_writers != 0;
+}
+
+// A game makes its first save by creating these files, or by moving finished ones in from /tmp.
+// Neither goes through a write to the main save.
+void NoteWiiSavePlaced(const std::string& root, const std::string& path)
+{
+  const auto file = TrackedSaveFile(root, path);
+  if (!file.empty() && (file == "banner.bin" ||
+                        file == Orca::Netplay::MainSaveFile(s_solo_saves.begin()->first)))
+    Orca::Netplay::NoteSaveWrite();
+}
+
+// Session files to the player's own storage. The caller has stopped the CPU.
+static bool KeepHostSaves(bool join)
+{
+  // Leave redirected saves and the shared Mii database alone.
+  if ((s_solo_saves.empty() && !s_beside_title) || !s_temp_nand_redirects.empty())
+    return true;
+  auto* ios = Core::System::GetInstance().GetIOS();
+  auto* fs = ios ? static_cast<FS::HostFileSystem*>(ios->GetFS().get()) : nullptr;
+  // Flush open handles and release Windows sharing locks for the snapshot.
+  if (fs)
+  {
+    if (!fs->FlushHostFiles())
+      s_session_write_failed = true;
+    fs->CloseHostFiles();
+  }
+  bool ok = true;
+  // The last close can itself be the first indication that the disk filled up.
+  if (!s_solo_saves.empty() && (s_open_save_writers || s_session_write_failed))
+  {
+    WARN_LOG_FMT(CORE, "Host save refused: {}",
+                 s_open_save_writers ? "main save written without game close" :
+                                       "session write or flush failed");
+    if (!join)
+      Orca::Netplay::WarnSaveFailed();
+    ok = false;
+  }
+  else
+  {
+    for (auto& [title, save] : s_solo_saves)
+      ok &= save.KeepWii(title, Common::GetTitleDataPath(title, Common::FromWhichRoot::Session), join);
+  }
+  if (s_beside_title)
+  {
+    Orca::Netplay::SoloSave(
+        Common::GetTitleDataPath(*s_beside_title, Common::FromWhichRoot::Configured))
+        .KeepBeside(Common::GetTitleDataPath(*s_beside_title, Common::FromWhichRoot::Session));
+  }
+  if (fs)
+    fs->ReopenHostFiles();
+  return ok;
+}
+
+bool KeepWiiSavesForJoin()
+{
+  return KeepHostSaves(true);
+}
+
+bool KeepSavesForJoin(System& system)
+{
+  // The host asked this before the pause. The game may have begun a save since then.
+  return Orca::Netplay::SavesQuiet() && KeepWiiSavesForJoin() &&
+         ExpansionInterface::CEXIMemoryCard::KeepHostCards(system);
+}
+
+void RecordWiiWriteFailure(const std::string& root)
+{
+  // IOS can replace the entire HostFileSystem during a boot. Keep this on the root,
+  // independent of the handle, IOS instance and any loaded save state.
+  if (WiiRootIsTemporary() && root == Common::RootUserPath(Common::FromWhichRoot::Session))
+    s_session_write_failed = true;
+}
+
+bool InitializeWiiRoot(bool use_temporary, u64 netplay_title)
 {
   ASSERT(!s_wii_root_initialized);
 
-  if (use_temporary)
+  if (use_temporary && Orca::Netplay::SoloSaveTitle(netplay_title))
+  {
+    // A second engine can start in this same user folder. Never rename, read or
+    // clean up another boot's NAND or redirects, even if that boot crashed.
+    const auto directory = Orca::Netplay::BeginWiiSession();
+    if (!directory)
+    {
+      ERROR_LOG_FMT(IOS_FS, "Cannot create a private Wii session directory");
+      return false;
+    }
+    s_temp_directory = *directory;
+    s_temp_redirect_root = s_temp_directory + "/Redirect/";
+    File::SetUserPath(D_SESSION_WIIROOT_IDX, s_temp_directory + "/Wii/");
+    INFO_LOG_FMT(IOS_FS, "Using private Wii session directory");
+  }
+  else if (use_temporary)
   {
     s_temp_wii_root = File::GetUserPath(D_USER_IDX) + "WiiSession" DIR_SEP;
     s_temp_redirect_root = File::GetUserPath(D_USER_IDX) + "RedirectSession" DIR_SEP;
@@ -245,12 +400,24 @@ void InitializeWiiRoot(bool use_temporary)
   }
 
   s_nand_redirects.clear();
+  s_session_write_failed = false;
+  s_open_save_writers = 0;
   s_wii_root_initialized = true;
+  return true;
 }
 
 void ShutdownWiiRoot()
 {
-  if (WiiRootIsTemporary())
+  s_solo_saves.clear();
+  s_beside_title.reset();
+  if (!s_temp_directory.empty())
+  {
+    Orca::Netplay::EndWiiSession(s_temp_directory);
+    s_temp_directory.clear();
+    s_temp_redirect_root.clear();
+    s_temp_nand_redirects.clear();
+  }
+  else if (WiiRootIsTemporary())
   {
     File::DeleteDirRecursively(s_temp_wii_root);
     s_temp_wii_root.clear();
@@ -270,7 +437,7 @@ bool WiiRootIsInitialized()
 
 bool WiiRootIsTemporary()
 {
-  return !s_temp_wii_root.empty();
+  return !s_temp_directory.empty() || !s_temp_wii_root.empty();
 }
 
 void BackupWiiSettings()
@@ -393,7 +560,7 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
     return;
 
   // In TAS mode, copy back always.
-  // In Netplay, only copy back when we're the host and writing back is enabled.
+  // The full netplay copy (including redirects and Miis) requires explicit write permission.
   const bool wii_root_is_temporary = WiiRootIsTemporary();
   const auto* netplay_settings = boot_session_data.GetNetplaySettings();
   const bool is_netplay_write = netplay_settings && netplay_settings->savedata_write;
@@ -407,6 +574,18 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
                cleanup_required, wii_root_is_temporary, !!netplay_settings, is_netplay_write,
                is_netplay_host);
 
+  // The two titles whose finished save we can recognise go back by a checked swap,
+  // with and without friends. Never by the copy below, which deletes the old save first.
+  const bool host_save = wii_root_is_temporary && is_netplay_host &&
+                         Orca::Netplay::SaveHost() && !boot_session_data.GetWiiSyncTitles().empty() &&
+                         Orca::Netplay::SoloSaveTitle(boot_session_data.GetWiiSyncTitles().front()) &&
+                         s_temp_nand_redirects.empty();
+  // Before a join the save already went back, together with the state the game resumes from.
+  if (wii_root_is_temporary && is_netplay_host && (host_save || !cleanup_required) &&
+      !Orca::Netplay::JoinStop())
+  {
+    KeepHostSaves(false);
+  }
   if (!cleanup_required)
     return;
 
@@ -442,6 +621,8 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
   for (const u64 title_id :
        (copy_all ? ios->GetESCore().GetInstalledTitles() : boot_session_data.GetWiiSyncTitles()))
   {
+    if (host_save && Orca::Netplay::SoloSaveTitle(title_id))
+      continue;
     INFO_LOG_FMT(CORE, "Wii FS Cleanup: Copying {0:016x}.", title_id);
 
     const auto session_save = WiiSave::MakeNandStorage(ios->GetFS().get(), title_id);

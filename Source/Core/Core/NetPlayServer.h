@@ -22,6 +22,8 @@
 #include "Common/Timer.h"
 #include "Common/TraversalClient.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/Netplay.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/SyncIdentifier.h"
 #include "UICommon/NetPlayIndex.h"
 
@@ -55,6 +57,7 @@ public:
   bool StartGame();
   bool RequestStartGame();
   void AbortGameStart();
+  Orca::Netplay::GuestHistory& Guests() { return m_guests; }
   // Orca netplay: drop the player connected from 127.0.0.1:`port` now, as if ENet had timed them out (their
   // controllers go idle and the game goes on). Any thread; the server thread does it on its next pass.
   void DropOrcaPeerAtPort(u16 port);
@@ -126,6 +129,8 @@ private:
     std::string title;
   };
 
+  Orca::Netplay::GuestHistory m_guests;
+
   bool SetupNetSettings();
   std::optional<SaveSyncInfo> CollectSaveSyncInfo();
   bool SyncSaveData(const SaveSyncInfo& sync_info);
@@ -175,6 +180,7 @@ private:
   PlayerId GiveFirstAvailableIDTo(ENetPeer* player);
 
   NetSettings m_settings;
+  Orca::Netplay::CardBackup m_card_backup;
 
   bool m_is_running = false;
   bool m_do_loop = false;

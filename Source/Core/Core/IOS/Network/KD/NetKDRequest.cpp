@@ -173,17 +173,20 @@ NetKDRequestDevice::NetKDRequestDevice(EmulationKernel& ios, const std::string& 
   m_handle_mail = !ios.GetIOSC().IsUsingDefaultId() && !m_send_list.IsDisabled();
   m_scheduler_work_queue.Reset("WiiConnect24 Scheduler Worker");
 
-  // Orca: no wall-clock scheduled mail or downloads in a rollback session (they would touch the NAND
-  // from a host thread at host-dependent times).
-  if (!Common::OfflineReplay() && !Orca::SessionActive())
-    m_scheduler_timer_thread = std::thread([this] { SchedulerTimer(); });
+  // Orca: the scheduler never starts. No mail or download runs in any game, whatever the settings
+  // say.
 }
 
 std::optional<IPCReply> NetKDRequestDevice::RefuseInSession(const IOCtlRequest& request)
 {
   if (!Common::OfflineReplay() && !Orca::SessionActive())
     return std::nullopt;
-  INFO_LOG_FMT(IOS_WC24, "NET_KD_REQ: refused in an Orca session (ioctl {:#x})", request.request);
+  return Refuse(request);
+}
+
+IPCReply NetKDRequestDevice::Refuse(const IOCtlRequest& request)
+{
+  INFO_LOG_FMT(IOS_WC24, "NET_KD_REQ: refused, no Wii messages (ioctl {:#x})", request.request);
   if (request.buffer_out != 0 && request.buffer_out % 4 == 0 && request.buffer_out_size >= 4)
     WriteReturnValue(GetSystem().GetMemory(), NWC24::WC24_ERR_NETWORK, request.buffer_out);
   return IPCReply(IPC_SUCCESS);
@@ -948,6 +951,9 @@ IPCReply NetKDRequestDevice::HandleRequestRegisterUserId(const IOS::HLE::IOCtlRe
   const std::string serno = settings_reader.GetValue("SERNO");
   const std::string form_data = fmt::format("mlid=w{:016}&hdid={}&rgncd={}", m_config.Id(),
                                             m_ios.GetIOSC().GetDeviceId(), serno);
+  // Orca: IOCtl refuses this, but the number can be made after it looked and before this runs.
+  if (!m_ios.GetIOSC().IsUsingDefaultId())
+    return Refuse(request);
   const Common::HttpRequest::Response response = m_http.Post(m_config.GetAccountURL(), form_data);
 
   if (!response)
@@ -1077,6 +1083,9 @@ std::optional<IPCReply> NetKDRequestDevice::IOCtl(const IOCtlRequest& request)
     break;
 
   case IOCTL_NWC24_REQUEST_REGISTER_USER_ID:
+    // Orca: a console number of its own is registered on a server. All other answers are local.
+    if (!m_ios.GetIOSC().IsUsingDefaultId() && m_config.IsGenerated())
+      return Refuse(request);
     return LaunchAsyncTask(&NetKDRequestDevice::HandleRequestRegisterUserId, request);
 
   case IOCTL_NWC24_REQUEST_GENERATED_USER_ID:  // (Input: none, Output: 32 bytes)
@@ -1161,13 +1170,10 @@ std::optional<IPCReply> NetKDRequestDevice::IOCtl(const IOCtlRequest& request)
     break;
 
   case IOCTL_NWC24_CHECK_MAIL_NOW:
-    return LaunchAsyncTask(&NetKDRequestDevice::HandleNWC24CheckMailNow, request);
-
   case IOCTL_NWC24_DOWNLOAD_NOW_EX:
-    return LaunchAsyncTask(&NetKDRequestDevice::HandleNWC24DownloadNowEx, request);
-
   case IOCTL_NWC24_SEND_MAIL_NOW:
-    return LaunchAsyncTask(&NetKDRequestDevice::HandleNWC24SendMailNow, request);
+    // Orca: these would contact a server. The game is told at once that there is no network.
+    return Refuse(request);
 
   case IOCTL_NWC24_REQUEST_SHUTDOWN:
   {

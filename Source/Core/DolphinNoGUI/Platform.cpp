@@ -26,6 +26,7 @@
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Chat.h"
 #include "Core/Orca/Games/Brawl/NameTags.h"
@@ -56,6 +57,17 @@ void Platform::SetTitle(const std::string& title)
 
 void Platform::UpdateRunningFlag()
 {
+  // Window close and SIGTERM set a flag. Stop a netplay host on the
+  // main thread, before another room pass or the Wii power-button wait.
+  const bool shutdown = m_shutdown_requested.TestAndClear();
+  if (shutdown && m_netplay_pass && Orca::Netplay::RequestHostQuit())
+  {
+    Orca::Status::Stopping();
+    Core::Stop(Core::System::GetInstance());
+    Stop();
+    return;
+  }
+
   // Every main-loop pass comes through here, on the thread that owns the window: the stdio
   // bridge's heartbeat (the app stops an Orca that said it and then goes quiet). To the app, or a
   // test harness playing it (ORCA_TEST_COMMANDS: Tools/orca/stdio-app.py counts them).
@@ -65,6 +77,8 @@ void Platform::UpdateRunningFlag()
     Embed::Out(std::string(Orca::Bridge::HEARTBEAT_LINE));
   }
   ProcessEmbedCommands();
+  if (m_netplay_pass && !IsRunning())
+    return;
   if (m_netplay_pass)
     m_netplay_pass();
   // Keep shortcut edges live while paused or when the app supplies pad snapshots.
@@ -74,7 +88,7 @@ void Platform::UpdateRunningFlag()
   EndSoloPauseForDropIn();
   WatchRoomWhilePaused();
   UpdateTitle();
-  if (m_shutdown_requested.TestAndClear())
+  if (shutdown)
   {
     const auto& system = Core::System::GetInstance();
     const auto ios = system.GetIOS();
@@ -316,8 +330,12 @@ void Platform::ProcessEmbedCommands()
       // Stop at once, session or not: the app is closing the player or has died. Before the first
       // frame that is a stop, not a boot that failed (a Stop while shaders compile).
       Orca::Status::Stopping();
+      if (Orca::Netplay::RequestHostQuit())
+        Core::Stop(system);
       Broadcast::StopLive();
       Stop();
+      if (m_netplay_pass)
+        return;
     }
     else if (cmd == "broadcast")
     {

@@ -19,7 +19,8 @@ add_dolphin_test(ESFormatsTest IOS/ES/FormatsTest.cpp)
 add_dolphin_test(FileSystemTest IOS/FS/FileSystemTest.cpp)
 
 add_dolphin_test(OrcaSessionTest Orca/SessionTest.cpp)
-add_dolphin_test(OrcaNetplayTest Orca/NetplayTest.cpp)
+add_dolphin_test(OrcaNetplayTest Orca/NetplayTest.cpp Orca/JoinStateTest.cpp)
+target_link_libraries(OrcaNetplayTest PRIVATE LZO::LZO)
 add_dolphin_test(OrcaStatusTest Orca/StatusTest.cpp Orca/BootMemoryTest.cpp)
 if(NOT MSVC)
   set_property(SOURCE Orca/BootMemoryTest.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
@@ -140,6 +141,8 @@ add_dolphin_test(OrcaGraphicsSettingsTest Orca/GraphicsSettingsTest.cpp)
 add_dolphin_test(OrcaRumbleTest Orca/RumbleTest.cpp)
 add_dolphin_test(OrcaDeviceBudgetTest Orca/DeviceBudgetTest.cpp)
 add_dolphin_test(OrcaNandQuotaTest Orca/NandQuotaTest.cpp)
+add_dolphin_test(OrcaSoloSaveTest Orca/SoloSaveTest.cpp)
+add_dolphin_test(OrcaWiiMessagesTest Orca/WiiMessagesTest.cpp)
 
 add_dolphin_test(SkylandersTest IOS/USB/SkylandersTest.cpp)
 

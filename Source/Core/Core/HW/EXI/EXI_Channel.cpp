@@ -15,6 +15,7 @@
 #include "Core/HW/EXI/EXI_Device.h"
 #include "Core/HW/MMIO.h"
 #include "Core/Movie.h"
+#include "Core/NetPlayProto.h"
 #include "Core/System.h"
 
 namespace ExpansionInterface
@@ -250,6 +251,18 @@ void CEXIChannel::DoState(PointerWrap& p)
     std::unique_ptr<IEXIDevice>& device = m_devices[device_index];
     EXIDeviceType type = device->m_device_type;
     p.Do(type);
+
+    // Online, all players start with the same devices. The slot may only be
+    // empty: for a second after a join its card is out (see below).
+    if (p.IsReadMode() && NetPlay::IsNetPlayRunning() && type != device->m_device_type &&
+        type != EXIDeviceType::None)
+    {
+      ERROR_LOG_FMT(NETPLAY, "The state has device {} in slot {}/{}, not {}. Aborting load state.",
+                    static_cast<int>(type), m_channel_id, device_index,
+                    static_cast<int>(device->m_device_type));
+      p.SetVerifyMode();
+      return;
+    }
 
     if (type == device->m_device_type)
     {

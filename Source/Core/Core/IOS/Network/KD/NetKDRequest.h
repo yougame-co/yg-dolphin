@@ -32,10 +32,14 @@ public:
   IPCReply HandleNWC24DownloadNowEx(const IOCtlRequest& request);
   NWC24::ErrorCode KDDownload(const u16 entry_index, const std::optional<u8> subtask_id);
   IPCReply HandleNWC24CheckMailNow(const IOCtlRequest& request);
+  IPCReply HandleRequestRegisterUserId(const IOCtlRequest& request);
   ~NetKDRequestDevice() override;
 
   std::optional<IPCReply> IOCtl(const IOCtlRequest& request) override;
   void Update() override;
+
+  // Orca: always false, see the constructor.
+  bool SchedulerRuns() const { return m_scheduler_timer_thread.joinable(); }
 
 private:
   struct AsyncTask
@@ -63,6 +67,8 @@ private:
   // (its reply and the memory it writes would land at a host-dependent emulated time, and its result
   // would depend on each machine's network). Null outside a session.
   std::optional<IPCReply> RefuseInSession(const IOCtlRequest& request);
+  // Orca: the answer to every request that would contact a server: no network.
+  IPCReply Refuse(const IOCtlRequest& request);
 
   enum class CurrentFunction : u32
   {
@@ -95,7 +101,6 @@ private:
 
   IPCReply HandleNWC24SendMailNow(const IOCtlRequest& request);
   NWC24::ErrorCode KDCheckMail(u32* mail_flag, u32* interval);
-  IPCReply HandleRequestRegisterUserId(const IOCtlRequest& request);
   NWC24::ErrorCode KDSendMail();
 
   void LogError(ErrorType error_type, s32 error_code);

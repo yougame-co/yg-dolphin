@@ -40,10 +40,12 @@
 #include "Core/Orca/Netplay.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/YouGameRoom.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/TitleDatabase.h"
+#include "Core/WiiRoot.h"
 #include "DolphinNoGUI/Embed.h"
 #include "DolphinNoGUI/Platform.h"
 #include "UICommon/GameFile.h"
@@ -77,6 +79,8 @@ constexpr int MAX_DATAGRAM = 4096;
 // A player joining mid-game: how long the host waits for them once its game has stopped, before it
 // carries on alone from the same state.
 constexpr auto JOIN_WAIT = std::chrono::seconds(20);
+// How long a friend waits for the host's game to finish a save before they are turned away.
+constexpr auto SAVE_WAIT = std::chrono::seconds(10);
 // Datagrams a new seat sends while the host's game is still stopping, kept for when it is ready.
 constexpr size_t MAX_HELD = 512;
 
@@ -446,11 +450,16 @@ public:
     const auto now = Clock::now();
     if (m_ended)
       return;
+    std::string end_reason;
     {
       std::lock_guard lock(m_ui.m_lock);
-      if (!m_ui.m_end_reason.empty())
-        return Finish(m_ui.m_end_reason);
+      end_reason = m_ui.m_end_reason;
     }
+    // Core::Stop can dispatch jobs. Never hold the UI lock across it.
+    if (!end_reason.empty())
+      return Finish(end_reason);
+    if (m_joining && Orca::Netplay::JoinStateRefused())
+      return Finish("refused_state");
     const auto state = m_room->GetState();
     if (state == Orca::Net::RoomState::Ended)
     {
@@ -482,6 +491,7 @@ public:
           m_booted && m_rejoin == Rejoin::None)
       {
         m_rejoin_pending = true;
+        m_rejoin_pending_since = now;
       }
       if (event.kind == Orca::Net::PeerEvent::Kind::Left && event.seat == m_host_seat &&
           !m_booted)
@@ -531,6 +541,16 @@ public:
       {
         m_rejoin_pending = false;
       }
+      else if (!Orca::Netplay::SavesQuiet() || Core::WiiSaveOpen())
+      {
+        // Never stop the game in the middle of a save. The friend can try again.
+        if (now - m_rejoin_pending_since > SAVE_WAIT)
+        {
+          m_rejoin_pending = false;
+          NOTICE_LOG_FMT(NETPLAY, "Orca netplay: the game kept saving, so the friend was turned away");
+          Line("join_failed save");
+        }
+      }
       else if (!m_client->OrcaWaitingForInput())
       {
         m_rejoin_pending = false;
@@ -576,6 +596,7 @@ public:
       else if (m_joining && !m_following)
         Line(fmt::format("join_ms {} {}", Ms(now - m_opened_at), from_state ? "state" : "fresh"));
       m_rejoin = Rejoin::None;
+      Orca::Netplay::SetJoinStop(false);
       m_following = false;
       m_rejoin_tries = 0;
       auto boot = BootParameters::GenerateFromFile(pending->first, std::move(*pending->second));
@@ -601,6 +622,7 @@ public:
       }
       else
       {
+        Orca::Netplay::RequestHostQuit();
         m_platform.Stop();
       }
     }
@@ -642,6 +664,7 @@ public:
     }
     else if (word == "leave")
     {
+      // The app may send leave before quit, in a separate main-loop pass.
       Finish("left");
     }
     return true;
@@ -650,6 +673,7 @@ public:
   void Shutdown()
   {
     m_client.reset();
+    Orca::Netplay::SetSaveHost(nullptr);
     m_server.reset();
     m_tunnel.reset();
     // The others hear this player go now; the room's thread finishes its goodbye as it closes.
@@ -683,6 +707,9 @@ private:
     Core::TitleDatabase titles;
     m_server->ChangeGame(m_game->GetSyncIdentifier(), m_game->GetNetPlayName(titles));
     m_server->SetHostInputAuthority(false);
+    if (m_game->GetPlatform() == DiscIO::Platform::GameCubeDisc ||
+        Orca::Netplay::SoloSaveTitle(m_game->GetTitleID()))
+      Orca::Netplay::SetSaveHost(&m_server->Guests(), Line);
     SetBuffer(m_fixed_buffer ? *m_fixed_buffer : 2);
     m_tunnel = std::make_unique<Tunnel>(m_room, true, port, -1);
     if (!m_tunnel->Ok())
@@ -767,7 +794,11 @@ private:
       File::Delete(m_state_path);
     m_players_at_pause = static_cast<int>(m_client->GetPlayers().size());
     // zstd packs the raw state for the joiner; level 0 keeps the LZ4 file and LZO transport.
-    State::SaveAs(Core::System::GetInstance(), m_state_path, Orca::Netplay::JoinZstdLevel() == 0);
+    // The restarted game reads its save from the host's own storage, not from the state. So the save goes back in
+    // the same pause. If that fails there is no state, the friend is turned away and the game goes on.
+    State::SaveAs(Core::System::GetInstance(), m_state_path, Orca::Netplay::JoinZstdLevel() == 0, [] {
+      return Core::KeepSavesForJoin(Core::System::GetInstance());
+    });
     m_rejoin = Rejoin::Saving;
     m_rejoin_since = now;
   }
@@ -795,6 +826,8 @@ private:
         return;
       }
       Line(fmt::format("join_saved {} {}", Ms(now - m_join_t0), File::GetSize(m_state_path)));
+      m_server->Guests().AdmitGuest();
+      Orca::Netplay::SetJoinStop(true);
       m_rejoin = Rejoin::Stopping;
       m_rejoin_since = now;
       // The server tells every player to stop; UI::StopGame then stops this core (Pass).
@@ -942,6 +975,9 @@ private:
     if (m_ended)
       return;
     m_ended = true;
+    // Finish is terminal, unlike a normal stop to let a friend join.
+    if (Orca::Netplay::RequestHostQuit())
+      Core::Stop(Core::System::GetInstance());
     Line("ended " + reason);
     m_platform.Stop();
   }
@@ -984,6 +1020,7 @@ private:
   };
   std::atomic<Rejoin> m_rejoin{Rejoin::None};
   // A friend arrived mid-game; the rejoin starts once the CPU thread isn't waiting on input (Pass).
+  Clock::time_point m_rejoin_pending_since{};
   bool m_rejoin_pending = false;
   bool m_rejoin_waiting_logged = false;
   // Not the host: the host stopped the game to let a player in, and starts it again.

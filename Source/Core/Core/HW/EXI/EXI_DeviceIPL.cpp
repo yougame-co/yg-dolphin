@@ -411,8 +411,10 @@ u32 CEXIIPL::GetEmulatedTime(Core::System& system, u32 epoch)
     // let's keep time moving forward, regardless of what it starts at
     ltime += system.GetCoreTiming().GetTicks() / system.GetSystemTimers().GetTicksPerSecond();
   }
-  else if (NetPlay::IsNetPlayRunning())
+  else if (NetPlay::IsNetPlayRunning() || (Core::WantsDeterminism() && !Orca::SessionActive()))
   {
+    // Orca: a stop ends netplay a moment before the game. A game that asks for the time in between
+    // still gets the same clock. It used to end the whole program there.
     ltime = NetPlay_GetEmulatedTime();
 
     // let's keep time moving forward, regardless of what it starts at

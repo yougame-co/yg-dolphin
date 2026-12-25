@@ -249,6 +249,8 @@ protected:
 
   bool m_is_recording = false;
 
+  u64 m_initial_rtc = 0;
+
 private:
   enum class ConnectionState
   {
@@ -354,7 +356,6 @@ private:
   bool m_sync_ar_codes_complete = false;
   std::unordered_map<u32, sf::Packet> m_chunked_data_receive_queue;
 
-  u64 m_initial_rtc = 0;
   u32 m_timebase_frame = 0;
 
   std::unique_ptr<IOS::HLE::FS::FileSystem> m_wii_sync_fs;

@@ -52,6 +52,7 @@
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/RoomResilience.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/Probe.h"
@@ -87,6 +88,8 @@ struct KeyframeJob
 {
   std::thread thread;
   std::atomic<bool> done{false};
+  // CPU thread only. The last friend left while this was packing.
+  bool abandoned = false;
   bool ok = false;
   int frame = -1;
   Orca::Net::KeyframeInfo info;
@@ -154,6 +157,7 @@ struct Match
   bool reopen_join = false;
   int local_seat = 0;
   std::vector<int> co_seats;
+  Orca::UX::OrbCombo versus_combo;
   // The frame the current boundary completes (-1 at the first boundary).
   int running = -1;
 
@@ -970,7 +974,7 @@ void StepUnseen(Match& match)
     ShowFresh(match, "its unseen frames ran out");
 }
 
-void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
+void RunSolo(Match& match, const std::function<Pad(int)>& local_pad, bool local_versus = false)
 {
   // The local pad is read every frame, even when the frame doesn't use it, so the app's stream and
   // the input stats see each frame.
@@ -982,6 +986,11 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
     queue.pop_front();
     return pad;
   };
+  // From the capture boundary on, a joiner infers room ports from the solo log. Unplug
+  // SI-only P2 on the host too, both while packing and while an offer can use that keyframe.
+  const Orca::UX::VersusPadScope versus(
+      local_versus && match.local_seat == 0 && match.co_seats.empty() && !match.fresh &&
+      !match.doubles && (!match.job || match.job->abandoned) && !match.keyframe);
   Pad pad = sample(match.local_seat);
   const bool mask_start = match.doubles && !match.waiting.empty() &&
                           Orca::UX::Game().Read().OnTheMenus();
@@ -1006,6 +1015,8 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
   {
     pads.fill(Orca::Net::UNPLUGGED_PAD);
     pads[match.local_seat] = FreshPad(match, pad, frame);
+    if (const auto second = versus.Second(match.versus_combo))
+      pads[1] = Orca::Net::EncodePad(*second);
     for (const int seat : match.co_seats)
     {
       Pad co_pad = sample(seat);
@@ -1647,8 +1658,33 @@ void RetireReassignedCoSeats(Match& match, Orca::Net::YouGameRoom* test_room = n
   }
 }
 
+void ResetHostKeyframe(Match& match)
+{
+  match.keyframe.reset();
+  match.recovery_keyframe_from = -1;
+  match.batch.Clear();
+}
+
+bool RemoveWaitingSeat(Match& match, int seat)
+{
+  const bool removed = (match.waiting.erase(seat) + match.menu_waiting.erase(seat)) > 0;
+  if (removed && match.waiting.empty() && match.menu_waiting.empty())
+  {
+    // Nobody took this keyframe. Local P2 can play again immediately, so even a late
+    // completion must never be offered to the next friend.
+    if (match.keyframe)
+      DeleteStored(match, *match.keyframe);
+    ResetHostKeyframe(match);
+    match.keyframe_wanted = false;
+    if (match.job)
+      match.job->abandoned = true;
+  }
+  return removed;
+}
+
 void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test_room = nullptr,
-                std::optional<bool> test_menus = std::nullopt)
+                std::optional<bool> test_menus = std::nullopt,
+                const Orca::Net::PeerEvent* test_event = nullptr)
 {
   ++match.host_boundaries;
   match.doubles = test_room ? test_room->Doubles() : Orca::Online::RoomDoubles();
@@ -1679,8 +1715,10 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     match.menu_waiting.clear();
   }
   bool arrived = false;
-  for (const Orca::Net::PeerEvent& event :
-       (test_room ? test_room->TakePeerEvents() : Orca::Online::TakePeerEvents()))
+  const auto events = test_event ? std::vector{*test_event} :
+                      test_room  ? test_room->TakePeerEvents() :
+                                   Orca::Online::TakePeerEvents();
+  for (const Orca::Net::PeerEvent& event : events)
   {
     if (event.kind == Orca::Net::PeerEvent::Kind::Arrived)
     {
@@ -1744,8 +1782,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     }
     else if (event.kind == Orca::Net::PeerEvent::Kind::CoSeatLeft)
     {
-      match.waiting.erase(event.seat);
-      match.menu_waiting.erase(event.seat);
+      RemoveWaitingSeat(match, event.seat);
       match.plugging.erase(event.seat);
       match.seated.erase(event.seat);
       match.doubles_seats.erase(event.seat);
@@ -1754,7 +1791,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     }
     else if (event.kind == Orca::Net::PeerEvent::Kind::Left)
     {
-      const bool was_waiting = (match.waiting.erase(event.seat) + match.menu_waiting.erase(event.seat)) > 0;
+      const bool was_waiting = RemoveWaitingSeat(match, event.seat);
       match.plugging.erase(event.seat);
       match.doubles_seats.erase(event.seat);
       // Taken in (even if already unplugged and the host went solo): the app still hears it.
@@ -1847,7 +1884,12 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
     std::unique_ptr<KeyframeJob> job = std::move(match.job);
     if (job->thread.joinable())
       job->thread.join();
-    if (!job->ok && !job->refusal.empty())
+    if (job->abandoned)
+    {
+      if (job->ok)
+        DeleteStored(match, job->info);
+    }
+    else if (!job->ok && !job->refusal.empty())
     {
       // Refused for good (say, a signed-out ticket): another keyframe gets the same answer, so
       // whoever waits hears it now instead of after its join times out.
@@ -2221,11 +2263,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::YouGameRoom* test
   }
   // A joiner deletes the keyframe it loaded, so the next arrival gets a fresh one.
   if (match.waiting.empty())
-  {
-    match.keyframe.reset();
-    match.recovery_keyframe_from = -1;
-    match.batch.Clear();
-  }
+    ResetHostKeyframe(match);
 }
 
 // ---- A joining player ----
@@ -4643,7 +4681,9 @@ std::optional<int> Boundary(Core::System& system,
       HostEvents(system, match);
     if (!match.session)
     {
-      RunSolo(match, local_pad);
+      const bool local_versus = Orca::UX::Game().Read().LastSeen().local_versus &&
+                                !QueueOrSearch() && RoomRulesMode() == Orca::Engine::Mode::None;
+      RunSolo(match, local_pad, local_versus);
       // A fresh start's tail and unseen hold run unthrottled: their frames aren't this machine's
       // frame rate.
       if (!InTail(match) && !Unseen(match))
@@ -5754,7 +5794,7 @@ std::vector<unsigned> TraceRoomReopenForTest(const std::vector<std::chrono::seco
 
 std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<int>& co_seats,
     int frames, bool fresh_tail, const std::function<Pad(int)>& sample,
-    std::vector<Orca::Events::PortInfo>* ports)
+    std::vector<Orca::Events::PortInfo>* ports, bool local_versus, int keyframe)
 {
   Match match;
   match.co_seats = co_seats;
@@ -5763,10 +5803,71 @@ std::vector<Pads> PumpSoloSeatsForTest(Core::System& system, const std::vector<i
   if (fresh_tail)
     match.fresh.emplace();
   for (int frame = 0; frame < frames; ++frame)
-    RunSolo(match, sample);
+  {
+    if (frame == keyframe)
+    {
+      match.job = std::make_unique<KeyframeJob>();
+      match.job->frame = frame;
+    }
+    else if (match.job)
+    {
+      match.keyframe.emplace().frame = match.job->frame;
+      match.job.reset();
+    }
+    RunSolo(match, sample, local_versus);
+  }
   if (ports)
     *ports = PortsAt(match, frames);
   return match.log;
+}
+
+std::pair<int, std::vector<Pads>> PumpCanceledJoinForTest(
+    Core::System& system, Orca::Net::ReplayArchive replay, bool packing,
+    const std::function<Pad(int)>& sample, std::unique_ptr<Orca::Net::KeyframeStore> store)
+{
+  using Orca::Net::PeerEvent;
+  // Hold admission so we can inspect the actual capture before it passes to the session.
+  const bool paused = s_pausing.exchange(true);
+  const Common::ScopeGuard restore([paused] { s_pausing = paused; });
+  Match match;
+  match.port = std::make_unique<RingPort>(system, MAX_WINDOW);
+  match.store = std::move(store);
+  match.origin_frame = replay.first_frame;
+  match.replay = std::move(replay);
+  // The supplied history ends with the first capture, the cancellation and the new arrival.
+  const int first = match.replay.EndFrame() - 3;
+  match.running = first - 1;
+  match.log_base = first;
+  const Orca::Net::ReplayRecordingScope recording(&match.replay);
+  PeerEvent peer;
+  peer.seat = 1;
+  peer.name = "Friend";
+  HostEvents(system, match, nullptr, true, &peer);
+  if (!match.job || !match.job->thread.joinable())
+    return {-1, {}};
+  match.job->thread.join();
+  if (!match.job->ok)
+    return {-1, {}};
+  // Control when the CPU thread sees completion, independent of worker timing.
+  if (packing)
+    match.job->done = false;
+  else
+    HostEvents(system, match);
+  RunSolo(match, sample, true);
+  peer.kind = PeerEvent::Kind::Left;
+  HostEvents(system, match, nullptr, true, &peer);
+  RunSolo(match, sample, true);
+  if (match.job)
+    match.job->done = true;
+  peer.kind = PeerEvent::Kind::Arrived;
+  HostEvents(system, match, nullptr, true, &peer);
+  if (!match.job || !match.job->thread.joinable())
+    return {-1, std::move(match.log)};
+  match.job->thread.join();
+  const int captured = match.job->ok ? match.job->info.frame - first : -1;
+  for (int i = 0; i < 60; ++i)
+    RunSolo(match, sample, true);
+  return {captured, std::move(match.log)};
 }
 
 Pads PumpSoloRoomForTest(Core::System& system, Orca::Net::YouGameRoom& room)

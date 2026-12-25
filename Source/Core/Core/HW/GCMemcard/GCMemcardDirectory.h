@@ -33,7 +33,10 @@ public:
 
   static std::vector<std::string> GetFileNamesForGameID(const std::string& directory,
                                                         const std::string& game_id);
-  void FlushToFile();
+  void FlushToFile(void (*report)(const std::string&) = nullptr);
+  // Before a join restarts the host's game, while the CPU is paused. False means that the game
+  // must go on, because its save is only here. The next flush tries again.
+  bool KeepHostCard();
   void FlushThread();
   s32 Read(u32 src_address, s32 length, u8* dest_address) override;
   s32 Write(u32 dest_address, s32 length, const u8* src_address) override;
@@ -48,6 +51,7 @@ private:
   s32 DirectoryWrite(u32 dest_address, u32 length, const u8* src_address);
   inline void SyncSaves();
   bool SetUsedBlocks(int save_index);
+  bool WriteSaves(bool checked, bool join);
 
   u32 m_game_id;
   s32 m_last_block;

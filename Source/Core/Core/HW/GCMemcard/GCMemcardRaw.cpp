@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -30,13 +31,15 @@
 #include "Core/HW/EXI/EXI_DeviceIPL.h"
 #include "Core/HW/GCMemcard/GCMemcard.h"
 #include "Core/HW/Sram.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/System.h"
 
 #define SIZE_TO_Mb (1024 * 8 * 16)
 #define MC_HDR_SIZE 0xA000
 
 MemoryCard::MemoryCard(std::string filename, ExpansionInterface::Slot card_slot, u16 size_mbits)
-    : MemoryCardBase(card_slot, size_mbits), m_filename(std::move(filename))
+    : MemoryCardBase(card_slot, size_mbits), m_filename(std::move(filename)),
+      m_host(Orca::Netplay::SaveHost() && Orca::Netplay::InListing(m_filename))
 {
   File::IOFile file(m_filename, "rb");
   if (file)
@@ -48,7 +51,9 @@ MemoryCard::MemoryCard(std::string filename, ExpansionInterface::Slot card_slot,
     memset(&m_memcard_data[0], 0xFF, m_memory_card_size);
 
     INFO_LOG_FMT(EXPANSIONINTERFACE, "Reading memory card {}", m_filename);
-    file.ReadBytes(&m_memcard_data[0], m_memory_card_size);
+    m_host_readable = file.ReadBytes(&m_memcard_data[0], m_memory_card_size);
+    if (m_host && m_host_readable)
+      m_on_disk = Orca::Netplay::SoloSave::CardDigest({m_memcard_data.get(), m_memory_card_size});
   }
   else
   {
@@ -91,8 +96,48 @@ MemoryCard::~MemoryCard()
   }
 }
 
+bool MemoryCard::KeepHostCard()
+{
+  std::lock_guard host_lock(m_host_mutex);
+  if (!m_dirty.TestAndClear())
+    return true;
+  {
+    std::lock_guard l(m_flush_mutex);
+    memcpy(&m_flush_buffer[0], &m_memcard_data[0], m_memory_card_size);
+  }
+  const std::span<const u8> card(m_flush_buffer.get(), m_memory_card_size);
+  const u64 digest = Orca::Netplay::SoloSave::CardDigest(card);
+  if (m_on_disk == digest)
+    return true;
+  File::CreateFullPath(m_filename);
+  if (!m_host_readable || !Orca::Netplay::SoloSave::ReplaceCardFile(m_filename, card, m_on_disk))
+  {
+    m_dirty.Set();
+    WARN_LOG_FMT(NETPLAY, "Host save: could not replace the memory card file, kept the older one");
+    return false;
+  }
+  m_on_disk = digest;
+  NOTICE_LOG_FMT(NETPLAY, "Host save: kept the memory card file");
+  return true;
+}
+
 void MemoryCard::FlushThread()
 {
+  if (m_host)
+  {
+    Common::SetCurrentThreadName(fmt::format("Memcard {} host thread", m_card_slot).c_str());
+    auto wait = std::chrono::seconds(1);
+    while (!m_flush_trigger.WaitFor(wait))
+    {
+      // Never in the middle of a save, and not after a join has kept its card.
+      const bool due = IsDirty() && Orca::Netplay::SavesQuiet() && !Orca::Netplay::JoinStop();
+      wait = std::chrono::seconds(!due || KeepHostCard() ? 1 : 15);
+    }
+    if (!Orca::Netplay::JoinStop())
+      KeepHostCard();
+    return;
+  }
+
   if (!Config::Get(Config::SESSION_SAVE_DATA_WRITABLE))
   {
     return;
@@ -163,6 +208,7 @@ void MemoryCard::FlushThread()
 
 void MemoryCard::MakeDirty()
 {
+  Orca::Netplay::NoteSaveWrite();
   m_dirty.Set();
 }
 

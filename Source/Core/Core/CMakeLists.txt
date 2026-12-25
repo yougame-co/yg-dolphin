@@ -583,6 +583,8 @@ add_library(core
   Orca/Sandbox.h
   Orca/Netplay.cpp
   Orca/Netplay.h
+  Orca/SoloSave.cpp
+  Orca/SoloSave.h
   Orca/Status.cpp
   Orca/Status.h
   Orca/ThreadPriority.cpp
@@ -993,7 +995,7 @@ if(ORCA_BO_LIVE)
 endif()
 # The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
 if(WIN32)
-  target_link_libraries(core PRIVATE bcrypt psapi advapi32)
+  target_link_libraries(core PRIVATE bcrypt psapi advapi32 ktmw32)
 endif()
 
 if(LIBUDEV_FOUND)

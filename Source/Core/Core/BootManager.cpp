@@ -320,7 +320,9 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
 
   if (system.IsWii())
   {
-    Core::InitializeWiiRoot(Core::WantsDeterminism());
+    const auto title = boot->boot_session_data.GetNetplaySettings() ? StartUp.GetTitleID() : 0;
+    if (!Core::InitializeWiiRoot(Core::WantsDeterminism(), title))
+      return false;
     Orca::BootPhase::Mark(Orca::BootPhase::Phase::WiiRoot);
 
     // Ensure any new settings are written to the SYSCONF

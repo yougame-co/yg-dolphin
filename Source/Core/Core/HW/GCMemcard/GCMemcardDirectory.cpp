@@ -36,6 +36,7 @@
 #include "Core/HW/GCMemcard/GCMemcardUtils.h"
 #include "Core/HW/Sram.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/SoloSave.h"
 
 static const char* MC_HDR = "MC_SYSTEM_AREA";
 
@@ -276,7 +277,10 @@ void GCMemcardDirectory::FlushThread()
     if (m_exiting.TestAndClear())
       return;
     // no-op as long as signalled within flush_interval
-    while (m_flush_trigger.WaitFor(flush_interval))
+    // The host's card also waits for the end of a save, and a join has already kept it.
+    while (m_flush_trigger.WaitFor(flush_interval) ||
+           (Orca::Netplay::SaveHost() &&
+            (!Orca::Netplay::SavesQuiet() || Orca::Netplay::JoinStop())))
     {
       if (m_exiting.TestAndClear())
         return;
@@ -292,7 +296,9 @@ GCMemcardDirectory::~GCMemcardDirectory()
   m_flush_trigger.Set();
   m_flush_thread.join();
 
-  FlushToFile();
+  // What a game writes between the join's pause and the stop is part of no save.
+  if (!Orca::Netplay::JoinStop())
+    FlushToFile();
 }
 
 s32 GCMemcardDirectory::Read(u32 src_address, s32 length, u8* dest_address)
@@ -354,6 +360,7 @@ s32 GCMemcardDirectory::Read(u32 src_address, s32 length, u8* dest_address)
 
 s32 GCMemcardDirectory::Write(u32 dest_address, s32 length, const u8* src_address)
 {
+  Orca::Netplay::NoteSaveWrite();
   std::unique_lock l(m_write_mutex);
   if (length != 0x80)
     INFO_LOG_FMT(EXPANSIONINTERFACE, "Writing to {:#x}. Length: {:#x}", dest_address, length);
@@ -422,6 +429,7 @@ s32 GCMemcardDirectory::Write(u32 dest_address, s32 length, const u8* src_addres
 
 void GCMemcardDirectory::ClearBlock(u32 address)
 {
+  Orca::Netplay::NoteSaveWrite();
   if (address % Memcard::BLOCK_SIZE)
   {
     PanicAlertFmtT("GCMemcardDirectory: ClearBlock called with invalid block address");
@@ -623,10 +631,59 @@ bool GCMemcardDirectory::SetUsedBlocks(int save_index)
   return true;
 }
 
-void GCMemcardDirectory::FlushToFile()
+void GCMemcardDirectory::FlushToFile(void (*report)(const std::string&))
 {
   std::unique_lock l(m_write_mutex);
-  Memcard::DEntry invalid;
+  if (report)
+  {
+    if (std::ranges::none_of(m_saves, &Memcard::GCIFile::m_dirty))
+      return;
+    report("saving");
+  }
+  const bool ok = WriteSaves(report != nullptr, false);
+  if (report)
+    report(ok ? "saved" : "save_failed");
+#if _WRITE_MC_HEADER
+  u8 mc[BLOCK_SIZE * MC_FST_BLOCKS];
+  Read(0, BLOCK_SIZE * MC_FST_BLOCKS, mc);
+  File::IOFile hdrfile(m_save_directory + MC_HDR, "wb");
+  hdrfile.WriteBytes(mc, BLOCK_SIZE * MC_FST_BLOCKS);
+#endif
+}
+
+bool GCMemcardDirectory::KeepHostCard()
+{
+  std::unique_lock l(m_write_mutex);
+  if (std::ranges::none_of(m_saves, &Memcard::GCIFile::m_dirty))
+    return true;
+  const bool ok = WriteSaves(true, true);
+  // A retired entry has given up its blocks.
+  m_last_block = -1;
+  m_last_block_address = nullptr;
+  if (ok)
+    NOTICE_LOG_FMT(NETPLAY, "Host save: kept the memory card folder");
+  else
+    WARN_LOG_FMT(NETPLAY, "Host save: could not write the memory card folder");
+  return ok;
+}
+
+// `checked` never leaves a half-written or missing file behind. For a join the game may go on
+// afterwards, so whatever did not reach the disk stays marked for the next time.
+bool GCMemcardDirectory::WriteSaves(bool checked, bool join)
+{
+  bool ok = true;
+  const auto until = Orca::Netplay::SoloSave::CardRetryLimit();
+  std::vector<std::string> retire;
+  std::vector<std::string> gone;  // Files whose earlier contents are replaced or retired.
+  if (checked)
+  {
+    for (const auto& save : m_saves)
+    {
+      if (save.m_dirty && save.m_gci_header.m_gamecode == Memcard::DEntry::UNINITIALIZED_GAMECODE &&
+          !save.m_filename.empty())
+        retire.push_back(save.m_filename);
+    }
+  }
   for (Memcard::GCIFile& save : m_saves)
   {
     if (save.m_dirty)
@@ -634,8 +691,17 @@ void GCMemcardDirectory::FlushToFile()
       if (save.m_gci_header.m_gamecode != Memcard::DEntry::UNINITIALIZED_GAMECODE)
       {
         save.m_dirty = false;
+        const bool unnamed = save.m_filename.empty();
+        const auto failed = [&] {
+          ok = false;
+          if (join)
+            save.m_dirty = true;
+          if (join && unnamed)
+            save.m_filename.clear();
+        };
         if (save.m_save_data.empty())
         {
+          failed();
           // The save's header has been changed but the actual save blocks haven't been read/written
           // to
           // skip flushing this file until actual save data is modified
@@ -651,16 +717,49 @@ void GCMemcardDirectory::FlushToFile()
           // Check to see if another file is using the same name
           // This seems unlikely except in the case of file corruption
           // otherwise what user would name another file this way?
-          for (int j = 0; File::Exists(default_save_name) && j < 10; ++j)
+          // Reuse the exact pathname being replaced. A second file with the same
+          // identity could hide a later good save after an interrupted retirement.
+          const auto replacement = std::ranges::find(retire, default_save_name);
+          const bool replacing = replacement != retire.end();
+          if (replacing)
+            retire.erase(replacement);
+          for (int j = 0; !replacing && j < 10 && File::Exists(default_save_name); ++j)
           {
             default_save_name.insert(default_save_name.end() - 4, '0');
           }
-          if (File::Exists(default_save_name))
+          if (!replacing && File::Exists(default_save_name))
           {
+            if (checked)
+            {
+              failed();
+              continue;
+            }
             PanicAlertFmtT("Failed to find new filename.\n{0}\n will be overwritten",
                            default_save_name);
           }
           save.m_filename = default_save_name;
+        }
+        if (checked)
+        {
+          if (save.m_save_data.size() != save.m_gci_header.m_block_count)
+          {
+            failed();
+            continue;
+          }
+          const size_t size = save.m_save_data.size() * Memcard::BLOCK_SIZE;
+          std::vector<u8> bytes(Memcard::DENTRY_SIZE + size);
+          std::memcpy(bytes.data(), &save.m_gci_header, Memcard::DENTRY_SIZE);
+          std::memcpy(bytes.data() + Memcard::DENTRY_SIZE, save.m_save_data.data(), size);
+          // Only stage a file in the listing. Keep Dolphin's direct write for
+          // an explicitly configured external card or linked folder.
+          const bool written = Orca::Netplay::InListing(save.m_filename) ?
+                                   Orca::Netplay::SoloSave::WriteCardFile(save.m_filename, bytes, until) :
+                                   Orca::Netplay::SoloSave::Write(save.m_filename, bytes);
+          if (written)
+            gone.push_back(save.m_filename);
+          else
+            failed();
+          continue;
         }
         File::IOFile gci(save.m_filename, "wb");
         if (gci)
@@ -692,6 +791,8 @@ void GCMemcardDirectory::FlushToFile()
       {
         save.m_dirty = false;
         std::string& old_name = save.m_filename;
+        if (checked)
+          continue;
         std::string deleted_name = old_name + ".deleted";
         if (File::Exists(deleted_name))
           File::Delete(deleted_name);
@@ -699,6 +800,11 @@ void GCMemcardDirectory::FlushToFile()
         save.m_filename.clear();
         save.m_save_data.clear();
         save.m_used_blocks.clear();
+      }
+      else if (checked)
+      {
+        // Created and deleted in this session. No file on disk to retire.
+        save.m_dirty = false;
       }
     }
 
@@ -708,18 +814,38 @@ void GCMemcardDirectory::FlushToFile()
     // this ensures that the save data for all of the current games gci files are stored in the
     // savestate
     const u32 gamecode = Common::swap32(save.m_gci_header.m_gamecode.data());
-    if (gamecode != m_game_id && gamecode != 0xFFFFFFFF && !save.m_save_data.empty())
+    if (!join && gamecode != m_game_id && gamecode != 0xFFFFFFFF && !save.m_save_data.empty())
     {
       INFO_LOG_FMT(EXPANSIONINTERFACE, "Flushing savedata to disk for {}", save.m_filename);
       save.m_save_data.clear();
     }
   }
-#if _WRITE_MC_HEADER
-  u8 mc[BLOCK_SIZE * MC_FST_BLOCKS];
-  Read(0, BLOCK_SIZE * MC_FST_BLOCKS, mc);
-  File::IOFile hdrfile(m_save_directory + MC_HDR, "wb");
-  hdrfile.WriteBytes(mc, BLOCK_SIZE * MC_FST_BLOCKS);
-#endif
+  // Games can replace an old entry by creating a second one. An interrupted
+  // or failed replacement must not leave the player with neither file.
+  for (const auto& path : retire)
+  {
+    if (!ok)
+      break;
+    ok = Orca::Netplay::SoloSave::RetireCardFile(path, until);
+    if (ok)
+      gone.push_back(path);
+  }
+  if (!join)
+    return ok;
+  // The deleted entries let go of their files, or they would retire them again later.
+  for (Memcard::GCIFile& save : m_saves)
+  {
+    if (save.m_gci_header.m_gamecode != Memcard::DEntry::UNINITIALIZED_GAMECODE ||
+        save.m_filename.empty())
+      continue;
+    save.m_dirty = std::ranges::find(gone, save.m_filename) == gone.end();
+    if (save.m_dirty)
+      continue;
+    save.m_filename.clear();
+    save.m_save_data.clear();
+    save.m_used_blocks.clear();
+  }
+  return ok;
 }
 
 void GCMemcardDirectory::DoState(PointerWrap& p)

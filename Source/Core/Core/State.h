@@ -98,12 +98,21 @@ void Save(Core::System& system, u32 slot);
 void Load(Core::System& system, u32 slot);
 
 // `compress` false: the payload is written uncompressed (Orca netplay's join state, compressed once for sending).
-void SaveAs(Core::System& system, std::string filename, bool compress = true);
+// `before` runs in the same pause, just before the state is made. If it returns false, no state is written.
+void SaveAs(Core::System& system, std::string filename, bool compress = true,
+            std::function<bool()> before = {});
 void LoadAs(Core::System& system, std::string filename);
 // The state a game boots from (BootSessionData's savestate path). Unlike LoadAs this is allowed in
 // NetPlay: a boot state there is the one every player received before the start (Orca netplay's
 // join mid-game), so all of them boot from the same state.
 void LoadAsAtBoot(Core::System& system, std::string filename);
+
+// `received`: another player's Orca wrote the file. Only the format it writes today is read.
+// Whether such a file's headers are fine. Reads nothing else, and needs no running game.
+bool CheckReceivedHeaders(const std::string& filename);
+// The file's state data, or nothing if the file is refused.
+void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data,
+                       bool received);
 // True once every state save already asked for is written to its file. Never waits.
 bool SavesDone();
 

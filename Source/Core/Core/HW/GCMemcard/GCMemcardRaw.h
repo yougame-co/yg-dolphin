@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include "Common/Event.h"
@@ -22,6 +23,11 @@ public:
   ~MemoryCard() override;
   void FlushThread();
   void MakeDirty();
+  bool IsDirty() const { return m_dirty.IsSet(); }
+  bool IsHost() const { return m_host; }
+  // The app's own host: put the card back with a checked swap of the whole file.
+  // True if the player's file is this card now.
+  bool KeepHostCard();
 
   s32 Read(u32 src_address, s32 length, u8* dest_address) override;
   s32 Write(u32 dest_address, s32 length, const u8* src_address) override;
@@ -44,4 +50,10 @@ private:
   Common::Event m_flush_trigger;
   Common::Flag m_dirty;
   u32 m_memory_card_size;
+
+  // The host never writes into the player's file. It only swaps in a whole one.
+  bool m_host = false;
+  bool m_host_readable = true;
+  std::mutex m_host_mutex;
+  std::optional<u64> m_on_disk;  // Digest of the file as loaded or last written.
 };

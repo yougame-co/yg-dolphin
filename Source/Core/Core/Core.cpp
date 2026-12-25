@@ -52,6 +52,7 @@
 #include "Core/HW/CPU.h"
 #include "Core/HW/DSP.h"
 #include "Core/HW/EXI/EXI.h"
+#include "Core/HW/EXI/EXI_DeviceMemoryCard.h"
 #include "Core/HW/GBAPad.h"
 #include "Core/HW/GCKeyboard.h"
 #include "Core/HW/GCPad.h"
@@ -70,6 +71,7 @@
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Branding.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/SoloSave.h"
 #include "Core/Orca/UX/TextEntry.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/GDBStub.h"
@@ -685,6 +687,14 @@ static void EmuThreadBoot(Core::System& system, std::unique_ptr<BootParameters> 
 
   // Become the CPU thread.
   cpu_thread_func(system, savestate_path, delete_savestate);
+
+  // Same safe boundary as Wii cleanup, before settings, video and HW teardown.
+  const auto* settings = boot_session_data.GetNetplaySettings();
+  if (!system.IsWii() && settings && settings->is_hosting)
+  {
+    if (const auto report = Orca::Netplay::HostQuitReporter())
+      ExpansionInterface::CEXIMemoryCard::FlushHostCard(system, report);
+  }
 }
 
 static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot,
