@@ -684,6 +684,15 @@ TEST_F(PageTableHostMappingTest, RC)
   ExpectNotMapped(0x101f0000);
   expect_rc(0, 0);
 
+  // A speculative BO block following or linking a branch here must not set R or fill the TLB.
+  {
+    PowerPC::MMU::JitWarmReads reads(mmu);
+    EXPECT_FALSE(mmu.JitCache_TranslateAddress(0x101f0000).valid);
+    EXPECT_FALSE(mmu.TryReadInstruction(0x101f0000).valid);
+    EXPECT_FALSE(reads.Valid());
+  }
+  expect_rc(0, 0);
+
   // Automatically set R=1, C=0
   for (u32 i = 0; i < s_minimum_mapping_size; i += PowerPC::HW_PAGE_SIZE)
     mmu.Read<u32>(0x101f0000 + i);

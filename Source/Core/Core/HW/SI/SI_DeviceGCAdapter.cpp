@@ -5,12 +5,17 @@
 
 #include <cstring>
 
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+#include "BrawlOnline/Rollback/GameplayRollback.h"
+#endif
 #include "Common/CommonTypes.h"
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/GCPad.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/UX/DialogInput.h"
+#include "Core/Orca/UX/PadKeys.h"
 #include "Core/System.h"
 #include "InputCommon/GCAdapter.h"
 
@@ -36,13 +41,50 @@ GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
   // the remote controllers receive their status there as well
   if (!NetPlay::IsNetPlayRunning())
   {
-    pad_status = GCAdapter::Input(m_device_number);
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    if (!ReadBoPad(&pad_status))
+#endif
+      pad_status = GCAdapter::Input(m_device_number);
+  }
+
+  // Filter local input before recording it. Playback and scheduled rollback reads must see
+  // the original sample, regardless of which screen is open now. Keep calibration reads intact.
+  namespace Dialog = Orca::UX::DialogInput;
+  if (!NetPlay::IsNetPlayRunning() && !(pad_status.button & PAD_GET_ORIGIN) &&
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+      !Gprb::HostPadsScheduled() &&
+#endif
+      Dialog::Wanted(Dialog::Source::Adapter, m_device_number))
+  {
+    const u16 hidden = Dialog::Sample(Dialog::Source::Adapter, m_device_number, pad_status,
+                                      Dialog::InFront());
+    if ((hidden & Dialog::EVERY_BUTTON) == Dialog::EVERY_BUTTON)
+    {
+      // At rest, as this controller's calibration says.
+      pad_status.button = 0;
+      pad_status.stickX = m_origin.origin_stick_x;
+      pad_status.stickY = m_origin.origin_stick_y;
+      pad_status.substickX = m_origin.substick_x;
+      pad_status.substickY = m_origin.substick_y;
+      pad_status.triggerLeft = m_origin.trigger_left;
+      pad_status.triggerRight = m_origin.trigger_right;
+      pad_status.analogA = 0;
+      pad_status.analogB = 0;
+    }
+    else
+    {
+      pad_status.button &= static_cast<u16>(~hidden);
+      if (hidden & Orca::UX::PadKeys::STICK)
+      {
+        pad_status.stickX = m_origin.origin_stick_x;
+        pad_status.stickY = m_origin.origin_stick_y;
+      }
+    }
   }
 
   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
 
   // Our GCAdapter code sets PAD_GET_ORIGIN when a new device has been connected.
-  // Watch for this to calibrate real controllers on connection.
   if (pad_status.button & PAD_GET_ORIGIN)
     SetOrigin(pad_status);
 
