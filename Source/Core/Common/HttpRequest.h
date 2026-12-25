@@ -23,6 +23,7 @@ public:
   enum class AllowedReturnCodes : u8
   {
     Ok_Only,
+    Ok_Only_Private,  // Do not log the URL, error details or response body.
     All
   };
 

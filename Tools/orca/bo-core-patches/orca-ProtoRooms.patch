@@ -1,0 +1,48 @@
+--- a/core/src/Online/Rooms.cpp
++++ b/core/src/Online/Rooms.cpp
+@@ -44,6 +44,7 @@
+ #include "BrawlOnline/Online/Spectate.h"
+ #include "BrawlOnline/Online/User.h"
+ #include "BrawlOnline/Rollback/GameplaySession.h"
++#include "Core/Orca/BrawlOnline/ProtoBackend.h"
+ #include "BrawlOnline/Rollback/ReplayRecorder.h"
+ #include "Core/Rollback/MachineSession.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+@@ -1009,7 +1010,7 @@
+   b.searching = ms.state == Matchmaking::State::Initializing ||
+                 ms.state == Matchmaking::State::Matchmaking ||
+                 ms.state == Matchmaking::State::OpponentConnecting;
+-  const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++  const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+   b.session = lobby.active || (ms.state == Matchmaking::State::ConnectionSuccess);
+   // A 2v2 party's pair room is the search's waiting room played together, no match (the
+   // launcher's "searching": Sarah's, 2026-11-03, it counts only in the queue).
+@@ -1430,7 +1431,7 @@
+     return;
+   }
+   const Client::MatchState ms = Client::GetMatchState();
+-  const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++  const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+   if (!g.saw_session && ms.state == Matchmaking::State::ErrorEncountered)
+   {
+     // The players this one could not reach: the server names each pair to the whole room.
+@@ -1749,7 +1750,9 @@
+ 
+     // A 2v2 search or group runs (docs/design/2v2.md): the party's readies are then the
+     // session's, and the party is not left for the screens it shows meanwhile.
+-    const bool twos_busy = Client::SearchMode() == Matchmaking::Mode::Twos || Gprb::Session::GetLobby().active;
++    const auto search_mode = Client::SearchMode();
++    const bool twos_busy = (search_mode && Orca::BoProto::PropertiesFor(int(*search_mode)).twos_group) ||
++                           Orca::BoProto::Backend::GetLobby().active;
+     if (was_twos_busy && !twos_busy)
+     {
+       // The time away from the party's CSS counts from the search's or group's end (the game is
+@@ -1829,7 +1832,7 @@
+       for (const std::string& line : actions.notices)
+         Chat::AddNotice(line);
+       if (!actions.twos_off.empty())
+-        Gprb::Session::TwosMatchOff(actions.twos_off);
++        Orca::BoProto::Backend::TwosMatchOff(actions.twos_off);
+
+       // Chat's outgoing messages, signed and encrypted outside the room lock; a Brawl Mods
+       // room's requests; the waiting room's speed checks.
