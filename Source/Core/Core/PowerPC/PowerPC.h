@@ -187,6 +187,14 @@ struct PowerPCState
   u32 pagetable_base = 0;
   u32 pagetable_mask = 0;
 
+  // Rollback write marks (Rollback/WriteMarks.h): the map JIT stores mark, what turns a granule
+  // mark's address into its page byte's (WriteMarks::PageBias), a store counter (YG_WM_COUNT=1)
+  // and, for code compiled once (the asm routines), whether marks are on.
+  u8* write_mark_map = nullptr;
+  u64 write_mark_page_bias = 0;
+  u64 write_mark_count = 0;
+  u8 write_marks_on = 0;
+
   std::array<std::array<TLBEntry, TLB_SIZE / TLB_WAYS>, NUM_TLBS> tlb;
 
   InstructionCache iCache;

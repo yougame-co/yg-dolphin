@@ -3,8 +3,14 @@
 
 #include "VideoBackends/Vulkan/VideoBackend.h"
 
+#include <string>
+
+#include <fmt/format.h>
+
 #include "Common/Logging/LogManager.h"
 #include "Common/MsgHandler.h"
+
+#include "Core/Orca/BootPhase.h"
 
 #include "VideoBackends/Vulkan/CommandBufferManager.h"
 #include "VideoBackends/Vulkan/ObjectCache.h"
@@ -25,6 +31,52 @@
 
 namespace Vulkan
 {
+// Orca: the GPU to create the device on: the configured one (first when out of range), unless
+// nobody set Hardware/Adapter and the first is a CPU (software) device, such as llvmpipe or
+// lavapipe listed ahead of the real card: then the first non-CPU one. Logs the pick once, and
+// "software rendering: expect low fps" when every device is a CPU one.
+static size_t PickGPU(const VulkanContext::GPUList& gpus, int configured)
+{
+  size_t index = static_cast<size_t>(configured);
+  if (index >= gpus.size())
+    index = 0;
+  if (gpus.empty() || index != 0 || IsAdapterSetByPlayer())
+    return index;
+  const auto props = [&](size_t i) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(gpus[i], &p);
+    return p;
+  };
+  const VkPhysicalDeviceProperties first = props(0);
+  if (first.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
+    return index;
+  std::string why;
+  for (size_t i = 1; i < gpus.size() && why.empty(); ++i)
+  {
+    const VkPhysicalDeviceProperties p = props(i);
+    if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
+    {
+      index = i;
+      why = fmt::format("GPU 0 \"{}\" is a CPU (software) device; using GPU {} \"{}\", the first "
+                        "hardware one",
+                        first.deviceName, i, p.deviceName);
+    }
+  }
+  if (why.empty())
+  {
+    why = fmt::format("software rendering: expect low fps (GPU 0 \"{}\" is a CPU device and "
+                      "no hardware one among {})",
+                      first.deviceName, gpus.size());
+  }
+  static std::string s_logged;
+  if (why != s_logged)
+  {
+    s_logged = why;
+    NOTICE_LOG_FMT(VIDEO, "Orca: video adapter: {}", why);
+  }
+  return index;
+}
+
 void VideoBackend::InitBackendInfo(const WindowSystemInfo& wsi)
 {
   VulkanContext::PopulateBackendInfo(&g_backend_info);
@@ -44,12 +96,14 @@ void VideoBackend::InitBackendInfo(const WindowSystemInfo& wsi)
         if (!gpu_list.empty())
         {
           // Use the selected adapter, or the first to fill features.
-          size_t device_index = static_cast<size_t>(g_Config.iAdapter);
-          if (device_index >= gpu_list.size())
-            device_index = 0;
+          const size_t device_index = PickGPU(gpu_list, g_Config.iAdapter);
 
           VkPhysicalDevice gpu = gpu_list[device_index];
           VulkanContext::PhysicalDeviceInfo properties(gpu);
+          // Orca: name the GPU in use (Perf's info line would otherwise name GPU 0).
+          VkPhysicalDeviceProperties named;
+          vkGetPhysicalDeviceProperties(gpu, &named);
+          g_backend_info.AdapterName = named.deviceName;
           VulkanContext::PopulateBackendInfoFeatures(&g_backend_info, gpu, properties);
           VulkanContext::PopulateBackendInfoMultisampleModes(&g_backend_info, gpu, properties);
         }
@@ -158,11 +212,14 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
 
   // Since we haven't called InitializeShared yet, iAdapter may be out of range,
   // so we have to check it ourselves.
-  size_t selected_adapter_index = static_cast<size_t>(g_Config.iAdapter);
-  if (selected_adapter_index >= gpu_list.size())
-  {
+  if (static_cast<size_t>(g_Config.iAdapter) >= gpu_list.size())
     WARN_LOG_FMT(VIDEO, "Vulkan adapter index out of range, selecting first adapter.");
-    selected_adapter_index = 0;
+  const size_t selected_adapter_index = PickGPU(gpu_list, g_Config.iAdapter);
+  {
+    // Orca: name the GPU in use (Perf's info line would otherwise name GPU 0).
+    VkPhysicalDeviceProperties named;
+    vkGetPhysicalDeviceProperties(gpu_list[selected_adapter_index], &named);
+    g_backend_info.AdapterName = named.deviceName;
   }
 
   // Now we can create the Vulkan device. VulkanContext takes ownership of the instance and surface.
@@ -175,6 +232,8 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
     UnloadVulkanLibrary();
     return false;
   }
+
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoDevice);
 
   // Since VulkanContext maintains a copy of the device features and properties, we can use this
   // to initialize the backend information, so that we don't need to enumerate everything again.
@@ -208,6 +267,9 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
       return false;
     }
   }
+
+  if (swap_chain)
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoSwapchain);
 
   // Create command buffers. We do this separately because the other classes depend on it.
   g_command_buffer_mgr = std::make_unique<CommandBufferManager>(g_Config.bBackendMultithreading);
