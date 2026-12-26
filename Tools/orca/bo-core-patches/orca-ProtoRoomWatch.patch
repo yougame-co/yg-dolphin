@@ -1,0 +1,19 @@
+--- a/core/src/Online/RoomWatch.cpp
++++ b/core/src/Online/RoomWatch.cpp
+@@ -16,6 +16,7 @@
+ #include "Common/Logging/Log.h"
+ #include "BrawlOnline/Rollback/GameplayRollback.h"
+ #include "BrawlOnline/Rollback/GameplaySession.h"
++#include "Core/Orca/BrawlOnline/ProtoBackend.h"
+ #include "BrawlOnline/Rollback/PeerData.h"
+ #include "BrawlOnline/Rollback/ReplayFile.h"
+ #include "Core/Online/RoomWatchInput.h"
+@@ -659,7 +660,7 @@
+   while (!games.empty() && games.front().Done() && (games.size() > 1 || !room.room_in_game))
+     games.pop_front();
+   if (games.empty() || s.skip || room.screen != 3 || room.own_game || room.me_in_game || pv.active ||
+-      Session::GetLobby().active)
++      Session::GetLobby().active || Orca::BoProto::Backend::Active())
+   {
+     return out;
+   }

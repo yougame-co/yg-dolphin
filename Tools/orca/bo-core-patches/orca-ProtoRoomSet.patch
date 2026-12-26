@@ -1,0 +1,13 @@
+--- a/core/src/Online/OnlineClient.cpp
++++ b/core/src/Online/OnlineClient.cpp
+@@ -28,2 +28,3 @@
+ #include "BrawlOnline/Online/TagCheck.h"
++#include "Core/Orca/BrawlOnline/ProtoRoomSet.h"
+ #include "BrawlOnline/Online/User.h"
+@@ -207,4 +208,6 @@
+   match.room_pickers = room.room_pickers;
+   match.room_code = room.room_code;
++  // Ranked starts the room set before the backend sees this ticket.
++  Orca::BoProto::Backend::ValidateSet(match);
+   std::lock_guard gate(s_session_gate);
+   if (generation != s_generation)
