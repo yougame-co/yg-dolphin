@@ -1,0 +1,165 @@
+--- a/core/src/Online/User.cpp
++++ b/core/src/Online/User.cpp
+@@ -12,6 +12,7 @@
+ #include <fmt/format.h>
+ #include <picojson.h>
+
++#include "Core/Orca/BoProto/Account.h"
+ #include "Common/FileUtil.h"
+ #include "Common/HttpRequest.h"
+ #include "Common/Logging/Log.h"
+@@ -72,6 +73,19 @@
+     }
+   }
+   return User::GetDefaultChatMessages();
++}
++
++void WipeUser(UserInfo& info)
++{
++  using Orca::BoProto::WipeAccountString;
++  WipeAccountString(info.uid);
++  WipeAccountString(info.play_key);
++  WipeAccountString(info.display_name);
++  WipeAccountString(info.connect_code);
++  WipeAccountString(info.latest_version);
++  WipeAccountString(info.file_contents);
++  for (auto& message : info.chat_messages)
++    WipeAccountString(message);
+ }
+
+ struct Version
+@@ -117,6 +131,7 @@
+   StopWatcher();
+   if (m_refetch.joinable())
+     m_refetch.join();
++  WipeUser(m_info);
+ }
+
+ std::vector<std::string> User::GetDefaultChatMessages()
+@@ -126,17 +141,26 @@
+
+ bool User::AttemptLogin()
+ {
++  auto& account = Orca::BoProto::AppAccount();
++  const bool memory = account.InMemory();
+   std::string contents;
+-  if (!File::ReadFileToString(m_user_json_path, contents))
+-    return false;  // Not logged in yet (the file does not exist).
+-
+   picojson::value root;
+-  const std::string error = picojson::parse(root, contents);
+-  if (!error.empty() || !root.is<picojson::object>())
+-  {
+-    ERROR_LOG_FMT(NETPLAY, "Online: unable to parse {}: {}", m_user_json_path,
+-                  error.empty() ? "not a JSON object" : error);
+-    return false;
++  if (memory)
++  {
++    if (!account.Take(root))
++      return false;
++  }
++  else
++  {
++    if (account.Waiting() || !File::ReadFileToString(m_user_json_path, contents))
++      return false;
++    const std::string error = picojson::parse(root, contents);
++    if (!error.empty() || !root.is<picojson::object>())
++    {
++      ERROR_LOG_FMT(NETPLAY, "Online: unable to parse {}: {}", m_user_json_path,
++                    error.empty() ? "not a JSON object" : error);
++      return false;
++    }
+   }
+   const auto& o = root.get<picojson::object>();
+
+@@ -148,15 +172,36 @@
+   info.latest_version = GetString(o, "latestVersion");
+   info.chat_messages = ChatMessagesFrom(o);
+   info.file_contents = contents;
+-  const std::string uid = info.uid;
+-  {
+-    std::lock_guard lk(m_mutex);
++  if (memory)
++    Orca::BoProto::WipeAccountJson(root);
++  std::string uid;
++  {
++    std::lock_guard lk(m_mutex);
++    if (memory && !account.SignedIn())  // A drop raced parsing.
++    {
++      WipeUser(info);
++      return false;
++    }
++    uid = info.uid;
+     m_info = std::move(info);
+   }
+-  INFO_LOG_FMT(NETPLAY, "Online: logged in as {} ({})", GetUserInfo().display_name,
+-               GetUserInfo().connect_code);
+-
+-  FetchFromServer(uid);
++  if (!memory)
++    INFO_LOG_FMT(NETPLAY, "Online: logged in as {} ({})", GetUserInfo().display_name,
++                 GetUserInfo().connect_code);
++
++  if (memory && !m_accounts_url.empty())
++  {
++    // Publish the login before the game's first status query. Only the HTTP lookup needs a worker.
++    m_watcher = std::thread([this, uid = std::move(uid)]() mutable {
++      FetchFromServer(uid);
++      Orca::BoProto::WipeAccountString(uid);
++    });
++  }
++  else
++  {
++    FetchFromServer(uid);
++    Orca::BoProto::WipeAccountString(uid);
++  }
+   return true;
+ }
+
+@@ -177,14 +222,17 @@
+       fmt::format("{}/user/{}?additionalFields=chatMessages,rank{}", m_accounts_url,
+                   request.EscapeComponent(uid),
+                   game.empty() ? std::string() : "&game=" + request.EscapeComponent(game));
+-  const auto response = request.Get(url);
++  const bool memory = Orca::BoProto::AppAccount().InMemory();
++  using Codes = Common::HttpRequest::AllowedReturnCodes;
++  const auto response = request.Get(url, {}, memory ? Codes::Ok_Only_Private : Codes::Ok_Only);
+   picojson::value root;
+   const std::string body = response ? std::string(response->begin(), response->end()) : "";
+   if (!response || !Gprb::PeerData::JsonSafeToParse(body, 16) || !picojson::parse(root, body).empty() ||
+       !root.is<picojson::object>())
+   {
+-    WARN_LOG_FMT(NETPLAY, "Online: failed to fetch the user info from {} (HTTP {})", url,
+-                 request.GetLastResponseCode());
++    if (!memory)
++      WARN_LOG_FMT(NETPLAY, "Online: failed to fetch the user info from {} (HTTP {})", url,
++                   request.GetLastResponseCode());
+     m_fetch_status = UserFetchStatus::Error;
+     return;
+   }
+@@ -227,6 +275,12 @@
+   if (m_watcher.joinable())
+     m_watcher.join();
+
++  // The handoff completed before Reset. Never poll a file or retry a revoked login.
++  if (Orca::BoProto::AppAccount().InMemory())
++  {
++    AttemptLogin();
++    return;
++  }
+   m_watching = true;
+   m_watcher = std::thread([this] {
+     Common::SetCurrentThreadName("Online user.json watcher");
+@@ -255,9 +309,12 @@
+ {
+   {
+     std::lock_guard lk(m_mutex);
++    WipeUser(m_info);
+     m_info = UserInfo{};
+   }
+   m_fetch_status = UserFetchStatus::Error;
++  if (Orca::BoProto::AppAccount().InMemory())
++    return;  // The worker may be finishing a fetch, which checks m_info.uid.
+   if (File::Exists(m_user_json_path) && !File::Delete(m_user_json_path))
+     ERROR_LOG_FMT(NETPLAY, "Online: failed to remove {} on logout", m_user_json_path);
+   StopWatcher();

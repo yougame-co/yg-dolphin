@@ -16,7 +16,8 @@ class QuantizedMemoryRoutines : public EmuCodeBlock
 public:
   explicit QuantizedMemoryRoutines(Jit64& jit) : EmuCodeBlock(jit) {}
   void GenQuantizedLoad(bool single, EQuantizeType type, int quantize);
-  void GenQuantizedStore(bool single, EQuantizeType type, int quantize);
+  void GenQuantizedStore(bool single, EQuantizeType type, int quantize,
+                         GatherPipeStore pipe = GatherPipeStore::None);
 
 private:
   void GenQuantizedLoadFloat(bool single, bool isInline);
@@ -26,7 +27,11 @@ private:
 class CommonAsmRoutines : public CommonAsmRoutinesBase, public QuantizedMemoryRoutines
 {
 public:
-  explicit CommonAsmRoutines(Jit64& jit) : QuantizedMemoryRoutines(jit) {}
+  // Generated once at startup, so their stores mark behind a runtime check (Rollback/WriteMarks.h).
+  explicit CommonAsmRoutines(Jit64& jit) : QuantizedMemoryRoutines(jit)
+  {
+    m_write_marks_runtime = true;
+  }
   void GenFrsqrte();
   void GenFres();
   void GenMfcr();
