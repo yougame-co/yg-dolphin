@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -171,6 +172,9 @@ private:
 class Expression
 {
 public:
+  using InputVisitor = std::function<void(const Core::Device&, const Core::Device::Input&)>;
+  // Inspect the actual bindings (including wildcard devices) without evaluating the expression.
+  virtual void VisitInputs(const InputVisitor&) const {}
   virtual ~Expression() = default;
   virtual ControlState GetValue() = 0;
   virtual void SetValue(ControlState state) = 0;

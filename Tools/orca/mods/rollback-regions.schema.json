@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yougame.co/schemas/orca-rollback-regions.json",
+  "title": "Orca rollback regions",
+  "description": "Start-barrier snapshot ranges in cached effective MEM1/MEM2. Addresses and words are hexadecimal strings. Structure offsets, strides and lengths are in bytes. Memory fields are big-endian u32 except bssAt (u8) and NUL-terminated ASCII names.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "id", "game", "boundary", "resolveAt", "include", "remove", "exclude"],
+  "properties": {
+    "format": {"type": "integer", "minimum": 1, "maximum": 1},
+    "id": {"type": "string", "minLength": 1, "maxLength": 64, "x-orca-charset": "id"},
+    "game": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disc", "revision"],
+      "properties": {
+        "disc": {"type": "string", "minLength": 6, "maxLength": 6, "x-orca-charset": "text"},
+        "revision": {"type": "integer", "minimum": 0, "maximum": 65535}
+      }
+    },
+    "boundary": {"$ref": "#/$defs/site"},
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nw4r"],
+      "properties": {
+        "nw4r": {
+          "description": "nw4r::snd allocation calls (relative bl), setup success path and BasicSound::Stop entry. All five instructions must match to install.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["waveAlloc", "seqAlloc", "streamAlloc", "setupAttach", "stop"],
+          "properties": {
+            "waveAlloc": {"$ref": "#/$defs/site"},
+            "seqAlloc": {"$ref": "#/$defs/site"},
+            "streamAlloc": {"$ref": "#/$defs/site"},
+            "setupAttach": {"$ref": "#/$defs/site"},
+            "stop": {"$ref": "#/$defs/site"}
+          }
+        }
+      }
+    },
+    "from": {"type": "string", "minLength": 1, "maxLength": 512, "x-orca-charset": "text"},
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["header", "sha1"],
+      "properties": {
+        "header": {"type": "string", "minLength": 2, "maxLength": 512, "x-orca-charset": "text"},
+        "sha1": {"type": "string", "minLength": 40, "maxLength": 40, "x-orca-charset": "text"}
+      }
+    },
+    "resolveAt": {
+      "enum": ["start-barrier"]
+    },
+    "include": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "range": {"$ref": "#/$defs/range"},
+          "table": {
+            "description": "Scan slots [first,count). Match all names once, or only allocated names with present. removeNames creates holes in the entire union.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "count",
+              "first",
+              "stride",
+              "nameAt",
+              "startAt",
+              "sizeAt",
+              "nameBytes",
+              "match",
+              "names",
+              "removeNames"
+            ],
+            "properties": {
+              "at": {"$ref": "#/$defs/hex"},
+              "count": {"$ref": "#/$defs/count"},
+              "first": {"$ref": "#/$defs/offset"},
+              "stride": {"$ref": "#/$defs/size"},
+              "nameAt": {"$ref": "#/$defs/offset"},
+              "startAt": {"$ref": "#/$defs/offset"},
+              "sizeAt": {"$ref": "#/$defs/offset"},
+              "nameBytes": {"type": "integer", "minimum": 2, "maximum": 256},
+              "match": {
+                "enum": ["all", "present"]
+              },
+              "names": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 256,
+                "items": {"type": "string", "minLength": 1, "maxLength": 255, "x-orca-charset": "text"}
+              },
+              "removeNames": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 256,
+                "items": {"type": "string", "minLength": 1, "maxLength": 255, "x-orca-charset": "text"}
+              }
+            }
+          },
+          "modules": {
+            "description": "Follow the head pointer at at. Include nonempty sections without codeMask, labeling by module id and BSS index.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "sections",
+              "idAt",
+              "nextAt",
+              "countAt",
+              "sectionsAt",
+              "bssAt",
+              "stride",
+              "startAt",
+              "sizeAt",
+              "codeMask",
+              "maxModules",
+              "maxSections"
+            ],
+            "properties": {
+              "at": {"$ref": "#/$defs/hex"},
+              "sections": {
+                "enum": ["data+bss"]
+              },
+              "idAt": {"$ref": "#/$defs/offset"},
+              "nextAt": {"$ref": "#/$defs/offset"},
+              "countAt": {"$ref": "#/$defs/offset"},
+              "sectionsAt": {"$ref": "#/$defs/offset"},
+              "bssAt": {"$ref": "#/$defs/offset"},
+              "stride": {"$ref": "#/$defs/size"},
+              "startAt": {"$ref": "#/$defs/offset"},
+              "sizeAt": {"$ref": "#/$defs/offset"},
+              "codeMask": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+              "maxModules": {"type": "integer", "minimum": 1, "maximum": 128},
+              "maxSections": {"type": "integer", "minimum": 1, "maximum": 128}
+            }
+          },
+          "pointer": {
+            "description": "Dereference base, then dereference each path offset from the previous result. Select a fixed slice, an array of base/size fields or a count-scaled slice.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["base", "path"],
+            "properties": {
+              "base": {"$ref": "#/$defs/hex"},
+              "path": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 16,
+                "items": {"$ref": "#/$defs/offset"}
+              },
+              "label": {"type": "string", "minLength": 1, "maxLength": 256, "x-orca-charset": "text"},
+              "offset": {"$ref": "#/$defs/offset"},
+              "size": {"$ref": "#/$defs/size"},
+              "repeat": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["count", "stride"],
+                "properties": {
+                  "count": {"$ref": "#/$defs/count"},
+                  "stride": {"$ref": "#/$defs/size"}
+                }
+              },
+              "array": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["count", "baseAt", "sizeAt", "stride", "maxSize"],
+                "properties": {
+                  "count": {"$ref": "#/$defs/count"},
+                  "baseAt": {"$ref": "#/$defs/offset"},
+                  "sizeAt": {"$ref": "#/$defs/offset"},
+                  "stride": {"$ref": "#/$defs/size"},
+                  "maxSize": {"$ref": "#/$defs/size"}
+                }
+              },
+              "sizeFromU32": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["at", "times", "plus", "maxCount"],
+                "properties": {
+                  "at": {"$ref": "#/$defs/offset"},
+                  "times": {"$ref": "#/$defs/size"},
+                  "plus": {"$ref": "#/$defs/offset"},
+                  "maxCount": {"type": "integer", "minimum": 1, "maximum": 16777216}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "remove": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {"$ref": "#/$defs/range"}
+    },
+    "exclude": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {"$ref": "#/$defs/range"}
+    }
+  },
+  "$defs": {
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address", "word"],
+      "properties": {
+        "address": {"type": "string", "minLength": 3, "maxLength": 10, "x-orca-charset": "text"},
+        "word": {"type": "string", "minLength": 3, "maxLength": 10, "x-orca-charset": "text"}
+      }
+    },
+    "hex": {"type": "string", "minLength": 3, "maxLength": 10, "x-orca-charset": "text"},
+    "offset": {"type": "integer", "minimum": 0, "maximum": 134217727},
+    "size": {"type": "integer", "minimum": 1, "maximum": 134217728},
+    "count": {"type": "integer", "minimum": 1, "maximum": 1024},
+    "range": {
+      "description": "[address, size, optional label]. Both numbers are 0x-prefixed strings.",
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 3,
+      "items": {"type": "string", "minLength": 1, "maxLength": 512, "x-orca-charset": "text"}
+    }
+  },
+  "x-orca-limits": {"maxBytes": 262144, "maxDepth": 10},
+  "x-orca-keywords": [
+    "$schema",
+    "$id",
+    "$defs",
+    "$ref",
+    "title",
+    "description",
+    "x-orca-limits",
+    "x-orca-keywords",
+    "x-orca-rules",
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "enum",
+    "x-orca-charset",
+    "x-orca-indexOf"
+  ],
+  "x-orca-rules": [
+    "One kind per include. Exactly one of size, array or sizeFromU32 per pointer. Only size permits offset and repeat.",
+    "All hexadecimal values use 0x and one to eight digits. Nonempty spans must fit in one RAM bank.",
+    "Table fields fit the stride. Names must be distinct and fit nameBytes with their terminator. At least one selected name must exist in present mode.",
+    "Subtract all holes after union. Excludes are a separate union for masked restore."
+  ]
+}
