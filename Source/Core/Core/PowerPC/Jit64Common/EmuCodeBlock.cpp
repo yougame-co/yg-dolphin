@@ -3,21 +3,30 @@
 
 #include "Core/PowerPC/Jit64Common/EmuCodeBlock.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
 #include "Common/FloatUtils.h"
 #include "Common/Intrinsics.h"
 #include "Common/Swap.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Jit64/Jit.h"
 #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
+#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -137,9 +146,216 @@ FixupBranch EmuCodeBlock::CheckIfSafeAddress(const OpArg& reg_value, X64Reg reg_
   return J_CC(CC_Z, m_far_code.Enabled() ? Jump::Near : Jump::Short);
 }
 
+namespace
+{
+// A scratch register the mark may borrow (pushed and popped): never the address, RMEM or RPPCSTATE.
+X64Reg MarkScratch(X64Reg reg_addr)
+{
+  return reg_addr == RSCRATCH_EXTRA ? RSCRATCH2 : RSCRATCH_EXTRA;
+}
+}  // namespace
+
+void EmuCodeBlock::EmitWriteMark(X64Reg reg_addr, s32 offset, int access_bits)
+{
+  if (m_write_marks_runtime ? !Rollback::WriteMarks::Supported() : !Rollback::WriteMarks::JitMarks())
+    return;
+  const X64Reg t = MarkScratch(reg_addr);
+  const int bytes = access_bits / 8;
+  PUSH(t);
+  FixupBranch off;
+  if (m_write_marks_runtime)
+  {
+    CMP(8, PPCSTATE(write_marks_on), Imm8(0));
+    off = J_CC(CC_Z, Jump::Near);
+  }
+  // Granule of the first byte, and of the last one if the store may straddle two granules.
+  for (int edge = 0; edge < (bytes > 1 ? 2 : 1); ++edge)
+  {
+    LEA(32, t, MDisp(reg_addr, offset + (edge ? bytes - 1 : 0)));
+    AND(32, R(t), Imm32(Rollback::WriteMarks::PHYSICAL_MASK));
+    SHR(32, R(t), Imm8(Rollback::WriteMarks::GRANULE_SHIFT));
+    ADD(64, R(t), PPCSTATE(write_mark_map));
+    MOV(8, MatR(t), Imm8(1));
+    // Then the granule's 4 KB page byte: (map + granule) >> 6 + bias (the map is 64-byte aligned).
+    SHR(64, R(t), Imm8(Rollback::WriteMarks::MARK_PAGE_SHIFT - Rollback::WriteMarks::GRANULE_SHIFT));
+    ADD(64, R(t), PPCSTATE(write_mark_page_bias));
+    MOV(8, MatR(t), Imm8(1));
+  }
+  if (Rollback::WriteMarks::CountStores())
+    ADD(64, PPCSTATE(write_mark_count), Imm8(1));
+  if (m_write_marks_runtime)
+    SetJumpTarget(off);
+  POP(t);
+}
+
+void EmuCodeBlock::EmitWriteMarkConst(u32 address, int access_bits)
+{
+  if (m_write_marks_runtime ? !Rollback::WriteMarks::Supported() : !Rollback::WriteMarks::JitMarks())
+    return;
+  const X64Reg t = RSCRATCH_EXTRA;
+  const int bytes = access_bits / 8;
+  PUSH(t);
+  FixupBranch off;
+  if (m_write_marks_runtime)
+  {
+    CMP(8, PPCSTATE(write_marks_on), Imm8(0));
+    off = J_CC(CC_Z, Jump::Near);
+  }
+  MOV(64, R(t), PPCSTATE(write_mark_map));
+  const std::size_t first = Rollback::WriteMarks::IndexOf(address);
+  const std::size_t last = Rollback::WriteMarks::IndexOf(address + static_cast<u32>(bytes - 1));
+  MOV(8, MDisp(t, static_cast<s32>(first)), Imm8(1));
+  if (last != first)
+    MOV(8, MDisp(t, static_cast<s32>(last)), Imm8(1));
+  // Then their 4 KB page bytes.
+  const std::size_t first_page = Rollback::WriteMarks::PageIndexOf(address);
+  const std::size_t last_page =
+      Rollback::WriteMarks::PageIndexOf(address + static_cast<u32>(bytes - 1));
+  MOV(8, MDisp(t, static_cast<s32>(Rollback::WriteMarks::PAGE_MAP_OFFSET + first_page)), Imm8(1));
+  if (last_page != first_page)
+    MOV(8, MDisp(t, static_cast<s32>(Rollback::WriteMarks::PAGE_MAP_OFFSET + last_page)), Imm8(1));
+  if (Rollback::WriteMarks::CountStores())
+    ADD(64, PPCSTATE(write_mark_count), Imm8(1));
+  if (m_write_marks_runtime)
+    SetJumpTarget(off);
+  POP(t);
+}
+
+namespace
+{
+bool KindsCompiled(bool runtime)
+{
+  return Rollback::WriteMarks::CountKinds() &&
+         (runtime ? Rollback::WriteMarks::Supported() : Rollback::WriteMarks::JitMarks()) &&
+         Rollback::WriteMarks::KindMap() != nullptr;
+}
+
+// Scratch registers for the kind code: none of `avoid`, RMEM, RPPCSTATE or RSP.
+std::array<X64Reg, 3> KindScratch(std::initializer_list<X64Reg> avoid)
+{
+  std::array<X64Reg, 3> regs{};
+  std::size_t n = 0;
+  for (const X64Reg r : {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11})
+  {
+    if (std::find(avoid.begin(), avoid.end(), r) != avoid.end())
+      continue;
+    regs[n++] = r;
+    if (n == regs.size())
+      break;
+  }
+  return regs;
+}
+}  // namespace
+
+void EmuCodeBlock::EmitWriteKind(const OpArg& value, const OpArg& address, s32 offset,
+                                 int access_bits, bool swap)
+{
+  if (!KindsCompiled(m_write_marks_runtime))
+    return;
+  // A value in memory, or a 64-bit immediate that is swapped, is left uncounted (nothing recorded).
+  if (!value.IsImm() && !value.IsSimpleReg())
+    return;
+  if (value.IsImm() && swap && access_bits == 64)
+    return;
+  const int bytes = access_bits / 8;
+  const X64Reg value_reg = value.IsSimpleReg() ? value.GetSimpleReg() : INVALID_REG;
+  const X64Reg address_reg = address.IsSimpleReg() ? address.GetSimpleReg() : INVALID_REG;
+  const std::array<X64Reg, 3> regs = KindScratch({value_reg, address_reg});
+  const X64Reg a = regs[0], b = regs[1], c = regs[2];
+  const auto physical_of = [&](s32 extra) {
+    if (address.IsImm())
+      MOV(32, R(a), Imm32(address.Imm32() + static_cast<u32>(offset + extra)));
+    else
+      LEA(32, a, MDisp(address_reg, offset + extra));
+    AND(32, R(a), Imm32(Rollback::WriteMarks::PHYSICAL_MASK));
+  };
+  PUSH(a);
+  PUSH(b);
+  PUSH(c);
+  FixupBranch off;
+  if (m_write_marks_runtime)
+  {
+    CMP(8, PPCSTATE(write_marks_on), Imm8(0));
+    off = J_CC(CC_Z, Jump::Near);
+  }
+  // The old bytes, read through the physical view, and only inside MEM1 or MEM2.
+  physical_of(0);
+  MOV(64, R(c), ImmPtr(Rollback::WriteMarks::KindRamForJit()));
+  CMP(32, R(a), MDisp(c, static_cast<s32>(offsetof(Rollback::WriteMarks::KindRam, ram_end))));
+  FixupBranch in_ram = J_CC(CC_B);
+  SUB(32, R(a), Imm32(0x10000000));
+  CMP(32, R(a), MDisp(c, static_cast<s32>(offsetof(Rollback::WriteMarks::KindRam, exram_end))));
+  FixupBranch outside = J_CC(CC_AE, Jump::Near);
+  ADD(32, R(a), Imm32(0x10000000));
+  SetJumpTarget(in_ram);
+  MOV(64, R(c), MDisp(c, static_cast<s32>(offsetof(Rollback::WriteMarks::KindRam, base))));
+  MOV(access_bits, R(b), MComplex(c, a, SCALE_1, 0));
+  if (value.IsImm())
+  {
+    // The bytes the store writes, as they sit in memory.
+    const OpArg imm = FixImmediate(access_bits, value);
+    CMP(access_bits, R(b), swap ? SwapImmediate(access_bits, imm) : imm);
+  }
+  else
+  {
+    if (swap && access_bits == 16)
+      ROL(16, R(b), Imm8(8));
+    else if (swap && access_bits > 16)
+      BSWAP(access_bits, b);
+    CMP(access_bits, R(b), value);
+  }
+  // b = KIND_SAME (1) when equal, else KIND_CHANGED (2).
+  SETcc(CC_E, R(b));
+  MOVZX(32, 8, b, R(b));
+  NEG(32, R(b));
+  ADD(32, R(b), Imm8(2));
+  MOV(64, R(c), ImmPtr(Rollback::WriteMarks::KindMap()));
+  for (int edge = 0; edge < (bytes > 1 ? 2 : 1); ++edge)
+  {
+    physical_of(edge ? bytes - 1 : 0);
+    SHR(32, R(a), Imm8(Rollback::WriteMarks::GRANULE_SHIFT));
+    OR(8, MComplex(c, a, SCALE_1, 0), R(b));
+  }
+  SetJumpTarget(outside);
+  if (m_write_marks_runtime)
+    SetJumpTarget(off);
+  POP(c);
+  POP(b);
+  POP(a);
+}
+
+void EmuCodeBlock::EmitWriteKindFlag(X64Reg reg_addr, s32 offset, u8 kind)
+{
+  if (!KindsCompiled(m_write_marks_runtime))
+    return;
+  const std::array<X64Reg, 3> regs = KindScratch({reg_addr});
+  const X64Reg a = regs[0], c = regs[1];
+  PUSH(a);
+  PUSH(c);
+  FixupBranch off;
+  if (m_write_marks_runtime)
+  {
+    CMP(8, PPCSTATE(write_marks_on), Imm8(0));
+    off = J_CC(CC_Z, Jump::Near);
+  }
+  LEA(32, a, MDisp(reg_addr, offset));
+  AND(32, R(a), Imm32(Rollback::WriteMarks::PHYSICAL_MASK));
+  SHR(32, R(a), Imm8(Rollback::WriteMarks::GRANULE_SHIFT));
+  MOV(64, R(c), ImmPtr(Rollback::WriteMarks::KindMap()));
+  OR(8, MComplex(c, a, SCALE_1, 0), Imm8(kind));
+  if (m_write_marks_runtime)
+    SetJumpTarget(off);
+  POP(c);
+  POP(a);
+}
+
 void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
                                        bool swap, MovInfo* info)
 {
+  // Before the store, outside info->address: a fastmem fault restarts at the backpatch start and
+  // the slow path marks again (MMU::WriteToHardware), which is harmless.
+  EmitWriteKind(reg_value, R(reg_addr), offset, accessSize, swap);
+  EmitWriteMark(reg_addr, offset, accessSize);
   if (info)
   {
     info->address = GetWritableCodePtr();
@@ -623,6 +839,173 @@ void EmuCodeBlock::SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr
   SafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, registersInUse, flags);
 }
 
+void EmuCodeBlock::EmitGatherPipeWrite(int bits, X64Reg value, bool swap)
+{
+  MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
+  if (swap)
+    SwapAndStore(bits, MatR(RSCRATCH2), value);
+  else
+    MOV(bits, MatR(RSCRATCH2), R(value));
+  ADD(64, R(RSCRATCH2), Imm8(bits / 8));
+  MOV(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
+}
+
+// Like MMU::Write<u64>, check for a burst between the two words. A partly filled
+// pipe can burst on the first word, including between two paired singles.
+static void WriteGatherPipe64(GPFifo::GPFifoManager& fifo, u64 value)
+{
+  fifo.Write32(static_cast<u32>(value >> 32));
+  fifo.Write32(static_cast<u32>(value));
+}
+
+// A rollback or invalidation can forget a site. Only reuse a positive lookup while the
+// JIT generation still matches, including across a cache clear or JIT replacement.
+static bool IsProfiledFifoWrite(const Jit64& jit)
+{
+  struct Site
+  {
+    u64 generation;
+    u32 pc;
+  };
+  static thread_local Site recent[256]{};
+  const u32 pc = jit.m_ppc_state.pc;
+  const u64 generation = JitBaseBlockCache::CodeGeneration();
+  auto& site = recent[(pc >> 2) % std::size(recent)];
+  if (site.generation == generation && site.pc == pc)
+    return true;
+  if (!jit.js.fifoWriteAddresses.contains(pc))
+    return false;
+  site = {generation, pc};
+  return true;
+}
+
+template <bool profiled>
+static void FlushGatherPipeBurst(Jit64& jit)
+{
+  jit.m_system.GetGPFifo().UpdateGatherPipe();
+  if (!profiled || !IsProfiledFifoWrite(jit))
+    jit.m_system.GetJitInterface().CompileExceptionCheck(JitInterface::ExceptionType::FIFOWrite);
+}
+
+template <bool profiled>
+static void FinishGatherPipe64(Jit64& jit, u32 old_tail)
+{
+  auto& ppc = jit.m_ppc_state;
+  auto*& ptr = ppc.gather_pipe_ptr;
+  const auto* end = ppc.gather_pipe_base_ptr + GPFifo::GATHER_PIPE_SIZE;
+  if (ptr + 4 < end)
+  {
+    ptr += 8;
+    FlushGatherPipeBurst<profiled>(jit);
+    return;
+  }
+
+  // Word one bursts. Publish only that word, including to savestates which serialize
+  // the entire backing array. Append word two after the callback and spill compaction.
+  ptr += 4;
+  u32 second;
+  std::memcpy(&second, ptr, sizeof(second));
+  std::memcpy(ptr, &old_tail, sizeof(old_tail));
+  FlushGatherPipeBurst<profiled>(jit);
+  std::memcpy(ptr, &second, sizeof(second));
+  ptr += 4;
+  // Earlier deferred integer stores can leave more than one burst pending.
+  if (ptr >= end)
+    FlushGatherPipeBurst<profiled>(jit);
+}
+
+void EmuCodeBlock::WriteFloatToMemory(GatherPipeStore pipe, X64Reg addr, int bits, s32 offset,
+                                      BitSet32 registers_in_use, int flags)
+{
+  if (pipe == GatherPipeStore::None)
+  {
+    SafeWriteRegToReg(RSCRATCH, addr, bits, offset, registers_in_use, flags);
+    return;
+  }
+
+  FixupBranch other_address;
+  if (pipe == GatherPipeStore::Guarded)
+  {
+    CMP(32, R(addr), Imm32(GATHER_PIPE_ADDRESS - offset));
+    other_address = J_CC(CC_NE, Jump::Near);
+  }
+
+  // These stores used to check the pipe immediately. Don't batch them into
+  // fifoBytesSinceCheck or move the interrupt checks for surrounding stores.
+  const int bytes = bits / 8;
+  MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_base_ptr));
+  ADD(64, R(RSCRATCH2), Imm8(GPFifo::GATHER_PIPE_SIZE - bytes));
+  CMP(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
+  const auto burst = J_CC(CC_AE, Jump::Near);
+
+  const bool swapped = flags & SAFE_LOADSTORE_NO_SWAP;
+  EmitGatherPipeWrite(bits, RSCRATCH, !swapped && bits != 8);
+
+  const auto resume = GetCodePtr();
+  SwitchToFarCode();
+  SetJumpTarget(burst);
+  FlushPCBeforeSlowAccess();
+  if (!m_fifo_burst && swapped)
+    BSWAP(bits, RSCRATCH);
+  const BitSet32 live = registers_in_use & m_jit.CallerSavedRegistersInUse();
+  ABI_PushRegistersAndAdjustStack(live, 0);
+  if (m_fifo_burst)
+  {
+    // A constant address alone does not mean this PC has learned its interrupt check.
+    const bool profiled = m_jit.js.fifoWriteAddresses.contains(m_jit.js.compilerPC);
+    if (bits == 64)
+    {
+      MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
+      MOV(32, R(ABI_PARAM1), MDisp(RSCRATCH2, 4));
+      if (swapped)
+        MOV(64, MatR(RSCRATCH2), R(RSCRATCH));
+      else
+        SwapAndStore(64, MatR(RSCRATCH2), RSCRATCH);
+      ABI_CallFunctionPR(profiled ? FinishGatherPipe64<true> : FinishGatherPipe64<false>, &m_jit,
+                         ABI_PARAM1);
+    }
+    else
+    {
+      EmitGatherPipeWrite(bits, RSCRATCH, !swapped && bits != 8);
+      ABI_CallFunctionP(profiled ? FlushGatherPipeBurst<true> : FlushGatherPipeBurst<false>, &m_jit);
+    }
+  }
+  else
+  {
+    auto* fifo = &m_jit.m_system.GetGPFifo();
+    switch (bits)
+    {
+    case 64:
+      ABI_CallFunctionPR(WriteGatherPipe64, fifo, RSCRATCH);
+      break;
+    case 32:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u32 v) { f.Write32(v); }, fifo, RSCRATCH);
+      break;
+    case 16:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u16 v) { f.Write16(v); }, fifo, RSCRATCH);
+      break;
+    case 8:
+      ABI_CallFunctionPR(+[](GPFifo::GPFifoManager& f, u8 v) { f.Write8(v); }, fifo, RSCRATCH);
+      break;
+    }
+  }
+  ABI_PopRegistersAndAdjustStack(live, 0);
+  JMP(resume);
+  SwitchToNearCode();
+
+  // Scalar update forms read the effective address back from RSCRATCH2.
+  if (registers_in_use[RSCRATCH2])
+    MOV(32, R(RSCRATCH2), Imm32(GATHER_PIPE_ADDRESS));
+
+  if (pipe == GatherPipeStore::Guarded)
+  {
+    const auto done = J(Jump::Near);
+    SetJumpTarget(other_address);
+    SafeWriteRegToReg(RSCRATCH, addr, bits, offset, registers_in_use, flags);
+    SetJumpTarget(done);
+  }
+}
+
 bool EmuCodeBlock::WriteClobbersRegValue(int accessSize, bool swap)
 {
   return swap && !cpu_info.bMOVBE && accessSize > 8;
@@ -646,12 +1029,7 @@ bool EmuCodeBlock::WriteToConstAddress(int accessSize, OpArg arg, u32 address,
     if (!arg.IsSimpleReg(arg_reg))
       MOV(accessSize, R(arg_reg), arg);
 
-    // And store it in the gather pipe
-    MOV(64, R(RSCRATCH2), PPCSTATE(gather_pipe_ptr));
-    SwapAndStore(accessSize, MatR(RSCRATCH2), arg_reg);
-    ADD(64, R(RSCRATCH2), Imm8(accessSize >> 3));
-    MOV(64, PPCSTATE(gather_pipe_ptr), R(RSCRATCH2));
-
+    EmitGatherPipeWrite(accessSize, arg_reg, true);
     m_jit.js.fifoBytesSinceCheck += accessSize >> 3;
     return false;
   }
@@ -687,6 +1065,9 @@ bool EmuCodeBlock::WriteToConstAddress(int accessSize, OpArg arg, u32 address,
 
 void EmuCodeBlock::WriteToConstRamAddress(int accessSize, OpArg arg, u32 address, bool swap)
 {
+  // An immediate is always stored swapped here.
+  EmitWriteKind(arg, Imm32(address), 0, accessSize, arg.IsImm() || swap);
+  EmitWriteMarkConst(address, accessSize);
   X64Reg reg;
   if (arg.IsImm())
   {

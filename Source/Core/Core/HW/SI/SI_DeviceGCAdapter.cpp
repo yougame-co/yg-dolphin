@@ -11,8 +11,16 @@
 #include "Core/Core.h"
 #include "Core/HW/GCPad.h"
 #include "Core/NetPlayProto.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+#include "Core/Orca/UX/AppAdapter.h"
+#endif
 #include "Core/System.h"
 #include "InputCommon/GCAdapter.h"
+
+#include "../../../../../Externals/yougame/yougame_dolphin_adapter.h"
 
 namespace SerialInterface
 {
@@ -36,7 +44,14 @@ GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
   // the remote controllers receive their status there as well
   if (!NetPlay::IsNetPlayRunning())
   {
-    pad_status = GCAdapter::Input(m_device_number);
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    if (!ReadBoPad(&pad_status))
+#endif
+      pad_status = GCAdapter::Input(m_device_number);
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    if (!Orca::BoMode::InMatch())
+      Orca::UX::AppAdapter::ToScreen(m_device_number, &pad_status);
+#endif
   }
 
   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
@@ -51,6 +66,12 @@ GCPadStatus CSIDevice_GCAdapter::GetPadStatus()
 
 int CSIDevice_GCAdapter::RunBuffer(u8* buffer, int request_length)
 {
+#ifdef ORCA_BRAWL_ONLINE
+  // A mirror may already own the ports when WiiRoot arms the first save. The boot helper
+  // supplies P1 even when the only physical controller is plugged into a different port.
+  if (m_device_number == 0 && Orca::BoMode::FirstSaveInput().has_value())
+    return CSIDevice_GCController::RunBuffer(buffer, request_length);
+#endif
   if (!Core::WantsDeterminism())
   {
     // The previous check is a hack to prevent a desync due to SI devices
@@ -59,7 +80,8 @@ int CSIDevice_GCAdapter::RunBuffer(u8* buffer, int request_length)
 
     // This returns an error value if there is no controller plugged
     // into this port on the hardware gc adapter, exposing it to the game.
-    if (!GCAdapter::DeviceConnected(m_device_number))
+    if (!YouGameAdapter::PortConnected(m_device_number,
+                                       GCAdapter::DeviceConnected(m_device_number)))
     {
       const u32 device = Common::swap32(SI_NONE);
       memcpy(buffer, &device, sizeof(device));
