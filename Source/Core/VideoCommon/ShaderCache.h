@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Common/IOFile.h"
@@ -69,6 +70,13 @@ public:
   // Accesses ShaderGen shader caches asynchronously.
   // The optional will be empty if this pipeline is now background compiling.
   std::optional<const AbstractPipeline*> GetPipelineForUidAsync(const GXPipelineUid& uid);
+  // Orca: as GetPipelineForUidAsync, but waits (up to 2 s) for the background compile; nullptr if it
+  // is still compiling then, or failed. For a draw that must not be skipped (BPMEM_NO_SKIP_DRAWS).
+  const AbstractPipeline* WaitForPipelineForUid(const GXPipelineUid& uid);
+  // Orca: like GetUberPipelineForUid, but returns nullopt while a needed ubershader is still
+  // compiling in the background, so the caller can skip the draw instead of compiling it on the
+  // emulation thread.
+  std::optional<const AbstractPipeline*> GetUberPipelineForUidIfReady(const GXUberPipelineUid& uid);
 
   // Shared shaders
   const AbstractShader* GetScreenQuadVertexShader() const
@@ -118,10 +126,23 @@ private:
   static constexpr size_t NUM_PALETTE_CONVERSION_SHADERS = 3;
 
   void WaitForAsyncCompiler();
+  // Orca: WaitForAsyncCompiler for a session's boot. Gives up after a time limit and reports
+  // progress to the app while it waits.
+  void WaitForBootCompile();
   void LoadCaches();
   void ClearCaches();
   void LoadPipelineUIDCache();
+  struct SeedReport;
+  const char* LoadPipelineUIDSeed(SeedReport& seed);
   void ClosePipelineUIDCache();
+  // Orca: EFB/XFB copy pipelines have no disk cache or ubershader fallback, so the first copy of
+  // each kind would compile on the emulation thread mid-match. Their UIDs are saved per game and
+  // compiled before the first frame.
+  void LoadEFBCopyUIDCache();
+  void OpenEFBCopyUIDCache();
+  static constexpr u32 EFB_COPY_UID_MAGIC = 0x59504345;  // ECPY
+  static constexpr u32 EFB_COPY_UID_VERSION = 1;
+  void AppendEFBCopyUID(const TextureConversionShaderGen::TCShaderUid& uid);
   void CompileMissingPipelines();
   void QueueUberShaderPipelines();
   bool CompileSharedPipelines();
@@ -159,7 +180,8 @@ private:
                                            std::unique_ptr<AbstractPipeline> pipeline);
   const AbstractPipeline* InsertGXUberPipeline(const GXUberPipelineUid& config,
                                                std::unique_ptr<AbstractPipeline> pipeline);
-  void AddSerializedGXPipelineUID(const SerializedGXPipelineUid& uid);
+  using PipelineEntry = std::pair<std::unique_ptr<AbstractPipeline>, bool>;
+  PipelineEntry& AddSerializedGXPipelineUID(const SerializedGXPipelineUid& uid);
   void AppendGXPipelineUID(const GXPipelineUid& config);
 
   // ASync Compiler Methods
@@ -188,6 +210,8 @@ private:
   enum : u32
   {
     COMPILE_PRIORITY_ONDEMAND_PIPELINE = 100,
+    // Orca: shader cache pipelines in a session, ahead of the ubershaders.
+    COMPILE_PRIORITY_SESSION_SHADERCACHE_PIPELINE = 150,
     COMPILE_PRIORITY_UBERSHADER_PIPELINE = 200,
     COMPILE_PRIORITY_SHADERCACHE_PIPELINE = 300
   };
@@ -216,6 +240,9 @@ private:
       bool pending = false;
     };
     std::map<Uid, Shader> shader_map;
+    // Orca: Metal's saved shaders are source text, slow to compile, so each is compiled when a
+    // pipeline needs it. Compiler threads read this; it only changes while they have no work.
+    std::map<Uid, std::vector<u8>> saved;
     Common::LinearDiskCache<Uid, u8> disk_cache;
   };
   ShaderModuleCache<VertexShaderUid> m_vs_cache;
@@ -225,10 +252,11 @@ private:
   ShaderModuleCache<UberShader::PixelShaderUid> m_uber_ps_cache;
 
   // GX Pipeline Caches - .first - pipeline, .second - pending
-  std::map<GXPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>> m_gx_pipeline_cache;
+  std::map<GXPipelineUid, PipelineEntry> m_gx_pipeline_cache;
   std::map<GXUberPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>>
       m_gx_uber_pipeline_cache;
   File::IOFile m_gx_pipeline_uid_cache_file;
+  File::IOFile m_efb_copy_uid_cache_file;
   Common::LinearDiskCache<SerializedGXPipelineUid, u8> m_gx_pipeline_disk_cache;
   Common::LinearDiskCache<SerializedGXUberPipelineUid, u8> m_gx_uber_pipeline_disk_cache;
 

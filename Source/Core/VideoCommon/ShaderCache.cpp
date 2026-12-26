@@ -2,7 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "VideoCommon/ShaderCache.h"
+#include "VideoCommon/ShaderCacheData.h"
 
+#include <limits>
+
+#include <algorithm>
+#include <chrono>
+#include <set>
+#include <thread>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
@@ -11,12 +20,22 @@
 #include "Common/FileUtil.h"
 #include "Common/MsgHandler.h"
 #include "Core/ConfigManager.h"
+#include "Core/Core.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/GpuDiagnostics.h"
+#include "Core/Orca/Perf.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/Status.h"
+#include "Core/System.h"
 
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/ConstantManager.h"
 #include "VideoCommon/DriverDetails.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/FramebufferShaderGen.h"
+#include "VideoCommon/PipelineSeed.h"
 #include "VideoCommon/PipelineUtils.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/Statistics.h"
@@ -31,6 +50,43 @@ std::unique_ptr<VideoCommon::ShaderCache> g_shader_cache;
 
 namespace VideoCommon
 {
+namespace
+{
+// Orca: default limit on how long a session's boot waits for shaders before the first frame.
+// Older desktop apps kill a boot that hasn't drawn within 120 s; newer ones set
+// ORCA_SHADER_WAIT_S instead. Anything left compiles in the background, with draws falling back
+// to ubershaders or being skipped. See ORCA.md, "Match start".
+constexpr std::chrono::seconds BOOT_WAIT{60};
+
+void DrawCompileProgress(size_t completed, size_t total)
+{
+  // Orca: headless runs have no ImGui context, and ImGui asserts without one.
+  if (!ImGui::GetCurrentContext())
+    return;
+
+  const float center_x = ImGui::GetIO().DisplaySize.x * 0.5f;
+  const float center_y = ImGui::GetIO().DisplaySize.y * 0.5f;
+  const float scale = ImGui::GetIO().DisplayFramebufferScale.x;
+
+  ImGui::SetNextWindowSize(ImVec2(400.0f * scale, 50.0f * scale), ImGuiCond_Always);
+  ImGui::SetNextWindowPos(ImVec2(center_x, center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  if (ImGui::Begin(Common::GetStringT("Compiling Shaders").c_str(), nullptr,
+                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoInputs |
+                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav |
+                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
+  {
+    ImGui::Text("Compiling shaders: %zu/%zu", completed, total);
+    ImGui::ProgressBar(static_cast<float>(completed) /
+                           static_cast<float>(std::max(total, static_cast<size_t>(1))),
+                       ImVec2(-1.0f, 0.0f), "");
+  }
+  ImGui::End();
+
+  g_presenter->Present();
+}
+}  // namespace
+
 ShaderCache::ShaderCache() : m_api_type{APIType::Nothing}
 {
 }
@@ -54,6 +110,37 @@ bool ShaderCache::Initialize()
   return true;
 }
 
+// Map entries stay in place while the compiler fills them. Count only the seed's pipelines,
+// not unrelated local UIDs, shader stages or dummy ubershaders in the progress total.
+struct ShaderCache::SeedReport
+{
+  size_t count = 0;
+  size_t cached = 0;
+  size_t invalid = 0;
+  size_t duplicates = 0;
+  std::set<const PipelineEntry*> entries;
+
+  void Log(const char* reason) const
+  {
+    size_t ready = 0;
+    size_t pending = 0;
+    for (const auto* entry : entries)
+    {
+      ready += entry->first != nullptr;
+      pending += entry->second;
+    }
+    const auto line = fmt::format(
+        "orca boot shader-seed entries={} accepted={} cached={} built={} pending={} failed={} "
+        "duplicates={} invalid={} reason={} native_bytes={}",
+        count, entries.size(), cached, ready - cached, pending, entries.size() - ready - pending,
+        duplicates, invalid, reason, sizeof(SerializedGXPipelineUid));
+    if (Orca::SessionActive())
+      Orca::Status::Line(line);
+    else
+      NOTICE_LOG_FMT(VIDEO, "{}", line);
+  }
+};
+
 void ShaderCache::InitializeShaderCache()
 {
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderPrecompilerThreads());
@@ -63,7 +150,10 @@ void ShaderCache::InitializeShaderCache()
   {
     LoadCaches();
     LoadPipelineUIDCache();
+    LoadEFBCopyUIDCache();
   }
+  SeedReport seed;
+  const char* reason = m_api_type == APIType::Nothing ? "no-backend" : LoadPipelineUIDSeed(seed);
 
   // Queue ubershader precompiling if required.
   if (g_ActiveConfig.UsingUberShaders())
@@ -72,7 +162,16 @@ void ShaderCache::InitializeShaderCache()
   // Compile all known UIDs.
   CompileMissingPipelines();
   if (g_ActiveConfig.bWaitForShadersBeforeStarting)
-    WaitForAsyncCompiler();
+  {
+    // Orca: in a session, the boot waits only up to a time limit.
+    if (Orca::PreparesMatchShaders())
+      WaitForBootCompile();
+    else
+      WaitForAsyncCompiler();
+  }
+
+  if (Orca::PreparesMatchShaders() || seed.count)
+    seed.Log(reason);
 
   // Switch to the runtime shader compiler thread configuration.
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderCompilerThreads());
@@ -82,6 +181,10 @@ void ShaderCache::Reload()
 {
   WaitForAsyncCompiler();
   ClosePipelineUIDCache();
+  // Orca: recompile the EFB copy pipelines in use now rather than at their next copy.
+  std::vector<TextureConversionShaderGen::TCShaderUid> efb_copy_uids;
+  for (const auto& [uid, pipeline] : m_efb_copy_to_vram_pipelines)
+    efb_copy_uids.push_back(uid);
   ClearCaches();
 
   if (!CompileSharedPipelines())
@@ -89,6 +192,10 @@ void ShaderCache::Reload()
 
   if (g_ActiveConfig.bShaderCache)
     LoadCaches();
+  for (const auto& uid : efb_copy_uids)
+    GetEFBCopyToVRAMPipeline(uid);
+  if (g_ActiveConfig.bShaderCache && m_api_type != APIType::Nothing)
+    OpenEFBCopyUIDCache();
 
   // Switch to the precompiling shader configuration while we rebuild.
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderPrecompilerThreads());
@@ -127,6 +234,7 @@ const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
     return it->second.first.get();
 
   const bool exists_in_cache = it != m_gx_pipeline_cache.end();
+  const Orca::Perf::CompileScope perf_compile;
   std::unique_ptr<AbstractPipeline> pipeline;
   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
   if (pipeline_config)
@@ -153,12 +261,42 @@ std::optional<const AbstractPipeline*> ShaderCache::GetPipelineForUidAsync(const
   return {};
 }
 
+const AbstractPipeline* ShaderCache::WaitForPipelineForUid(const GXPipelineUid& uid)
+{
+  using Clock = std::chrono::steady_clock;
+  constexpr auto LIMIT = std::chrono::seconds(2);
+  // After a wait that ran out, the next draws are skipped as any other, so a compile that hangs
+  // stalls this thread once and not at every draw.
+  static Clock::time_point no_wait_until{};
+  if (const auto pipeline = GetPipelineForUidAsync(uid))
+    return *pipeline;
+  if (Clock::now() < no_wait_until)
+    return nullptr;
+
+  const Orca::Perf::CompileScope perf_compile;
+  const auto deadline = Clock::now() + LIMIT;
+  while (Clock::now() < deadline)
+  {
+    // Also requeues a pipeline whose stages weren't compiled yet (PipelineWorkItem).
+    m_async_shader_compiler->RetrieveWorkItems();
+    const auto it = m_gx_pipeline_cache.find(uid);
+    if (it != m_gx_pipeline_cache.end() && !it->second.second)
+      return it->second.first.get();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  WARN_LOG_FMT(VIDEO, "Orca: a draw that must not be skipped waited {} s for its shaders: skipped",
+               LIMIT.count());
+  no_wait_until = Clock::now() + std::chrono::seconds(10);
+  return nullptr;
+}
+
 const AbstractPipeline* ShaderCache::GetUberPipelineForUid(const GXUberPipelineUid& uid)
 {
   auto it = m_gx_uber_pipeline_cache.find(uid);
   if (it != m_gx_uber_pipeline_cache.end() && !it->second.second)
     return it->second.first.get();
 
+  const Orca::Perf::CompileScope perf_compile;
   std::unique_ptr<AbstractPipeline> pipeline;
   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
   if (pipeline_config)
@@ -170,35 +308,120 @@ void ShaderCache::WaitForAsyncCompiler()
 {
   bool running = true;
 
-  constexpr auto update_ui_progress = [](size_t completed, size_t total) {
-    const float center_x = ImGui::GetIO().DisplaySize.x * 0.5f;
-    const float center_y = ImGui::GetIO().DisplaySize.y * 0.5f;
-    const float scale = ImGui::GetIO().DisplayFramebufferScale.x;
-
-    ImGui::SetNextWindowSize(ImVec2(400.0f * scale, 50.0f * scale), ImGuiCond_Always);
-    ImGui::SetNextWindowPos(ImVec2(center_x, center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::Begin(Common::GetStringT("Compiling Shaders").c_str(), nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoInputs |
-                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav |
-                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
-    {
-      ImGui::Text("Compiling shaders: %zu/%zu", completed, total);
-      ImGui::ProgressBar(static_cast<float>(completed) /
-                             static_cast<float>(std::max(total, static_cast<size_t>(1))),
-                         ImVec2(-1.0f, 0.0f), "");
-    }
-    ImGui::End();
-
-    g_presenter->Present();
-  };
-
   while (running &&
          (m_async_shader_compiler->HasPendingWork() || m_async_shader_compiler->HasCompletedWork()))
   {
-    running = m_async_shader_compiler->WaitUntilCompletion(update_ui_progress);
+    running = m_async_shader_compiler->WaitUntilCompletion(DrawCompileProgress);
 
     m_async_shader_compiler->RetrieveWorkItems();
+  }
+
+  // An extra Present to clear the screen
+  g_presenter->Present();
+}
+
+void ShaderCache::WaitForBootCompile()
+{
+  using Clock = std::chrono::steady_clock;
+  constexpr auto CHECK_INTERVAL = std::chrono::milliseconds(1000 / 30);
+  constexpr auto SHOW_AFTER = std::chrono::seconds(1);
+  Clock::duration limit = BOOT_WAIT;
+  if (const std::optional<int> app_s = Orca::ShaderWaitLimitS())
+    limit = std::chrono::seconds(*app_s);
+  if (const std::optional<int> test_ms = Orca::TestShaderWaitMs())
+    limit = std::chrono::milliseconds(*test_ms);
+  const size_t threads = g_ActiveConfig.GetShaderPrecompilerThreads();
+
+  // Counts pipelines still compiling, plus the shader stages they wait on. Stages are counted too
+  // because a pipeline whose stages aren't ready requeues itself, so counting pipelines alone would
+  // show no progress until the very end.
+  struct Pending
+  {
+    size_t specialized = 0;
+    size_t uber = 0;
+    size_t stages = 0;
+    size_t Sum() const { return specialized + uber + stages; }
+  };
+  const auto pending = [this] {
+    Pending n;
+    for (const auto& [uid, entry] : m_gx_pipeline_cache)
+      n.specialized += entry.second;
+    for (const auto& [uid, entry] : m_gx_uber_pipeline_cache)
+      n.uber += entry.second;
+    const auto stages = [&n](const auto& cache) {
+      for (const auto& [uid, entry] : cache.shader_map)
+        n.stages += entry.pending;
+    };
+    stages(m_vs_cache);
+    stages(m_ps_cache);
+    stages(m_uber_vs_cache);
+    stages(m_uber_ps_cache);
+    return n;
+  };
+  const auto start = Clock::now();
+  const Pending first = pending();
+  const size_t total = first.specialized + first.uber;
+  Pending left = first;
+  // The total only grows (stages queued later raise it), so progress never goes backward.
+  size_t max_units = first.Sum();
+  const auto progress = [&] {
+    max_units = std::max(max_units, left.Sum());
+    return std::pair{max_units - left.Sum(), max_units};
+  };
+  auto next_line = start + SHOW_AFTER;
+  bool said = false;
+  bool done = false;
+  auto& system = Core::System::GetInstance();
+  while (Core::GetState(system) != Core::State::Stopping)
+  {
+    // Retrieve completed work as each frame does at runtime; this clears the pending flags and
+    // requeues pipelines whose shaders weren't ready.
+    m_async_shader_compiler->RetrieveWorkItems();
+    left = pending();
+    if (!m_async_shader_compiler->HasPendingWork() && !m_async_shader_compiler->HasCompletedWork())
+    {
+      done = true;
+      break;
+    }
+    // Wait for everything, not just the ubershaders: each cached pipeline left over compiles in
+    // the background during the match, which causes slow frames.
+    const auto now = Clock::now();
+    if (now - start >= limit)
+      break;
+    const auto [compiled, units] = progress();
+    if (now - start >= SHOW_AFTER)
+      DrawCompileProgress(compiled, units);
+    if (now >= next_line)
+    {
+      Orca::Status::Shaders(compiled, units);
+      said = true;
+      next_line += SHOW_AFTER;
+    }
+    std::this_thread::sleep_for(CHECK_INTERVAL);
+  }
+  if (said)
+  {
+    const auto [compiled, units] = progress();
+    Orca::Status::Shaders(compiled, units);
+  }
+
+  const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+  if (done)
+  {
+    NOTICE_LOG_FMT(VIDEO,
+                   "Orca: compiled {} pipelines ({} ubershader) before the first frame in "
+                   "{:.1f} s on {} threads",
+                   total, first.uber, seconds, threads);
+  }
+  else
+  {
+    NOTICE_LOG_FMT(VIDEO,
+                   "Orca: stopped waiting for shaders after {:.1f} s (limit {:.1f} s), {} of {} "
+                   "pipelines compiled on {} threads; {} ({} ubershader) left to compile in the "
+                   "background",
+                   seconds, std::chrono::duration<double>(limit).count(),
+                   total - left.specialized - left.uber, total, threads,
+                   left.specialized + left.uber, left.uber);
   }
 
   // An extra Present to clear the screen
@@ -238,11 +461,24 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, 
   {
   public:
     CacheReader(T& cache_) : cache(cache_) {}
+    u32 GetLoadedCount() const { return m_loaded; }
     void Read(const K& key, const u8* value, u32 value_size) override
     {
-      auto shader = g_gfx->CreateShaderFromBinary(stage, value, value_size);
+      std::span<const u8> binary(value, value_size);
+      if (g_backend_info.api_type == APIType::Metal)
+      {
+        const auto checked =
+            ShaderCacheData::Open({key.GetUidDataRaw(), key.GetUidDataSize()}, binary);
+        if (!checked)
+          return;
+        cache.saved.insert_or_assign(key, std::vector<u8>(checked->begin(), checked->end()));
+        ++m_loaded;
+        return;
+      }
+      auto shader = g_gfx->CreateShaderFromBinary(stage, binary.data(), binary.size());
       if (shader)
       {
+        ++m_loaded;
         auto& entry = cache.shader_map[key];
         entry.shader = std::move(shader);
         entry.pending = false;
@@ -251,10 +487,17 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, 
         {
         case ShaderStage::Vertex:
           INCSTAT(g_stats.num_vertex_shaders_created);
+#ifdef _WIN32
+          Orca::GpuDiagnostics::ShaderCreated(false,
+                                              std::is_same_v<K, UberShader::VertexShaderUid>);
+#endif
           INCSTAT(g_stats.num_vertex_shaders_alive);
           break;
         case ShaderStage::Pixel:
           INCSTAT(g_stats.num_pixel_shaders_created);
+#ifdef _WIN32
+          Orca::GpuDiagnostics::ShaderCreated(true, std::is_same_v<K, UberShader::PixelShaderUid>);
+#endif
           INCSTAT(g_stats.num_pixel_shaders_alive);
           break;
         default:
@@ -265,12 +508,49 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, 
 
   private:
     T& cache;
+    u32 m_loaded = 0;
   };
 
   std::string filename = GetDiskShaderCacheFileName(api_type, type, include_gameid, true);
   CacheReader reader(cache);
-  u32 count = cache.disk_cache.OpenAndRead(filename, reader);
-  INFO_LOG_FMT(VIDEO, "Loaded {} cached shaders from {}", count, filename);
+  const bool metal = api_type == APIType::Metal;
+  constexpr size_t metal_max_value =
+      ShaderCacheData::MAX_PAYLOAD_SIZE + 2 * ShaderCacheData::Digest{}.size();
+  static_assert(metal_max_value <= std::numeric_limits<u32>::max());
+  u32 count = cache.disk_cache.OpenAndRead(
+      filename, reader,
+      metal ? static_cast<u32>(metal_max_value) : std::numeric_limits<u32>::max(),
+      metal ? 256 * 1024 * 1024 : std::numeric_limits<u64>::max());
+  INFO_LOG_FMT(VIDEO, "Loaded {} cached shaders from {}", reader.GetLoadedCount(), filename);
+  if (metal)
+  {
+    NOTICE_LOG_FMT(VIDEO, "Metal shader cache: accepted={} rejected={} records={} path={}",
+                   reader.GetLoadedCount(), count - reader.GetLoadedCount(), count, filename);
+  }
+}
+
+template <ShaderStage stage, typename T, typename K>
+static std::unique_ptr<AbstractShader> CreateSavedShader(const T& cache, const K& uid)
+{
+  const auto it = cache.saved.find(uid);
+  if (it == cache.saved.end())
+    return nullptr;
+  return g_gfx->CreateShaderFromBinary(stage, it->second.data(), it->second.size());
+}
+
+template <typename T, typename K>
+static void SaveShader(T& cache, const K& uid, const AbstractShader& shader, APIType api_type)
+{
+  if (!g_ActiveConfig.bShaderCache || !g_backend_info.bSupportsShaderBinaries)
+    return;
+  auto binary = shader.GetBinary();
+  const auto it = cache.saved.find(uid);
+  if (it != cache.saved.end() && it->second == binary)
+    return;
+  if (api_type == APIType::Metal && !binary.empty())
+    binary = ShaderCacheData::Seal({uid.GetUidDataRaw(), uid.GetUidDataSize()}, binary);
+  if (!binary.empty())
+    cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
 }
 
 template <typename T>
@@ -279,6 +559,7 @@ void ShaderCache::ClearShaderCache(T& cache)
   cache.disk_cache.Sync();
   cache.disk_cache.Close();
   cache.shader_map.clear();
+  cache.saved.clear();
 }
 
 template <typename KeyType, typename DiskKeyType, typename T>
@@ -423,11 +704,16 @@ void ShaderCache::ClearCaches()
 
 void ShaderCache::CompileMissingPipelines()
 {
+  // Orca: in a session, compile the UID cache's pipelines before the ubershaders. They are what
+  // the match draws and are much faster to compile, so a boot that stops waiting has them ready.
+  const u32 cache_priority = Orca::PreparesMatchShaders() ?
+                                 COMPILE_PRIORITY_SESSION_SHADERCACHE_PIPELINE :
+                                 COMPILE_PRIORITY_SHADERCACHE_PIPELINE;
   // Queue all uids with a null pipeline for compilation.
   for (auto& it : m_gx_pipeline_cache)
   {
     if (!it.second.first)
-      QueuePipelineCompile(it.first, COMPILE_PRIORITY_SHADERCACHE_PIPELINE);
+      QueuePipelineCompile(it.first, cache_priority);
   }
   for (auto& it : m_gx_uber_pipeline_cache)
   {
@@ -438,6 +724,8 @@ void ShaderCache::CompileMissingPipelines()
 
 std::unique_ptr<AbstractShader> ShaderCache::CompileVertexShader(const VertexShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Vertex>(m_vs_cache, uid))
+    return saved;
   const ShaderCode source_code =
       GenerateVertexShaderCode(m_api_type, m_host_config, uid.GetUidData(), {});
   return g_gfx->CreateShaderFromSource(ShaderStage::Vertex, source_code.GetBuffer());
@@ -446,6 +734,8 @@ std::unique_ptr<AbstractShader> ShaderCache::CompileVertexShader(const VertexSha
 std::unique_ptr<AbstractShader>
 ShaderCache::CompileVertexUberShader(const UberShader::VertexShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Vertex>(m_uber_vs_cache, uid))
+    return saved;
   const ShaderCode source_code =
       UberShader::GenVertexShader(m_api_type, m_host_config, uid.GetUidData());
   return g_gfx->CreateShaderFromSource(ShaderStage::Vertex, source_code.GetBuffer(), nullptr,
@@ -454,6 +744,8 @@ ShaderCache::CompileVertexUberShader(const UberShader::VertexShaderUid& uid) con
 
 std::unique_ptr<AbstractShader> ShaderCache::CompilePixelShader(const PixelShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Pixel>(m_ps_cache, uid))
+    return saved;
   const ShaderCode source_code =
       GeneratePixelShaderCode(m_api_type, m_host_config, uid.GetUidData(), {});
   return g_gfx->CreateShaderFromSource(ShaderStage::Pixel, source_code.GetBuffer());
@@ -462,6 +754,8 @@ std::unique_ptr<AbstractShader> ShaderCache::CompilePixelShader(const PixelShade
 std::unique_ptr<AbstractShader>
 ShaderCache::CompilePixelUberShader(const UberShader::PixelShaderUid& uid) const
 {
+  if (auto saved = CreateSavedShader<ShaderStage::Pixel>(m_uber_ps_cache, uid))
+    return saved;
   const ShaderCode source_code =
       UberShader::GenPixelShader(m_api_type, m_host_config, uid.GetUidData());
   return g_gfx->CreateShaderFromSource(ShaderStage::Pixel, source_code.GetBuffer(), nullptr,
@@ -476,13 +770,11 @@ const AbstractShader* ShaderCache::InsertVertexShader(const VertexShaderUid& uid
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (!binary.empty())
-        m_vs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_vs_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_vertex_shaders_created);
+#ifdef _WIN32
+    Orca::GpuDiagnostics::ShaderCreated(false, false);
+#endif
     INCSTAT(g_stats.num_vertex_shaders_alive);
     entry.shader = std::move(shader);
   }
@@ -498,13 +790,11 @@ const AbstractShader* ShaderCache::InsertVertexUberShader(const UberShader::Vert
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (!binary.empty())
-        m_uber_vs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_uber_vs_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_vertex_shaders_created);
+#ifdef _WIN32
+    Orca::GpuDiagnostics::ShaderCreated(false, true);
+#endif
     INCSTAT(g_stats.num_vertex_shaders_alive);
     entry.shader = std::move(shader);
   }
@@ -520,13 +810,11 @@ const AbstractShader* ShaderCache::InsertPixelShader(const PixelShaderUid& uid,
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (!binary.empty())
-        m_ps_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_ps_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_pixel_shaders_created);
+#ifdef _WIN32
+    Orca::GpuDiagnostics::ShaderCreated(true, false);
+#endif
     INCSTAT(g_stats.num_pixel_shaders_alive);
     entry.shader = std::move(shader);
   }
@@ -542,13 +830,11 @@ const AbstractShader* ShaderCache::InsertPixelUberShader(const UberShader::Pixel
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (!binary.empty())
-        m_uber_ps_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_uber_ps_cache, uid, *shader, m_api_type);
     INCSTAT(g_stats.num_pixel_shaders_created);
+#ifdef _WIN32
+    Orca::GpuDiagnostics::ShaderCreated(true, true);
+#endif
     INCSTAT(g_stats.num_pixel_shaders_alive);
     entry.shader = std::move(shader);
   }
@@ -569,12 +855,7 @@ const AbstractShader* ShaderCache::CreateGeometryShader(const GeometryShaderUid&
 
   if (shader && !entry.shader)
   {
-    if (g_ActiveConfig.bShaderCache && g_backend_info.bSupportsShaderBinaries)
-    {
-      auto binary = shader->GetBinary();
-      if (!binary.empty())
-        m_gs_cache.disk_cache.Append(uid, binary.data(), static_cast<u32>(binary.size()));
-    }
+    SaveShader(m_gs_cache, uid, *shader, m_api_type);
     entry.shader = std::move(shader);
   }
 
@@ -741,6 +1022,28 @@ ShaderCache::GetGXPipelineConfig(const GXUberPipelineUid& config_in)
                              AbstractPipelineUsage::GXUber);
 }
 
+std::optional<const AbstractPipeline*>
+ShaderCache::GetUberPipelineForUidIfReady(const GXUberPipelineUid& uid)
+{
+  const auto it = m_gx_uber_pipeline_cache.find(uid);
+  if (it != m_gx_uber_pipeline_cache.end() && !it->second.second)
+    return it->second.first.get();
+
+  // Bail out if a stage is still compiling in the background; GetGXPipelineConfig would
+  // otherwise compile it again on this thread.
+  const GXUberPipelineUid config = ApplyDriverBugs(uid);
+  const auto vs = m_uber_vs_cache.shader_map.find(config.vs_uid);
+  if (vs != m_uber_vs_cache.shader_map.end() && vs->second.pending)
+    return std::nullopt;
+  UberShader::PixelShaderUid ps_uid = config.ps_uid;
+  UberShader::ClearUnusedPixelShaderUidBits(m_api_type, m_host_config, &ps_uid);
+  const auto ps = m_uber_ps_cache.shader_map.find(ps_uid);
+  if (ps != m_uber_ps_cache.shader_map.end() && ps->second.pending)
+    return std::nullopt;
+
+  return GetUberPipelineForUid(uid);
+}
+
 const AbstractPipeline* ShaderCache::InsertGXPipeline(const GXPipelineUid& config,
                                                       std::unique_ptr<AbstractPipeline> pipeline)
 {
@@ -865,24 +1168,146 @@ void ShaderCache::LoadPipelineUIDCache()
   INFO_LOG_FMT(VIDEO, "Read {} pipeline UIDs from {}", m_gx_pipeline_cache.size(), filename);
 }
 
+// Orca's shipped pipeline list (Data/Sys/Orca/<profile>.uidcache), recorded from reference
+// matches on Windows. Its pipelines join the player's native Cache/<game>.uidcache in memory and
+// compile before the first frame, so a player's first match doesn't meet a pipeline the driver
+// builds at its first draw (an ubershader stand-in, then a GPU stall at the next save or present).
+// It is read only: the player's own file records only what the seed lacks. Pipeline UIDs only
+// describe what is drawn, so a stale or foreign entry costs boot time, never correctness.
+// ORCA_SHADER_SEED=0 disables it.
+const char* ShaderCache::LoadPipelineUIDSeed(SeedReport& seed)
+{
+  constexpr u32 CACHE_FILE_MAGIC = 0x44495550;  // PUID
+  constexpr size_t CACHE_HEADER_SIZE = sizeof(u32) + sizeof(u32);
+  // A seed is a few hundred pipelines; anything far larger is not one of Orca's.
+  constexpr u64 MAX_SEED_BYTES = 16 * 1024 * 1024;
+  if (Orca::GetEnv("ORCA_SHADER_SEED") == "0")
+    return "disabled";
+  std::string list;
+  if (const Orca::Profile* profile = Orca::ActiveProfile())
+  {
+    if (profile->mod)
+      return "mod";
+    list = profile->game_id;
+  }
+#ifdef ORCA_BRAWL_ONLINE
+  else if (Orca::BoMode::Enabled())
+  {
+    // BO mode has no profile; its list is Project+'s plus what Brawl Online matches drew.
+    list = "BRAWLONLINE";
+  }
+#endif
+  if (list.empty())
+    return "no-profile";
+  const std::string filename = File::GetSysDirectory() + "Orca/" + list + ".uidcache";
+  File::IOFile file(filename, "rb");
+  if (!file)
+    return "open-failed";
+  const u64 file_size = file.GetSize();
+  if (file_size < CACHE_HEADER_SIZE || file_size > MAX_SEED_BYTES)
+    return "size";
+  const u64 bytes = file_size - CACHE_HEADER_SIZE;
+  seed.count = static_cast<size_t>(bytes / sizeof(PipelineSeedRecord));
+  u32 magic = 0;
+  u32 version = 0;
+  if (!file.ReadBytes(&magic, sizeof(magic)) || !file.ReadBytes(&version, sizeof(version)))
+    return "header-read";
+  if (magic != CACHE_FILE_MAGIC)
+    return "magic";
+  if (version != GX_PIPELINE_UID_VERSION)
+    return "version";
+  if (bytes % sizeof(PipelineSeedRecord) != 0)
+    return "record-size";
+
+  for (size_t i = 0; i < seed.count; ++i)
+  {
+    PipelineSeedRecord record;
+    if (!file.ReadBytes(&record, sizeof(record)))
+      return "record-read";
+    SerializedGXPipelineUid uid;
+    if (!record.Decode(&uid))
+    {
+      ++seed.invalid;
+      continue;
+    }
+    const auto& entry = AddSerializedGXPipelineUID(uid);
+    if (!seed.entries.insert(&entry).second)
+      ++seed.duplicates;
+    else if (entry.first)
+      ++seed.cached;
+  }
+  return seed.invalid ? "record-layout" : "ok";
+}
+
 void ShaderCache::ClosePipelineUIDCache()
 {
   // This is left as a method in case we need to append extra data to the file in the future.
   m_gx_pipeline_uid_cache_file.Close();
+  m_efb_copy_uid_cache_file.Close();
 }
 
-void ShaderCache::AddSerializedGXPipelineUID(const SerializedGXPipelineUid& uid)
+void ShaderCache::LoadEFBCopyUIDCache()
+{
+  using TextureConversionShaderGen::TCShaderUid;
+  using TextureConversionShaderGen::UidData;
+  const std::string filename =
+      File::GetUserPath(D_CACHE_IDX) + SConfig::GetInstance().GetGameID() + ".efbcopy.uidcache";
+  std::vector<TCShaderUid> uids;
+  {
+    File::IOFile in(filename, "rb");
+    u32 header[3] = {};
+    if (in && in.ReadArray(header, 3) && header[0] == EFB_COPY_UID_MAGIC &&
+        header[1] == EFB_COPY_UID_VERSION && header[2] == sizeof(UidData))
+    {
+      TCShaderUid uid;
+      while (in.ReadBytes(uid.GetUidData(), sizeof(UidData)))
+      {
+        // Skip invalid entries from a damaged file.
+        if (static_cast<u32>(uid.GetUidData()->dst_format) <= static_cast<u32>(EFBCopyFormat::XFB))
+          uids.push_back(uid);
+      }
+    }
+  }
+  // Compile them before the first frame. A bad entry only costs a wasted compile.
+  for (const TCShaderUid& uid : uids)
+    GetEFBCopyToVRAMPipeline(uid);
+  OpenEFBCopyUIDCache();
+  INFO_LOG_FMT(VIDEO, "Compiled {} EFB copy pipelines from {}", uids.size(), filename);
+}
+
+void ShaderCache::OpenEFBCopyUIDCache()
+{
+  // Rewrite the whole file (dropping any torn last entry), then append new copies as they appear.
+  const std::string filename =
+      File::GetUserPath(D_CACHE_IDX) + SConfig::GetInstance().GetGameID() + ".efbcopy.uidcache";
+  if (!m_efb_copy_uid_cache_file.Open(filename, "wb"))
+    return;
+  const u32 header[3] = {EFB_COPY_UID_MAGIC, EFB_COPY_UID_VERSION,
+                         sizeof(TextureConversionShaderGen::UidData)};
+  m_efb_copy_uid_cache_file.WriteArray(header, 3);
+  for (const auto& [uid, pipeline] : m_efb_copy_to_vram_pipelines)
+    m_efb_copy_uid_cache_file.WriteBytes(uid.GetUidData(), uid.GetUidDataSize());
+  m_efb_copy_uid_cache_file.Flush();
+}
+
+void ShaderCache::AppendEFBCopyUID(const TextureConversionShaderGen::TCShaderUid& uid)
+{
+  if (!m_efb_copy_uid_cache_file.IsOpen())
+    return;
+  if (!m_efb_copy_uid_cache_file.WriteBytes(uid.GetUidData(), uid.GetUidDataSize()) ||
+      !m_efb_copy_uid_cache_file.Flush())
+  {
+    m_efb_copy_uid_cache_file.Close();
+  }
+}
+
+ShaderCache::PipelineEntry&
+ShaderCache::AddSerializedGXPipelineUID(const SerializedGXPipelineUid& uid)
 {
   GXPipelineUid real_uid;
   UnserializePipelineUid(uid, real_uid);
-
-  auto iter = m_gx_pipeline_cache.find(real_uid);
-  if (iter != m_gx_pipeline_cache.end())
-    return;
-
-  // Flag it as empty with a null pipeline object, for later compilation.
-  auto& entry = m_gx_pipeline_cache[real_uid];
-  entry.second = false;
+  // A new entry starts empty and not pending. Keep any pipeline loaded from disk.
+  return m_gx_pipeline_cache[real_uid];
 }
 
 void ShaderCache::AppendGXPipelineUID(const GXPipelineUid& config)
@@ -1266,6 +1691,7 @@ ShaderCache::GetEFBCopyToVRAMPipeline(const TextureConversionShaderGen::TCShader
   if (iter != m_efb_copy_to_vram_pipelines.end())
     return iter->second.get();
 
+  const Orca::Perf::CompileScope perf_compile;
   auto shader_code = TextureConversionShaderGen::GeneratePixelShader(m_api_type, uid.GetUidData());
   auto shader = g_gfx->CreateShaderFromSource(
       ShaderStage::Pixel, shader_code.GetBuffer(), nullptr,
@@ -1288,6 +1714,8 @@ ShaderCache::GetEFBCopyToVRAMPipeline(const TextureConversionShaderGen::TCShader
   config.framebuffer_state = RenderState::GetRGBA8FramebufferState();
   config.usage = AbstractPipelineUsage::Utility;
   auto iiter = m_efb_copy_to_vram_pipelines.emplace(uid, g_gfx->CreatePipeline(config));
+  if (g_ActiveConfig.bShaderCache && iiter.first->second)
+    AppendEFBCopyUID(uid);
   return iiter.first->second.get();
 }
 
@@ -1297,6 +1725,7 @@ const AbstractPipeline* ShaderCache::GetEFBCopyToRAMPipeline(const EFBCopyParams
   if (iter != m_efb_copy_to_ram_pipelines.end())
     return iter->second.get();
 
+  const Orca::Perf::CompileScope perf_compile;
   const std::string shader_code =
       TextureConversionShaderTiled::GenerateEncodingShader(uid, m_api_type);
   const auto shader =
@@ -1417,6 +1846,7 @@ const AbstractPipeline* ShaderCache::GetTextureReinterpretPipeline(TextureFormat
   if (!inserted)
     return iter->second.get();
 
+  const Orca::Perf::CompileScope perf_compile;
   std::string shader_source =
       FramebufferShaderGen::GenerateTextureReinterpretShader(from_format, to_format);
   if (shader_source.empty())

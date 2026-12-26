@@ -39,6 +39,13 @@ inline void YieldCPU()
 
 void SetCurrentThreadName(const char* name);
 
+#ifdef ORCA_BRAWL_ONLINE
+// Brawl Online core API surface. Keeps the thread at its priority until the online port wires it.
+inline void SetCurrentThreadBackgroundPriority()
+{
+}
+#endif
+
 #ifndef _WIN32
 // Returns the lowest address of the stack and the size of the stack
 std::tuple<void*, size_t> GetCurrentThreadStack();
