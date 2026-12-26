@@ -1,0 +1,27 @@
+--- a/core/src/Config/OnlineSettings.cpp
++++ b/core/src/Config/OnlineSettings.cpp
+@@ -25,12 +25,22 @@
+ }
+ }  // namespace
+ 
++// Orca: only a LIVE build (ORCA_BO_LIVE) defaults to her servers. Any other build names none of
++// hers and reaches a server only from explicit config (a stand-in's -C Dolphin.Online.* or the ini),
++// so it boots offline by default.
++#ifdef ORCA_BO_LIVE
++#define ORCA_BO_DEFAULT_MM_HOST "mm.brawlonline.net"
++#define ORCA_BO_DEFAULT_ACCOUNTS_URL "https://brawlonline.net"
++#else
++#define ORCA_BO_DEFAULT_MM_HOST ""
++#define ORCA_BO_DEFAULT_ACCOUNTS_URL ""
++#endif
+ const Info<std::string> ONLINE_MM_HOST{{System::Main, "Online", "MatchmakingHost"},
+-                                       "mm.brawlonline.net"};
++                                       ORCA_BO_DEFAULT_MM_HOST};
+ const Info<int> ONLINE_MM_PORT{{System::Main, "Online", "MatchmakingPort"}, 43113};
+ const Info<bool> ONLINE_USE_DEV_SERVER{{System::Main, "Online", "UseDevServer"}, false};
+ const Info<std::string> ONLINE_ACCOUNTS_URL{{System::Main, "Online", "AccountsUrl"},
+-                                            "https://brawlonline.net"};
++                                            ORCA_BO_DEFAULT_ACCOUNTS_URL};
+ const Info<std::string> ONLINE_DEV_ACCOUNTS_URL{{System::Main, "Online", "DevAccountsUrl"},
+                                                 "http://127.0.0.1:8080"};
+ 

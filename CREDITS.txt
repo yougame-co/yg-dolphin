@@ -1,0 +1,25 @@
+This build contains code from Brawl Online.
+
+Brawl Online: https://brawlonline.net
+Source: https://github.com/sarahkittyy/brawlonline.net
+Release 0.2.75, commit fe8af732341377dfdeb89cd872cbff6bc293d6b6
+
+What comes from Brawl Online:
+- The online core (their folder core/), copied unchanged. Licence: GPL-2.0-or-later.
+- Files from their Dolphin fork (their folder dolphin/) that the core uses, copied unchanged.
+  Licence: GPL-2.0-or-later.
+- The game-side files in Sys/Orca/BrawlOnline/card-overlay.bin, built by YouGame from their folder
+  game-code/. That folder is a fork of Brawlback's brawlback-asm. Licence: MIT.
+
+What they build on, also in this program:
+- GekkoNet, by Jamie Meyer. Licence: BSD 2-Clause.
+- zpp_bits, by Eyal Z. Licence: MIT.
+- Monocypher. Licence: BSD 2-Clause or CC0-1.0.
+- Syriinge, by Sammi Husky. Licence: MIT.
+
+YouGame wrote the parts that connect this code to YG Dolphin. In the source they are in
+Source/Core/Core/Orca/BrawlOnline and Source/Core/Core/Orca/BoProto.
+
+YouGame made this build. It is not a Brawl Online release.
+
+The licence texts and Brawl Online's own notices are in the LICENSES folder.

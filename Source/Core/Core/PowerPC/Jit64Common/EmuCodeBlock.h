@@ -98,12 +98,38 @@ public:
   void SafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize, s32 offset,
                          BitSet32 registersInUse, int flags = 0);
 
+  static constexpr u32 GATHER_PIPE_ADDRESS = 0xcc008000;
+  enum class GatherPipeStore
+  {
+    None,
+    Direct,
+    Guarded,
+  };
+  void EmitGatherPipeWrite(int bits, Gen::X64Reg value, bool swap);
+  void WriteFloatToMemory(GatherPipeStore pipe, Gen::X64Reg addr, int bits, s32 offset,
+                          BitSet32 registers_in_use, int flags = 0);
+
   // applies to safe and unsafe WriteRegToReg
   bool WriteClobbersRegValue(int accessSize, bool swap);
 
   // returns true if an exception could have been caused
   bool WriteToConstAddress(int accessSize, Gen::OpArg arg, u32 address, BitSet32 registersInUse);
   void WriteToConstRamAddress(int accessSize, Gen::OpArg arg, u32 address, bool swap = true);
+
+  // Rollback write marks (Rollback/WriteMarks.h): marks the 64-byte granules a store of
+  // `access_bits` at reg_addr + offset (or at a constant address) writes. Emitted only while marks
+  // are on, or for code compiled once (m_write_marks_runtime) behind a runtime check. Preserves
+  // every register; clobbers the flags (stores never carry flags across them).
+  void EmitWriteMark(Gen::X64Reg reg_addr, s32 offset, int access_bits);
+  void EmitWriteMarkConst(u32 address, int access_bits);
+  // Mark kinds (WriteMarks::CountKinds, YG_SNAPTIME=1 counter runs only): before a store of `value`
+  // (`access_bits` wide, byte-swapped when `swap`) at `address` + offset, notes whether it writes
+  // the bytes already there (KIND_SAME) or changes them (KIND_CHANGED). `address` is a register or
+  // an immediate. Preserves every register; clobbers the flags.
+  void EmitWriteKind(const Gen::OpArg& value, const Gen::OpArg& address, s32 offset,
+                     int access_bits, bool swap);
+  // The same for a store that notes `kind` without comparing (dcbz).
+  void EmitWriteKindFlag(Gen::X64Reg reg_addr, s32 offset, u8 kind);
 
   void JitGetAndClearCAOV(bool oe);
   void JitSetCA();
@@ -131,7 +157,10 @@ public:
   void Clear();
 
 protected:
+  // Set by code generated once, at startup (the asm routines): marks behind a runtime check.
+  bool m_write_marks_runtime = false;
   Jit64& m_jit;
+  bool m_fifo_burst = true;
   ConstantPool m_const_pool;
   FarCodeCache m_far_code;
 

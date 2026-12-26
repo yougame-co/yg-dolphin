@@ -24,6 +24,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -461,6 +462,8 @@ void Jit64::dcbz(UGeckoInstruction inst)
     FixupBranch slow = J_CC(CC_Z, Jump::Near);
 
     // Fast path: compute full address, then zero out 32 bytes of memory.
+    EmitWriteKindFlag(RSCRATCH, 0, Rollback::WriteMarks::KIND_DCBZ);
+    EmitWriteMark(RSCRATCH, 0, 8);  // a 32-byte aligned line sits in one granule
     if (cpu_info.bAVX)
     {
       VXORPS(XMM0, XMM0, R(XMM0));

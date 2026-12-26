@@ -16,10 +16,15 @@
 // inside callback:
 //   ScheduleEvent(periodInCycles - cyclesLate, callback, "whatever")
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -28,6 +33,7 @@
 #include "Common/SPSCQueue.h"
 #include "Common/Timer.h"
 #include "Core/CPUThreadConfigCallback.h"
+#include "Core/Rollback/AudioPause.h"
 
 class PointerWrap;
 
@@ -38,6 +44,9 @@ class System;
 
 namespace CoreTiming
 {
+// Rollback harness diagnostics: when set, every executed event is appended.
+extern std::vector<std::string>* g_rollback_event_trace;
+
 // These really shouldn't be global, but jit64 accesses them directly
 struct Globals
 {
@@ -104,6 +113,112 @@ public:
   u64 GetIdleTicks() const;
   TimePoint GetTargetHostTime(s64 target_cycle);
 
+  // Orca rollback pacing (CPU thread). The throttle maps an emulated cycle to a host time. A
+  // rollback restores that reference once the re-run catches up, so the rollback's cost is made up
+  // instead of delaying every later frame. ResetThrottleToNow drops any lead or lag.
+  std::pair<s64, TimePoint> GetThrottleReference() const;
+  void SetThrottleReference(const std::pair<s64, TimePoint>& reference);
+  void ResetThrottleToNow();
+  // A time sync's factor on the emulation speed (1.0 = none), on top of the configured speed
+  // (Brawl Online's gameplay session, Engine::SetRollbackSpeedAdjustment). CPU thread.
+  void SetSpeedAdjustment(double factor);
+  double GetSpeedAdjustment() const { return m_speed_adjustment; }
+
+#ifdef ORCA_BRAWL_ONLINE
+  // Brawl Online gameplay session. The CPU owns the schedule, including the lead callback.
+  // The video thread only needs the session's presentation switches.
+  void SetPresentPacing(bool on);
+  bool InPacedSession() const { return m_pacing.load(std::memory_order_acquire).session; }
+  bool PresentPacingActive() const { return m_pacing.load(std::memory_order_relaxed).active; }
+  static bool SessionImmediateXFB();
+  bool SessionRush() const { return m_pacing.load(std::memory_order_relaxed).rush; }
+  void OnPresentedXFBCopy();
+  using PacedSleepLead = DT (*)();
+  void SetPacedSleepLead(PacedSleepLead lead)
+  {
+    m_paced_sleep_lead = InPacedSession() ? lead : nullptr;
+  }
+  // A rollback's load and re-runs: the shown frame after them keeps the time it was due before.
+  void BeginRollbackBurst();
+  void EndRollbackResimulation(bool was_resimulating);
+
+  // Region loads leave the sound system running. The session charges each re-run's fields
+  // in ticks, since its passes need not start or end at a field boundary.
+  void SetRollbackLoadWait(bool waiting);
+  bool IsRollbackLoadWait() const { return m_rollback_load_wait; }
+#endif
+
+  void SetRollbackAudioWaits(bool wait)
+  {
+    m_rollback_audio_waits.store(wait, std::memory_order_relaxed);
+    if (!wait)
+    {
+      m_rollback_audio_pause = 0;
+      m_region_audio.reset();
+    }
+  }
+  bool RollbackAudioWaits() const { return m_rollback_audio_waits.load(std::memory_order_relaxed); }
+  void AddRollbackAudioPause(s64 ticks)
+  {
+    if (RollbackAudioWaits())
+      m_rollback_audio_pause += ticks;
+  }
+  // RingPort bills actual ticks. The BO core supplies its own pause budget instead.
+  void BeginRegionAudio()
+  {
+    m_region_audio.emplace();
+    SetRollbackAudioWaits(true);
+  }
+  void SetRegionAudioRerun(bool active)
+  {
+    if (m_region_audio)
+      m_region_audio->SetRerun(active, static_cast<s64>(GetTicks()));
+  }
+  const std::optional<Rollback::AudioPause>& RegionAudio() const { return m_region_audio; }
+  bool TakeRollbackAudioPause(s64 ticks)
+  {
+    if (m_region_audio)
+      return m_region_audio->Hold(static_cast<s64>(GetTicks()), ticks);
+#ifdef ORCA_BRAWL_ONLINE
+    // A BO load holds the DMA without spending the re-run's pause.
+    if (IsRollbackLoadWait() && RollbackAudioWaits())
+      return true;
+#endif
+    if (m_rollback_audio_pause <= 0)
+      return false;
+    // Keep the signed remainder for the next pause, including a partial DMA period.
+    m_rollback_audio_pause -= ticks;
+    return true;
+  }
+
+#ifdef ORCA_BRAWL_ONLINE
+  // Moves the schedule earlier (a time sync's catch-up).
+  void AdvanceThrottle(DT amount);
+  DT TakeMaxBehindSchedule() { return std::exchange(m_max_behind_schedule, DT{}); }
+  std::optional<TimePoint> ScheduledHostTime();
+  DT TakeThrottleSleep() { return std::exchange(m_throttle_sleep, DT{}); }
+
+  // A frame-end game waits before reading the controllers. Its picture is due at that same
+  // instant, even if the wait ended early to leave room for a rollback.
+  void SetFrameEndPresent(bool on);
+  bool PaceLoopTop();
+  bool LoopTopPacing(TimePoint now) const;
+  TimePoint LoopTopDue() const { return m_loop_top_due; }
+#endif
+
+  // Orca: rollback in a frame's spare time. Until `owner` is gone, `poll` is called about every
+  // millisecond the throttle sleeps on the CPU thread. Once it returns true the throttle stops
+  // sleeping, and EarlyDue() is the time the sleeps would have lasted to, until ClearEarlyDue().
+  void SetEarlyPoll(std::function<bool()> poll, std::weak_ptr<void> owner)
+  {
+    m_early_poll = std::move(poll);
+    m_early_owner = std::move(owner);
+  }
+  // Sleeps until `time`, or for about a millisecond if that is sooner.
+  void SleepSlice(TimePoint time);
+  std::optional<TimePoint> EarlyDue() const { return m_early_due; }
+  void ClearEarlyDue() { m_early_due.reset(); }
+
   void RefreshConfig();
 
   void DoState(PointerWrap& p);
@@ -166,6 +281,7 @@ public:
   void SleepUntil(TimePoint time_point);
 
   // Used by VideoInterface
+  bool UseImmediateXFB() const;
   bool GetVISkip() const;
 
   float GetOverclock() const;
@@ -211,6 +327,40 @@ private:
   bool m_config_sync_on_skip_idle = false;
   bool m_config_rush_frame_presentation = false;
 
+#ifdef ORCA_BRAWL_ONLINE
+  struct PresentationSettings
+  {
+    bool session;
+    bool rush;
+    bool immediate;
+    bool active;
+  };
+  std::atomic<PresentationSettings> m_pacing{PresentationSettings{}};
+  PacedSleepLead m_paced_sleep_lead = nullptr;
+  std::optional<TimePoint> m_rollback_burst_due;
+  // Session state outside DoState. Only the mode is also read by the mixer thread.
+  bool m_rollback_load_wait = false;
+#endif
+  std::optional<Rollback::AudioPause> m_region_audio;
+  std::atomic_bool m_rollback_audio_waits{false};
+  s64 m_rollback_audio_pause = 0;
+#ifdef ORCA_BRAWL_ONLINE
+  DT m_max_behind_schedule{};
+  DT m_throttle_sleep{};
+  bool m_frame_end_present = false;
+  TimePoint m_last_loop_top_pace{};
+  TimePoint m_loop_top_due{};
+
+  void RefreshPresentPacing();
+  void NoteBehindSchedule(s64 cycle, TimePoint time);
+  TimePoint ThrottleSleep(s64 cycle, TimePoint time, bool paced_lead);
+  TimePoint PacedSleepUntil(TimePoint target);
+#endif
+
+  std::function<bool()> m_early_poll;
+  std::weak_ptr<void> m_early_owner;
+  std::optional<TimePoint> m_early_due;
+
   s64 m_throttle_reference_cycle = 0;
   TimePoint m_throttle_reference_time = Clock::now();
   u32 m_throttle_adj_clock_per_sec = 0;
@@ -220,11 +370,13 @@ private:
   DT m_max_variance = {};
   bool m_correct_time_drift = false;
   double m_emulation_speed = 1.0;
+  double m_speed_adjustment = 1.0;
 
   bool IsSpeedUnlimited() const;
   void UpdateSpeedLimit(s64 cycle, double new_speed);
   void ResetThrottle(s64 cycle);
   TimePoint CalculateTargetHostTimeInternal(s64 target_cycle);
+  TimePoint ThrottleTarget(s64 target_cycle, TimePoint time);
   void UpdateVISkip(TimePoint current_time, TimePoint target_time);
 
   int DowncountToCycles(int downcount) const;

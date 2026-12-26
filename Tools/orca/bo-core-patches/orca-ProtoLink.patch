@@ -1,0 +1,14 @@
+--- a/include/BrawlOnline/Online/OnlineSession.h
++++ b/include/BrawlOnline/Online/OnlineSession.h
+@@ -166,3 +166,11 @@
+   const std::vector<_ENetPeer*>& GetPeers() const { return m_peers; }
++  _ENetHost* GetHost6() const { return m_host6.get(); }
++  const std::vector<_ENetPeer*>& GetPeers6() const { return m_peers6; }
++  // Take this before TakeHost(), which otherwise releases the IPv6 socket.
++  HostPtr TakeHost6()
++  {
++    m_peers6.clear();
++    return std::move(m_host6);
++  }
+
+   // For backends that keep using this ENet host (Slippi does: SlippiNetplayClient owns it).
