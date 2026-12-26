@@ -1,0 +1,106 @@
+--- a/core/src/Rollback/GameplaySession.cpp
++++ b/core/src/Rollback/GameplaySession.cpp
+@@ -3,4 +3,6 @@
+
+ #include "BrawlOnline/Rollback/GameplaySession.h"
++#include "Core/Orca/BrawlOnline/ProtoBackend.h"
++#include "Core/Orca/BrawlOnline/ProtoHooks.h"
+ #include "BrawlOnline/Engine.h"
+
+@@ -10337,4 +10339,6 @@
+ LinkRoundTrip GetLinkRoundTrip()
+ {
++  if (Orca::BoProto::Hooks::Selected())
++    return Orca::BoProto::Backend::GetLinkRoundTrip();
+   std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
+   LinkRoundTrip out;
+@@ -10717,4 +10721,6 @@
+ bool PeerAnswered()
+ {
++  if (Orca::BoProto::Hooks::Selected())
++    return Orca::BoProto::Backend::PeerAnswered();
+   return s_peer_answered;
+ }
+@@ -10747,4 +10753,61 @@
+ }
+
++// The bo transport runs the same menu module. Use its registered callbacks and
++// published strikes without starting a second gameplay session.
++void ReportBoGame(const GameResult& result)
++{
++  ReportGameResult(result);
++}
++
++StageDecision DecideBoStage(u32 game)
++{
++  return DecideStage(game);
++}
++
++picojson::object BoLocalExtra()
++{
++  std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
++  return s_local_extra;
++}
++
++picojson::value BoRestore(int frame, const Orca::BoProto::RecoveryFrame* record,
++                         const Restore& previous, u8 ports)
++{
++  MatchSetup setup;
++  setup.restore = previous;
++  setup.restore.frame = 0;
++  setup.restore.checksum = 0;
++  if (record)
++  {
++    FrameRecord rec;
++    rec.frame = frame;
++    rec.checksum = record->state.crc;
++    rec.frames_left = record->remaining;
++    for (int port = 0; port < MAX_LOBBY_PLAYERS; ++port)
++    {
++      setup.players[port].present = (ports & (1 << port)) != 0;
++      rec.damage[port] = record->state.fighters[port][1];
++      rec.stocks[port] = record->state.fighters[port][2];
++    }
++    setup.restore = RestoreOf(rec, setup);
++  }
++  return SetupJson(setup).get("rs");
++}
++
++std::optional<Restore> ReadBoRestore(const picojson::value& value)
++{
++  return RestoreFromJson(value);
++}
++
++bool BoIgnoreQualityPing()
++{
++  return s_quality_ignore_ping;
++}
++
++u32 BoDesyncLimit()
++{
++  return s_desync_limit;
++}
++
+ void SetGameResultCallback(std::function<void(const GameResult&)> callback)
+ {
+@@ -10405,4 +10466,6 @@
+ picojson::object GetPlayerExtra(int port)
+ {
++  if (Orca::BoProto::Hooks::Selected())
++    return Orca::BoProto::Backend::GetPlayerExtra(port);
+   std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
+   if (s.mode != Mode::Network || port < 0 || port >= MAX_LOBBY_PLAYERS || port == s.local_slot ||
+@@ -10423,4 +10486,6 @@
+ std::optional<LockIn> GetPlayerLock(int port)
+ {
++  if (Orca::BoProto::Hooks::Selected())
++    return Orca::BoProto::Backend::GetPlayerLock(port);
+   std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
+   if (s.mode != Mode::Network || port < 0 || port >= MAX_LOBBY_PLAYERS)
+@@ -10441,4 +10506,6 @@
+ Lobby GetLobby()
+ {
++  if (Orca::BoProto::Hooks::Selected())
++    return Orca::BoProto::Backend::GetLobby();
+   std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
+   Lobby l;

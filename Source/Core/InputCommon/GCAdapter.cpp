@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -37,12 +38,19 @@ using namespace std::chrono_literals;
 #include "Core/HW/SI/SI.h"
 #include "Core/HW/SI/SI_Device.h"
 #include "Core/HW/SystemTimers.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/UX/AppAdapter.h"
 #include "Core/System.h"
 #include "InputCommon/GCPadStatus.h"
+#include "InputCommon/LocalInput.h"
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
 #include "Common/ScopeGuard.h"
 #include "Core/LibusbUtils.h"
+
+#include "../../../Externals/yougame/yougame_dolphin_adapter.h"
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
 #include "jni/AndroidCommon/IDCache.h"
 #endif
@@ -86,6 +94,15 @@ enum class AdapterStatus
 static std::atomic<AdapterStatus> s_status = AdapterStatus::NotDetected;
 static std::atomic<libusb_error> s_adapter_error = LIBUSB_SUCCESS;
 static libusb_device_handle* s_handle = nullptr;
+// The YouGame app has the adapter open and shares its reports (yougame_dolphin_adapter.h): the
+// threads below read those, and s_handle stays null.
+static std::atomic<bool> s_from_app = false;
+// The USB handle is owned by setup/reset and their worker threads. Consumers only need
+// the published detection state, never the pointer itself.
+static bool IsOpen()
+{
+  return s_status.load() == AdapterStatus::Detected;
+}
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
 // Java classes
 static jclass s_adapter_class;
@@ -116,9 +133,13 @@ struct PortState
 
   ControllerType controller_type = ControllerType::None;
   bool is_new_connection = false;
+#ifdef ORCA_BRAWL_ONLINE
+  std::optional<Clock::time_point> gone_at;
+  std::optional<Clock::time_point> starting_since;
+#endif
 };
 
-// Only access with s_mutex held!
+// Only access with s_read_mutex held!
 static std::array<PortState, SerialInterface::MAX_SI_CHANNELS> s_port_states;
 
 static std::array<u8, CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE> s_controller_write_payload;
@@ -132,9 +153,14 @@ static Common::Event s_write_happened;
 
 static std::mutex s_init_mutex;
 static std::mutex s_read_mutex;
-#if GCADAPTER_USE_ANDROID_IMPLEMENTATION
 static std::mutex s_write_mutex;
-#endif
+
+static void ClearPorts()
+{
+  std::lock_guard lock(s_read_mutex);
+  s_port_states.fill({});
+  s_controller_rumble.fill(0);
+}
 
 static std::thread s_adapter_detect_thread;
 static Common::Flag s_adapter_detect_thread_running;
@@ -145,7 +171,18 @@ static Common::Flag s_read_thread_has_init;
 static Common::Flag s_adapter_reads_failing;
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+static std::mutex s_callback_mutex;
 static std::function<void(void)> s_detect_callback;
+static void NotifyDetection()
+{
+  std::function<void()> callback;
+  {
+    std::lock_guard lock(s_callback_mutex);
+    callback = s_detect_callback;
+  }
+  if (callback)
+    callback();
+}
 
 #if defined(__FreeBSD__) && __FreeBSD__ >= 11
 static bool s_libusb_hotplug_enabled = true;
@@ -157,6 +194,7 @@ static libusb_hotplug_callback_handle s_hotplug_handle;
 #endif
 
 static std::unique_ptr<LibusbUtils::Context> s_libusb_context;
+static bool s_mirror_only = false;  // immutable between starting and joining the scan thread
 
 static u8 s_endpoint_in = 0;
 static u8 s_endpoint_out = 0;
@@ -167,9 +205,37 @@ static u64 s_last_init = 0;
 static std::optional<Config::ConfigChangedCallbackID> s_config_callback_id = std::nullopt;
 
 static std::atomic_bool s_is_adapter_wanted = false;
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+// A port is set to the adapter. (s_is_adapter_wanted is also true in a game the YouGame app started,
+// which looks for the app's adapter whatever the ports say.)
+static std::atomic_bool s_is_adapter_configured = false;
+static YouGameAdapter::Ports s_app_ports;
+#endif
+static std::atomic_bool s_always_wanted = false;
 static std::array<std::atomic_bool, SerialInterface::MAX_SI_CHANNELS> s_config_rumble_enabled{};
 
 static std::atomic<double> s_adapter_poll_rate{};
+
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+static int ReadReport(u8* data, int size, int* read)
+{
+  if (!s_from_app.load())
+    return libusb_interrupt_transfer(s_handle, s_endpoint_in, data, size, read, USB_TIMEOUT_MS);
+  if (!YouGameAdapter::Read(data, std::chrono::milliseconds(USB_TIMEOUT_MS)))
+    return LIBUSB_ERROR_TIMEOUT;
+  *read = YouGameAdapter::REPORT_SIZE;
+  return LIBUSB_SUCCESS;
+}
+
+static int WriteRumble(u8* data, int size, int* written)
+{
+  if (!s_from_app.load())
+    return libusb_interrupt_transfer(s_handle, s_endpoint_out, data, size, written, USB_TIMEOUT_MS);
+  YouGameAdapter::Rumble(data);
+  *written = size;
+  return LIBUSB_SUCCESS;
+}
+#endif
 
 static void ReadThreadFunc()
 {
@@ -226,8 +292,7 @@ static void ReadThreadFunc()
 
     int payload_size = 0;
     int transfer_return_code =
-        libusb_interrupt_transfer(s_handle, s_endpoint_in, input_buffer.data(),
-                                  int(input_buffer.size()), &payload_size, USB_TIMEOUT_MS);
+        ReadReport(input_buffer.data(), int(input_buffer.size()), &payload_size);
     if (transfer_return_code == LIBUSB_SUCCESS)
     {
       ProcessInputPayload(input_buffer.data(), payload_size);
@@ -326,9 +391,12 @@ static void WriteThreadFunc()
     if (write_size)
     {
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
-      const int error =
-          libusb_interrupt_transfer(s_handle, s_endpoint_out, s_controller_write_payload.data(),
-                                    write_size, &size, USB_TIMEOUT_MS);
+      std::array<u8, CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE> payload;
+      {
+        std::lock_guard lk(s_write_mutex);
+        payload = s_controller_write_payload;
+      }
+      const int error = WriteRumble(payload.data(), write_size, &size);
       if (error != LIBUSB_SUCCESS)
       {
         ERROR_LOG_FMT(CONTROLLERINTERFACE, "Write: libusb_interrupt_transfer failed: {}",
@@ -361,20 +429,24 @@ static int HotplugCallback(libusb_context* ctx, libusb_device* dev, libusb_hotpl
 {
   if (event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED)
   {
-    if (s_handle == nullptr)
+    if (!IsOpen())
       s_hotplug_event.Set();
   }
   else if (event == LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT)
   {
-    if (s_handle != nullptr && libusb_get_device(s_handle) == dev)
-      Reset();
+    // libusb may deliver the callback during setup. Never wait on the setup lock here.
+    std::unique_lock lock(s_init_mutex, std::try_to_lock);
+    if (lock && s_handle && libusb_get_device(s_handle) == dev)
+    {
+      s_adapter_reads_failing.Set();
+      s_hotplug_event.Set();
+    }
 
     // Reset a potential error status now that the adapter is unplugged
     if (s_status == AdapterStatus::Error)
     {
       s_status = AdapterStatus::NotDetected;
-      if (s_detect_callback != nullptr)
-        s_detect_callback();
+      NotifyDetection();
     }
   }
   return 0;
@@ -401,6 +473,61 @@ Java_org_dolphinemu_dolphinemu_utils_GCAdapter_onAdapterDisconnected(JNIEnv* env
 }
 #endif
 
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+static int PortSetting(int port)
+{
+  return static_cast<int>(Config::Get(Config::GetInfoForSIDevice(port)));
+}
+// A port this run pins (Brawl Online under the app) changes for this run only.
+static void SetPortSetting(int port, int device)
+{
+  Config::SetCurrent(Config::GetInfoForSIDevice(port),
+                     static_cast<SerialInterface::SIDevices>(device));
+}
+
+// Another device in a port would change the emulated machine of one player in a match.
+static bool PortsLocked()
+{
+#ifdef ORCA_BRAWL_ONLINE
+  if (Orca::BoMode::Enabled() && (Orca::BoMode::InMatch() || Orca::BoMode::FirstSaveAhead()))
+    return true;
+#endif
+  return Core::WantsDeterminism();
+}
+
+// Scanning thread, once the YouGame app shares its adapter: starts reading when it is plugged in, and
+// has the ports follow it. The read thread notices when it goes (s_adapter_reads_failing), as with USB.
+static void ScanAppAdapter()
+{
+  if (IsOpen() && !s_from_app.load())
+  {
+    Reset();  // opened before the app's word came: it is the app's
+    if (IsOpen())
+      return;  // setup/reset still owns the read thread
+  }
+  if (!s_from_app.load() && YouGameAdapter::Latest(nullptr, nullptr) == 1)
+  {
+    std::lock_guard lk(s_init_mutex);
+    ClearPorts();
+    s_from_app = true;
+    s_read_adapter_thread_running.Set(true);
+    s_read_adapter_thread = std::thread(ReadThreadFunc);
+    s_adapter_error = LIBUSB_SUCCESS;
+    s_status = AdapterStatus::Detected;
+    NOTICE_LOG_FMT(CONTROLLERINTERFACE, "GC Adapter: reading the YouGame app's");
+    NotifyDetection();
+  }
+  const auto buttons = s_from_app.load() ? ConnectedButtons() : std::nullopt;
+  // One of the two plays: this adapter, or the controllers the app sends itself.
+  const bool locked = PortsLocked();
+  const bool plays = Orca::UX::AppAdapter::Plays(buttons, locked);
+  if (!locked && Orca::UX::AppAdapter::AppChosen())
+    s_app_ports.GiveBack(SerialInterface::SIDEVICE_WIIU_ADAPTER, PortSetting, SetPortSetting);
+  s_app_ports.Update(plays, locked, SerialInterface::SIDEVICE_WIIU_ADAPTER, PortSetting,
+                     SetPortSetting);
+}
+#endif
+
 static void ScanThreadFunc()
 {
   Common::SetCurrentThreadName("GC Adapter Scanning Thread");
@@ -409,10 +536,14 @@ static void ScanThreadFunc()
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
 #if LIBUSB_API_HAS_HOTPLUG
 #ifndef __FreeBSD__
-  s_libusb_hotplug_enabled = libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG) != 0;
+  s_libusb_hotplug_enabled =
+      s_libusb_context && s_libusb_context->IsValid() &&
+      libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG) != 0;
   // As of v1.0.23-rc1 (2026/02) libusb has hotplug event capability on Linux & MacOS, but not on
   // Windows
 #endif
+  if (s_mirror_only)
+    s_libusb_hotplug_enabled = false;
   if (s_libusb_hotplug_enabled)
   {
     const int error = libusb_hotplug_register_callback(
@@ -436,13 +567,21 @@ static void ScanThreadFunc()
 
   while (s_adapter_detect_thread_running.IsSet())
   {
-    if (s_handle == nullptr)
+    const YouGameAdapter::Reader reader = YouGameAdapter::WhoReads();
+    YouGameAdapter::LookForMatch(DeviceConnected);
+    if (reader == YouGameAdapter::Reader::App)
+      ScanAppAdapter();
+    else if (!s_mirror_only && !IsOpen() && reader == YouGameAdapter::Reader::Game &&
+             s_is_adapter_configured.load() && s_libusb_context->IsValid())
     {
       std::lock_guard lk(s_init_mutex);
       Setup();
     }
 
-    if (s_libusb_hotplug_enabled)
+    // The app's adapter has no event here; looking at its shared report costs nothing.
+    if (s_mirror_only || reader != YouGameAdapter::Reader::Game)
+      s_hotplug_event.WaitFor(50ms);
+    else if (s_libusb_hotplug_enabled)
       s_hotplug_event.WaitFor(1000ms);
     else
       Common::SleepCurrentThread(500);
@@ -490,6 +629,7 @@ static void ScanThreadFunc()
 void SetAdapterCallback(std::function<void(void)> func)
 {
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  std::lock_guard lock(s_callback_mutex);
   s_detect_callback = std::move(func);
 #endif
 }
@@ -498,8 +638,11 @@ static void StartScanThread()
 {
   if (s_adapter_detect_thread_running.IsSet())
     return;
+  // ScanAppAdapter can change a port and re-enter here while StopScanThread is joining it.
+  if (s_adapter_detect_thread.joinable())
+    return;
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
-  if (!s_libusb_context->IsValid())
+  if (!s_mirror_only && !s_libusb_context->IsValid() && !YouGameAdapter::AppLaunch())
     return;
 #endif
   s_adapter_detect_thread_running.Set(true);
@@ -517,7 +660,7 @@ static void StopScanThread()
 
 static void RefreshConfig()
 {
-  bool is_adapter_wanted = false;
+  bool is_adapter_wanted = s_always_wanted.load(std::memory_order_relaxed);
 
   for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)
   {
@@ -527,6 +670,10 @@ static void RefreshConfig()
                                      std::memory_order_relaxed);
   }
 
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  s_is_adapter_configured.store(is_adapter_wanted);
+  is_adapter_wanted |= YouGameAdapter::AppLaunch();
+#endif
   s_is_adapter_wanted.store(is_adapter_wanted, std::memory_order_relaxed);
 
   if (is_adapter_wanted)
@@ -535,15 +682,29 @@ static void RefreshConfig()
     StopScanThread();
 }
 
-void Init()
+void AlwaysWant()
 {
-#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
-  if (s_handle != nullptr)
+  s_always_wanted.store(true, std::memory_order_relaxed);
+}
+
+void Init(Access access)
+{
+  if (access == Access::Disabled || InputCommon::LocalInputDisabled())
     return;
 
-  s_libusb_context = std::make_unique<LibusbUtils::Context>();
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  if (IsInitialized())
+    return;
+
+#ifdef ORCA_BRAWL_ONLINE
+  // Standalone and older launches have no mirror callback.
+  YouGameAdapter::SetOwnMatch(Orca::BoMode::InMatch);
+#endif
+  s_mirror_only = access == Access::MirrorOnly;
+  if (!s_mirror_only)
+    s_libusb_context = std::make_unique<LibusbUtils::Context>();
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
-  if (s_fd)
+  if (access == Access::MirrorOnly || s_fd)
     return;
 #endif
 
@@ -573,6 +734,15 @@ void Init()
   RefreshConfig();
 }
 
+bool IsInitialized()
+{
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  return s_mirror_only || s_libusb_context != nullptr;
+#elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
+  return s_adapter_class != nullptr;
+#endif
+}
+
 static void Setup()
 {
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
@@ -582,8 +752,7 @@ static void Setup()
   if (s_status == AdapterStatus::Error)
     s_status = AdapterStatus::NotDetected;
 
-  s_port_states.fill({});
-  s_controller_rumble.fill(0);
+  ClearPorts();
 
   const int ret = s_libusb_context->GetDeviceList([](libusb_device* device) {
     if (CheckDeviceAccess(device))
@@ -597,9 +766,8 @@ static void Setup()
   if (ret != LIBUSB_SUCCESS)
     WARN_LOG_FMT(CONTROLLERINTERFACE, "Failed to get device list: {}", LibusbUtils::ErrorWrap(ret));
 
-  if (s_status != AdapterStatus::Detected && prev_status != s_status &&
-      s_detect_callback != nullptr)
-    s_detect_callback();
+  if (s_status != AdapterStatus::Detected && prev_status != s_status)
+    NotifyDetection();
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
   s_fd = 0;
   s_detected = true;
@@ -763,8 +931,7 @@ static void AddGCAdapter(libusb_device* device)
   s_read_adapter_thread = std::thread(ReadThreadFunc);
 
   s_status = AdapterStatus::Detected;
-  if (s_detect_callback != nullptr)
-    s_detect_callback();
+  NotifyDetection();
   ResetRumbleLockNeeded();
 }
 #endif
@@ -776,6 +943,7 @@ void Shutdown()
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
   s_libusb_context.reset();
+  s_mirror_only = false;
   s_status = AdapterStatus::NotDetected;
 #endif
 
@@ -784,6 +952,11 @@ void Shutdown()
     Config::RemoveConfigChangedCallback(*s_config_callback_id);
     s_config_callback_id = std::nullopt;
   }
+
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  // Last: with the callback still there, this change would start the scanning thread again.
+  s_app_ports.GiveBack(SerialInterface::SIDEVICE_WIIU_ADAPTER, PortSetting, SetPortSetting);
+#endif
 }
 
 static void Reset()
@@ -805,10 +978,11 @@ static void Reset()
 
   s_read_thread_has_init.Clear();
 
-  s_port_states.fill({});
+  ClearPorts();
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
   s_status = AdapterStatus::NotDetected;
+  s_from_app = false;
 
   if (s_handle)
   {
@@ -821,8 +995,7 @@ static void Reset()
     libusb_close(s_handle);
     s_handle = nullptr;
   }
-  if (s_detect_callback != nullptr)
-    s_detect_callback();
+  NotifyDetection();
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
   s_detected = false;
   s_fd = 0;
@@ -837,7 +1010,7 @@ GCPadStatus Input(int chan)
     return {};
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
-  if (s_handle == nullptr || s_status != AdapterStatus::Detected)
+  if (!IsOpen())
     return {};
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
   if (!s_detected || !s_fd)
@@ -858,6 +1031,22 @@ GCPadStatus Input(int chan)
   return pad_state.status;
 }
 
+GCPadStatus PeekInput(int chan)
+{
+  if (!s_is_adapter_wanted.load(std::memory_order_relaxed))
+    return {};
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  if (!IsOpen())
+    return {};
+#elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
+  if (!s_detected || !s_fd)
+    return {};
+#endif
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  return pad_state.is_new_connection ? pad_state.origin : pad_state.status;
+}
+
 // Get ControllerType from first byte in input payload.
 static ControllerType IdentifyControllerType(u8 data)
 {
@@ -870,8 +1059,105 @@ static ControllerType IdentifyControllerType(u8 data)
   return ControllerType::None;
 }
 
+// One port's 9 bytes of the 0x21 report (status, two button bytes, sticks, triggers) as a pad, for
+// a port with a controller in it. Orca's YouGame controller source decodes the desktop app's raw
+// adapter bytes through this too, so both paths give the game the same pad for the same bytes.
+GCPadStatus DecodeChannel(const u8* channel_data)
+{
+  GCPadStatus pad = {};
+  const u8 b1 = channel_data[1];
+  const u8 b2 = channel_data[2];
+
+  if (Common::ExtractBit<0>(b1))
+    pad.button |= PAD_BUTTON_A;
+  if (Common::ExtractBit<1>(b1))
+    pad.button |= PAD_BUTTON_B;
+  if (Common::ExtractBit<2>(b1))
+    pad.button |= PAD_BUTTON_X;
+  if (Common::ExtractBit<3>(b1))
+    pad.button |= PAD_BUTTON_Y;
+
+  if (Common::ExtractBit<4>(b1))
+    pad.button |= PAD_BUTTON_LEFT;
+  if (Common::ExtractBit<5>(b1))
+    pad.button |= PAD_BUTTON_RIGHT;
+  if (Common::ExtractBit<6>(b1))
+    pad.button |= PAD_BUTTON_DOWN;
+  if (Common::ExtractBit<7>(b1))
+    pad.button |= PAD_BUTTON_UP;
+
+  if (Common::ExtractBit<0>(b2))
+    pad.button |= PAD_BUTTON_START;
+  if (Common::ExtractBit<1>(b2))
+    pad.button |= PAD_TRIGGER_Z;
+  if (Common::ExtractBit<2>(b2))
+    pad.button |= PAD_TRIGGER_R;
+  if (Common::ExtractBit<3>(b2))
+    pad.button |= PAD_TRIGGER_L;
+
+  pad.stickX = channel_data[3];
+  pad.stickY = channel_data[4];
+  pad.substickX = channel_data[5];
+  pad.substickY = channel_data[6];
+  pad.triggerLeft = channel_data[7];
+  pad.triggerRight = channel_data[8];
+  return pad;
+}
+
+#ifdef ORCA_BRAWL_ONLINE
+// Match the stock adapter's origin on a loose cable, including its first report after a drop.
+// A controller still starting up reports four zero axes. Wait up to 500 ms for a usable origin.
+static bool ReadyForOrigin(PortState& port, const GCPadStatus& pad, Clock::time_point now)
+{
+  if (!pad.stickX && !pad.stickY && !pad.substickX && !pad.substickY)
+  {
+    if (!port.starting_since)
+      port.starting_since = now;
+    if (now - *port.starting_since < 500ms)
+      return false;
+  }
+  port.starting_since.reset();
+  return true;
+}
+
+static GCPadStatus BoOrigin(PortState& port, GCPadStatus pad, Clock::time_point now)
+{
+  const auto gone = std::exchange(port.gone_at, std::nullopt);
+  if (gone && now >= *gone && now - *gone <= 1s)
+  {
+    // Keep both sticks and triggers at their old rest, but report the current buttons.
+    GCPadStatus origin = port.origin;
+    origin.button = pad.button;
+    return origin;
+  }
+  // Fresh calibration. A stick more than 32 units off centre is being held.
+  const auto rest = [](u8 axis, u8 center) { return std::abs(axis - center) > 32 ? center : axis; };
+  pad.stickX = rest(pad.stickX, GCPadStatus::MAIN_STICK_CENTER_X);
+  pad.stickY = rest(pad.stickY, GCPadStatus::MAIN_STICK_CENTER_Y);
+  pad.substickX = rest(pad.substickX, GCPadStatus::C_STICK_CENTER_X);
+  pad.substickY = rest(pad.substickY, GCPadStatus::C_STICK_CENTER_Y);
+  return pad;
+}
+
+static void ProcessInputPayloadAt(const u8* data, std::size_t size, Clock::time_point now);
+
+void ProcessPayloadForTest(const u8* data, std::size_t size, Clock::time_point now)
+{
+  ProcessInputPayloadAt(data, size, now);
+}
+
 void ProcessInputPayload(const u8* data, std::size_t size)
 {
+  ProcessInputPayloadAt(data, size, Clock::now());
+}
+
+static void ProcessInputPayloadAt(const u8* data, std::size_t size, Clock::time_point now)
+#else
+void ProcessInputPayload(const u8* data, std::size_t size)
+#endif
+{
+  if (size == 0)
+    return;
   if (size != CONTROLLER_INPUT_PAYLOAD_EXPECTED_SIZE
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
       || data[0] != LIBUSB_DT_HID
@@ -884,58 +1170,43 @@ void ProcessInputPayload(const u8* data, std::size_t size)
   }
   else
   {
+#ifdef ORCA_BRAWL_ONLINE
+    const bool bo = Orca::BoMode::Enabled();
+#endif
     std::lock_guard lk(s_read_mutex);
 
     for (int chan = 0; chan != SerialInterface::MAX_SI_CHANNELS; ++chan)
     {
       const u8* const channel_data = &data[1 + (9 * chan)];
 
-      const auto type = IdentifyControllerType(channel_data[0]);
+      auto type = IdentifyControllerType(channel_data[0]);
 
       auto& pad_state = s_port_states[chan];
 
       GCPadStatus pad = {};
 
       if (type != ControllerType::None)
+        pad = DecodeChannel(channel_data);
+#ifdef ORCA_BRAWL_ONLINE
+      if (bo && type == ControllerType::None)
       {
-        const u8 b1 = channel_data[1];
-        const u8 b2 = channel_data[2];
-
-        if (Common::ExtractBit<0>(b1))
-          pad.button |= PAD_BUTTON_A;
-        if (Common::ExtractBit<1>(b1))
-          pad.button |= PAD_BUTTON_B;
-        if (Common::ExtractBit<2>(b1))
-          pad.button |= PAD_BUTTON_X;
-        if (Common::ExtractBit<3>(b1))
-          pad.button |= PAD_BUTTON_Y;
-
-        if (Common::ExtractBit<4>(b1))
-          pad.button |= PAD_BUTTON_LEFT;
-        if (Common::ExtractBit<5>(b1))
-          pad.button |= PAD_BUTTON_RIGHT;
-        if (Common::ExtractBit<6>(b1))
-          pad.button |= PAD_BUTTON_DOWN;
-        if (Common::ExtractBit<7>(b1))
-          pad.button |= PAD_BUTTON_UP;
-
-        if (Common::ExtractBit<0>(b2))
-          pad.button |= PAD_BUTTON_START;
-        if (Common::ExtractBit<1>(b2))
-          pad.button |= PAD_TRIGGER_Z;
-        if (Common::ExtractBit<2>(b2))
-          pad.button |= PAD_TRIGGER_R;
-        if (Common::ExtractBit<3>(b2))
-          pad.button |= PAD_TRIGGER_L;
-
-        pad.stickX = channel_data[3];
-        pad.stickY = channel_data[4];
-        pad.substickX = channel_data[5];
-        pad.substickY = channel_data[6];
-        pad.triggerLeft = channel_data[7];
-        pad.triggerRight = channel_data[8];
+        pad_state.starting_since.reset();
+        if (pad_state.controller_type != ControllerType::None)
+          pad_state.gone_at = now;
       }
-      else if (!Core::WantsDeterminism())
+      else if (bo && pad_state.controller_type == ControllerType::None &&
+               !ReadyForOrigin(pad_state, pad, now))
+      {
+        type = ControllerType::None;
+        pad = {};
+      }
+#endif
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+      const bool held = YouGameAdapter::PortHeld(chan);
+#else
+      constexpr bool held = false;
+#endif
+      if (type == ControllerType::None && !Core::WantsDeterminism() && !held)
       {
         // This is a hack to prevent a desync due to SI devices
         // being different and returning different values.
@@ -949,20 +1220,57 @@ void ProcessInputPayload(const u8* data, std::size_t size)
                        chan + 1, channel_data[0]);
 
         pad.button |= PAD_GET_ORIGIN;
+#ifdef ORCA_BRAWL_ONLINE
+        if (bo)
+          pad = BoOrigin(pad_state, pad, now);
+#endif
         pad_state.origin = pad;
         pad_state.is_new_connection = true;
       }
 
+      if (type == ControllerType::None)
+        pad_state.is_new_connection = false;
       pad_state.controller_type = type;
       pad_state.status = pad;
     }
   }
 }
 
+std::optional<u16> ConnectedButtons()
+{
+  std::lock_guard lk(s_read_mutex);
+  std::optional<u16> buttons;
+  for (const auto& port : s_port_states)
+  {
+    if (port.controller_type != ControllerType::None)
+      buttons = buttons.value_or(0) | port.status.button;
+  }
+  return buttons;
+}
+
 bool DeviceConnected(int chan)
 {
   std::lock_guard lk(s_read_mutex);
   return s_port_states[chan].controller_type != ControllerType::None;
+}
+
+std::optional<GCPadStatus> ReadWithOrigin(int chan, GCPadStatus* pad)
+{
+  std::lock_guard lk(s_read_mutex);
+  auto& port = s_port_states[chan];
+  if (port.controller_type == ControllerType::None)
+    return std::nullopt;
+  *pad = std::exchange(port.is_new_connection, false) ? port.origin : port.status;
+  return port.origin;
+}
+
+std::optional<GCPadStatus> Origin(int chan)
+{
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  if (pad_state.controller_type == ControllerType::None)
+    return std::nullopt;
+  return pad_state.origin;
 }
 
 void ResetDeviceType(int chan)
@@ -994,22 +1302,20 @@ void ResetRumble()
 // being called while the libusb state is being reset
 static void ResetRumbleLockNeeded()
 {
-  if (s_handle == nullptr || s_status != AdapterStatus::Detected ||
-      !s_is_adapter_wanted.load(std::memory_order_relaxed))
+  if (!IsOpen() || !s_is_adapter_wanted.load(std::memory_order_relaxed))
   {
     return;
   }
 
-  s_controller_rumble.fill(0);
-
-  std::array<u8, CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE> rumble = {
-      0x11, s_controller_rumble[0], s_controller_rumble[1], s_controller_rumble[2],
-      s_controller_rumble[3]};
+  {
+    std::lock_guard lk(s_read_mutex);
+    s_controller_rumble.fill(0);
+  }
+  std::array<u8, CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE> rumble = {0x11, 0, 0, 0, 0};
 
   int size = 0;
   const int error =
-      libusb_interrupt_transfer(s_handle, s_endpoint_out, rumble.data(),
-                                CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE, &size, USB_TIMEOUT_MS);
+      WriteRumble(rumble.data(), CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE, &size);
   if (error != LIBUSB_SUCCESS)
   {
     WARN_LOG_FMT(CONTROLLERINTERFACE, "ResetRumbleLockNeeded: libusb_interrupt_transfer failed: {}",
@@ -1027,13 +1333,14 @@ void Output(int chan, u8 rumble_command)
     return;
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
-  if (s_handle == nullptr)
+  if (!IsOpen())
     return;
 #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
   if (!s_detected || !s_fd)
     return;
 #endif
 
+  std::lock_guard read_lock(s_read_mutex);
   // Skip over rumble commands if it has not changed or the controller is wireless
   if (rumble_command != s_controller_rumble[chan] &&
       s_port_states[chan].controller_type != ControllerType::Wireless)
@@ -1043,9 +1350,7 @@ void Output(int chan, u8 rumble_command)
         0x11, s_controller_rumble[0], s_controller_rumble[1], s_controller_rumble[2],
         s_controller_rumble[3]};
     {
-#if GCADAPTER_USE_ANDROID_IMPLEMENTATION
       std::lock_guard lk(s_write_mutex);
-#endif
       s_controller_write_payload = rumble;
       s_controller_write_payload_size.store(CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE);
     }

@@ -4,8 +4,10 @@
 #include "Core/CoreTiming.h"
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -14,15 +16,22 @@
 #include "Common/Assert.h"
 #include "Common/ChunkFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/PictureGap.h"
 #include "Common/SPSCQueue.h"
 #include "Common/ScopeGuard.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/CPUThreadConfigCallback.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Config/GraphicsSettings.h"
+#endif
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/SystemTimers.h"
+#include "Core/Orca/Perf.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
@@ -34,6 +43,8 @@
 
 namespace CoreTiming
 {
+std::vector<std::string>* g_rollback_event_trace = nullptr;
+
 static constexpr int MAX_SLICE_LENGTH = 20000;
 
 static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
@@ -118,6 +129,11 @@ void CoreTimingManager::Init()
 
   m_throttled_after_presentation = false;
   m_frame_hook = m_system.GetVideoEvents().after_present_event.Register([this](const PresentInfo&) {
+#ifdef ORCA_BRAWL_ONLINE
+    // The CPU has already re-armed Rush at the copy. A late GPU swap must not do it again.
+    if (PresentPacingActive())
+      return;
+#endif
     m_throttled_after_presentation.store(false, std::memory_order_relaxed);
   });
 }
@@ -132,6 +148,19 @@ void CoreTimingManager::Shutdown()
   UnregisterAllEvents();
   CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
   m_frame_hook.reset();
+  SetRollbackAudioWaits(false);
+#ifdef ORCA_BRAWL_ONLINE
+  // Stopping emulation can bypass the session's last loop top, even in a countdown load.
+  m_rollback_load_wait = false;
+  if (InPacedSession())
+  {
+    SetPresentPacing(false);
+    m_speed_adjustment = 1.0;
+    Rollback::SetResimulating(false);
+  }
+#endif
+  m_early_poll = {};
+  m_early_due.reset();
 }
 
 void CoreTimingManager::RefreshConfig()
@@ -143,6 +172,10 @@ void CoreTimingManager::RefreshConfig()
   m_config_oc_inv_factor = 1.0f / m_config_oc_factor;
   m_config_sync_on_skip_idle = Config::Get(Config::MAIN_SYNC_ON_SKIP_IDLE);
   m_config_rush_frame_presentation = Config::Get(Config::MAIN_RUSH_FRAME_PRESENTATION);
+#ifdef ORCA_BRAWL_ONLINE
+  if (InPacedSession())
+    RefreshPresentPacing();
+#endif
 
   // We don't want to skip so much throttling that the audio buffer overfills.
   m_max_throttle_skip_time =
@@ -366,6 +399,24 @@ void CoreTimingManager::Advance()
     Event evt = m_event_queue.front();
     std::ranges::pop_heap(m_event_queue, std::ranges::greater{});
     m_event_queue.pop_back();
+    if (g_rollback_event_trace)
+    {
+      g_rollback_event_trace->push_back(fmt::format("{} t={} late={} ud={}", *evt.type->name,
+                                                    evt.time, m_globals.global_timer - evt.time,
+                                                    evt.userdata));
+    }
+    if (Rollback::Diag::PassTiming()) [[unlikely]]
+    {
+      // YG_SNAPTIME=1: the event's own time, without the waits and sleeps timed inside it.
+      const u64 nested = Rollback::Diag::PassNestedNs();
+      const u64 start = Rollback::Diag::PassScope::NowNs();
+      evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
+      const u64 took = Rollback::Diag::PassScope::NowNs() - start;
+      const u64 inner = Rollback::Diag::PassNestedNs() - nested;
+      Rollback::Diag::PassAdd(Rollback::Diag::EventWork(evt.type->name),
+                              took > inner ? took - inner : 0);
+      continue;
+    }
     evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
   }
 
@@ -396,7 +447,32 @@ TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)
 
 bool CoreTimingManager::IsSpeedUnlimited() const
 {
-  return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled();
+#ifdef ORCA_BRAWL_ONLINE
+  if (IsRollbackLoadWait())
+    return true;
+#endif
+  // Orca: frames re-run after a rollback load catch up to the present as fast as possible.
+  return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled() ||
+         Rollback::IsResimulating();
+}
+
+std::pair<s64, TimePoint> CoreTimingManager::GetThrottleReference() const
+{
+  return {m_throttle_reference_cycle, m_throttle_reference_time};
+}
+
+void CoreTimingManager::SetThrottleReference(const std::pair<s64, TimePoint>& reference)
+{
+  m_throttle_reference_cycle = reference.first;
+  m_throttle_reference_time = reference.second;
+}
+
+void CoreTimingManager::ResetThrottleToNow()
+{
+#ifdef ORCA_BRAWL_ONLINE
+  m_rollback_burst_due.reset();
+#endif
+  ResetThrottle(static_cast<s64>(GetTicks()));
 }
 
 TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
@@ -407,12 +483,34 @@ TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
   return CalculateTargetHostTimeInternal(target_cycle);
 }
 
+void CoreTimingManager::SleepSlice(TimePoint time)
+{
+  // The precision timer spins at the end of every sleep, so only the last one uses it.
+  constexpr std::chrono::milliseconds PRECISE{2};
+  const TimePoint now = Clock::now();
+  if (time - now <= PRECISE)
+  {
+    SleepUntil(time);
+    return;
+  }
+  {
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Sleep);
+    const Rollback::Diag::PassScope pass(Rollback::Diag::PassWork::Sleep);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const DT slept = Clock::now() - now;
+  m_system.GetPerfMetrics().CountThrottleSleep(slept);
+  Orca::Perf::AddSleep(slept);
+}
+
 void CoreTimingManager::SleepUntil(TimePoint time_point)
 {
   const bool use_precision_timer = m_use_precision_timer.load(std::memory_order_relaxed);
 
   if (Core::IsCPUThread())
   {
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Sleep);
+    const Rollback::Diag::PassScope pass(Rollback::Diag::PassWork::Sleep);
     const TimePoint time = Clock::now();
 
     if (use_precision_timer)
@@ -423,6 +521,8 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
     // Count amount of time sleeping for analytics
     const TimePoint time_after_sleep = Clock::now();
     m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
+    // Orca: and for this machine's own speed, which leaves waits out (Orca/Perf.h).
+    Orca::Perf::AddSleep(time_after_sleep - time);
   }
   else
   {
@@ -437,6 +537,12 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
 {
   const TimePoint time = Clock::now();
 
+#ifdef ORCA_BRAWL_ONLINE
+  const auto pacing = m_pacing.load(std::memory_order_relaxed);
+  if (pacing.session)
+    NoteBehindSchedule(target_cycle, time);
+#endif
+
   const bool already_throttled =
       m_throttled_after_presentation.exchange(true, std::memory_order_relaxed);
 
@@ -445,9 +551,12 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   // Make sure we don't get too far ahead of proper timing though,
   //  otherwise the emulator unreasonably speeds through loading screens that don't have XFB copies,
   //  making audio sound terrible.
-  const bool skip_throttle = already_throttled && m_config_rush_frame_presentation &&
-                             ((GetTargetHostTime(target_cycle) - time) < m_max_throttle_skip_time);
-  if (skip_throttle)
+  bool skip = already_throttled && m_config_rush_frame_presentation;
+#ifdef ORCA_BRAWL_ONLINE
+  if (pacing.session)
+    skip = LoopTopPacing(time) || (already_throttled && pacing.rush);
+#endif
+  if (skip && GetTargetHostTime(target_cycle) - time < m_max_throttle_skip_time)
     return;
 
   // Measure current performance after throttling.
@@ -456,50 +565,261 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
         target_cycle, m_system.GetSystemTimers().GetTicksPerSecond());
   }};
 
-  if (IsSpeedUnlimited())
+  // Orca: a frame the game holds (a scene load) runs unthrottled past its first three video frames.
+  if (IsSpeedUnlimited() || Rollback::FrameHeld(target_cycle))
   {
     ResetThrottle(target_cycle);
     m_throttle_disable_vi_int = false;
     return;
   }
 
-  // Push throttle reference values forward by exact seconds.
-  // This avoids drifting from cumulative rounding errors.
+#ifdef ORCA_BRAWL_ONLINE
+  if (pacing.session)
   {
-    const s64 sec_adj = (target_cycle - m_throttle_reference_cycle) / m_throttle_adj_clock_per_sec;
-    const s64 cycle_adj = sec_adj * m_throttle_adj_clock_per_sec;
-
-    m_throttle_reference_cycle += cycle_adj;
-    m_throttle_reference_time += std::chrono::seconds{sec_adj};
+    ThrottleSleep(target_cycle, time, !already_throttled && !LoopTopPacing(time));
+    return;
   }
+#endif
 
-  TimePoint target_time = CalculateTargetHostTimeInternal(target_cycle);
-
-  const TimePoint min_target = time - m_max_fallback;
-
-  // "Correct Time Drift" setting prevents timing relaxing.
-  if (!m_correct_time_drift && target_time < min_target)
-  {
-    // Core is running too slow.. i.e. CPU bottleneck.
-    const DT adjustment = min_target - target_time;
-    DEBUG_LOG_FMT(CORE, "Core can not keep up with timings! [relaxing timings by {} us]",
-                  DT_us(adjustment).count());
-
-    m_throttle_reference_time += adjustment;
-    target_time += adjustment;
-  }
-
+  const TimePoint target_time = ThrottleTarget(target_cycle, time);
   UpdateVISkip(time, target_time);
+
+  if (m_early_poll && m_early_owner.expired())
+  {
+    m_early_poll = {};
+    m_early_due.reset();
+  }
+  if (m_early_due)
+  {
+    m_early_due = std::max(*m_early_due, target_time);
+    return;
+  }
+  if (m_early_poll)
+  {
+    while (Clock::now() < target_time)
+    {
+      if (m_early_poll())
+      {
+        m_early_due = target_time;
+        return;
+      }
+      SleepSlice(target_time);
+    }
+    return;
+  }
 
   SleepUntil(target_time);
 }
+
+TimePoint CoreTimingManager::ThrottleTarget(s64 target_cycle, TimePoint time)
+{
+  // Push throttle reference values forward by exact seconds.
+  // This avoids drifting from cumulative rounding errors.
+  const s64 sec_adj = (target_cycle - m_throttle_reference_cycle) / m_throttle_adj_clock_per_sec;
+  m_throttle_reference_cycle += sec_adj * m_throttle_adj_clock_per_sec;
+  m_throttle_reference_time += std::chrono::seconds{sec_adj};
+
+  TimePoint target_time = CalculateTargetHostTimeInternal(target_cycle);
+  const TimePoint min_target = time - m_max_fallback;
+  // "Correct Time Drift" prevents relaxing the schedule when the CPU falls behind.
+  if (!m_correct_time_drift && target_time < min_target)
+  {
+    const DT adjustment = min_target - target_time;
+    DEBUG_LOG_FMT(CORE, "Core can not keep up with timings! [relaxing timings by {} us]",
+                  DT_us(adjustment).count());
+    m_throttle_reference_time += adjustment;
+    target_time += adjustment;
+  }
+  return target_time;
+}
+
+#ifdef ORCA_BRAWL_ONLINE
+// Read the same config keys with the stock client's defaults, without setting a layer or
+// changing Orca's own defaults. The gameplay core also asks about XFB before picking delay.
+bool CoreTimingManager::SessionImmediateXFB()
+{
+  static const Config::Info<bool> immediate{Config::GFX_HACK_IMMEDIATE_XFB.GetLocation(), true};
+  return Config::Get(immediate);
+}
+
+void CoreTimingManager::RefreshPresentPacing()
+{
+  // Publish the result so the after-present callback never reads CPU-owned config or FIFO state.
+  static const Config::Info<bool> rush_setting{Config::MAIN_RUSH_FRAME_PRESENTATION.GetLocation(),
+                                                true};
+  const bool rush = Config::Get(rush_setting);
+  const bool immediate = SessionImmediateXFB();
+  const bool cpu_sees_copies =
+      !m_system.IsDualCoreMode() || m_system.GetFifo().UseDeterministicGPUThread();
+  const bool active =
+      Config::Get(Config::MAIN_ROLLBACK_PRESENT_PACING) && rush && immediate && cpu_sees_copies;
+  m_pacing.store({true, rush, immediate, active}, std::memory_order_release);
+}
+
+void CoreTimingManager::SetPresentPacing(bool on)
+{
+  if (on == InPacedSession())
+    return;
+  m_paced_sleep_lead = nullptr;
+  m_rollback_burst_due.reset();
+  m_max_behind_schedule = {};
+  m_throttle_sleep = {};
+  m_frame_end_present = false;
+  m_last_loop_top_pace = {};
+  m_loop_top_due = {};
+  m_throttled_after_presentation.store(false, std::memory_order_relaxed);
+  if (on)
+  {
+    // A lagging menu frame must not leave a VI skip latched through the session.
+    m_throttle_disable_vi_int = false;
+    RefreshPresentPacing();
+  }
+  else
+  {
+    m_pacing.store({}, std::memory_order_release);
+  }
+}
+
+void CoreTimingManager::OnPresentedXFBCopy()
+{
+  if (PresentPacingActive())
+    m_throttled_after_presentation.store(false, std::memory_order_relaxed);
+}
+
+void CoreTimingManager::BeginRollbackBurst()
+{
+  if (!InPacedSession() || m_rollback_burst_due || m_throttle_adj_clock_per_sec == 0 ||
+      Core::GetIsThrottlerTempDisabled())
+  {
+    return;
+  }
+  // At the loop top, before the load: these ticks are the end of the frame just shown.
+  m_rollback_burst_due = Rollback::IsResimulating() ?
+                             Clock::now() :
+                             CalculateTargetHostTimeInternal(static_cast<s64>(GetTicks()));
+}
+
+void CoreTimingManager::EndRollbackResimulation(bool was_resimulating)
+{
+  if (m_rollback_burst_due)
+  {
+    // The re-run's ticks are skipped, and its host time comes out of this frame's slack.
+    m_throttle_reference_cycle = static_cast<s64>(GetTicks());
+    m_throttle_reference_time = *std::exchange(m_rollback_burst_due, std::nullopt);
+  }
+  else if (was_resimulating)
+  {
+    ResetThrottleToNow();
+  }
+}
+
+void CoreTimingManager::SetRollbackLoadWait(bool waiting)
+{
+  if (m_rollback_load_wait == waiting)
+    return;
+  m_rollback_load_wait = waiting;
+  // Resume from now after an unthrottled load. A re-run has its own deadline to restore.
+  if (!waiting && !Rollback::IsResimulating())
+    ResetThrottle(static_cast<s64>(GetTicks()));
+}
+
+void CoreTimingManager::AdvanceThrottle(DT amount)
+{
+  const auto shift = std::chrono::duration_cast<Clock::duration>(amount);
+  m_throttle_reference_time -= shift;
+  // A rollback under way resumes at its due time, so that moves as well.
+  if (m_rollback_burst_due)
+    *m_rollback_burst_due -= shift;
+}
+
+void CoreTimingManager::NoteBehindSchedule(s64 cycle, TimePoint time)
+{
+  if (!IsSpeedUnlimited())
+    m_max_behind_schedule = std::max(m_max_behind_schedule,
+                                     time - CalculateTargetHostTimeInternal(cycle));
+}
+
+std::optional<TimePoint> CoreTimingManager::ScheduledHostTime()
+{
+  if (!InPacedSession() || IsSpeedUnlimited())
+    return std::nullopt;
+  return CalculateTargetHostTimeInternal(static_cast<s64>(GetTicks()));
+}
+
+TimePoint CoreTimingManager::PacedSleepUntil(TimePoint target)
+{
+  // Reconsider incoming inputs every millisecond. Only the final sleep uses the precision
+  // timer, whose spin would otherwise consume the whole slice.
+  for (;;)
+  {
+    const TimePoint wake = target - m_paced_sleep_lead();
+    const TimePoint now = Clock::now();
+    if (now >= wake)
+      return now;
+    if (wake - now <= std::chrono::milliseconds(3))
+      SleepUntil(wake);
+    else
+      SleepSlice(wake);
+  }
+}
+
+TimePoint CoreTimingManager::ThrottleSleep(s64 cycle, TimePoint time, bool paced_lead)
+{
+  // Host time only. In particular, the loop-top wait must never cause a VI interrupt skip.
+  const TimePoint target = ThrottleTarget(cycle, time);
+  TimePoint end = target;
+  if (paced_lead && m_paced_sleep_lead && PresentPacingActive())
+    end = std::min(PacedSleepUntil(target), target);
+  else
+    SleepUntil(target);
+  if (end > time)
+    m_throttle_sleep += end - time;
+  return target;
+}
+
+void CoreTimingManager::SetFrameEndPresent(bool on)
+{
+  m_frame_end_present = on && InPacedSession();
+  m_last_loop_top_pace = {};
+}
+
+bool CoreTimingManager::LoopTopPacing(TimePoint now) const
+{
+  // Give pacing back to the regular throttle during long loads.
+  return m_frame_end_present && m_last_loop_top_pace != TimePoint{} &&
+         now - m_last_loop_top_pace < std::chrono::milliseconds(100);
+}
+
+bool CoreTimingManager::PaceLoopTop()
+{
+  if (!m_frame_end_present)
+    return false;
+  const TimePoint time = Clock::now();
+  m_last_loop_top_pace = time;
+  const s64 ticks = static_cast<s64>(GetTicks());
+  NoteBehindSchedule(ticks, time);
+  m_throttled_after_presentation.store(true, std::memory_order_relaxed);
+  if (IsSpeedUnlimited())
+  {
+    ResetThrottle(ticks);
+    m_loop_top_due = time;
+  }
+  else
+  {
+    m_loop_top_due = ThrottleSleep(ticks, time, true);
+  }
+  m_system.GetPerfMetrics().CountPerformanceMarker(ticks,
+                                                   m_system.GetSystemTimers().GetTicksPerSecond());
+  return true;
+}
+#endif
 
 void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
 {
   m_emulation_speed = new_speed;
 
-  const u32 new_clock_per_sec =
-      std::lround(m_system.GetSystemTimers().GetTicksPerSecond() * new_speed);
+  const u32 new_clock_per_sec = std::lround(m_system.GetSystemTimers().GetTicksPerSecond() *
+                                            new_speed * m_speed_adjustment);
 
   const bool was_limited = m_throttle_adj_clock_per_sec != 0;
   if (was_limited)
@@ -511,6 +831,14 @@ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
   }
 
   m_throttle_adj_clock_per_sec = new_clock_per_sec;
+}
+
+void CoreTimingManager::SetSpeedAdjustment(double factor)
+{
+  if (!(factor > 0) || factor == m_speed_adjustment)
+    return;
+  m_speed_adjustment = factor;
+  UpdateSpeedLimit(GetTicks(), m_emulation_speed);
 }
 
 void CoreTimingManager::ResetThrottle(s64 cycle)
@@ -527,6 +855,16 @@ void CoreTimingManager::UpdateVISkip(TimePoint current_time, TimePoint target_ti
   // It doesn't matter what amount of lag we skip VI at, as long as it's constant.
   const TimePoint vi_target = current_time - vi_fallback / 2;
   m_throttle_disable_vi_int = target_time < vi_target;
+}
+
+bool CoreTimingManager::UseImmediateXFB() const
+{
+#ifdef ORCA_BRAWL_ONLINE
+  const auto pacing = m_pacing.load(std::memory_order_acquire);
+  if (pacing.session)
+    return pacing.immediate;
+#endif
+  return g_ActiveConfig.bImmediateXFB;
 }
 
 bool CoreTimingManager::GetVISkip() const
