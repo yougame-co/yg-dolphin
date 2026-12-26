@@ -47,7 +47,11 @@ void GPFifoManager::DoState(PointerWrap& p)
 {
   p.Do(m_gather_pipe);
   u32 pipe_count = static_cast<u32>(GetGatherPipeCount());
+  const auto start = p.Position();
   p.Do(pipe_count);
+  p.JoinRange(Common::JoinField::Gather, start);
+  if ((p.Network() && !p.IsReadMode()) || pipe_count >= GATHER_PIPE_SIZE)
+    return p.SetMeasureMode();
   SetGatherPipeCount(pipe_count);
 }
 

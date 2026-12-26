@@ -43,6 +43,11 @@ public:
   }
 
   int BoundCount() const;
+  void VisitInputs(const ciface::ExpressionParser::Expression::InputVisitor& visit) const
+  {
+    if (m_parsed_expression)
+      m_parsed_expression->VisitInputs(visit);
+  }
   ciface::ExpressionParser::ParseStatus GetParseStatus() const;
   void UpdateReference(ciface::ExpressionParser::ControlEnvironment& env);
   std::string GetExpression() const;
