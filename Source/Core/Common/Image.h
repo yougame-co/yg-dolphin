@@ -21,7 +21,7 @@ enum class ImageByteFormat
 };
 
 bool SavePNG(const std::string& path, const u8* input, ImageByteFormat format, u32 width,
-             u32 height, u32 stride, int level = 6);
+             u32 height, u32 stride, int level = 6, bool (*cancel)() = nullptr);
 bool ConvertRGBAToRGBAndSavePNG(const std::string& path, const u8* input, u32 width, u32 height,
-                                u32 stride, int level);
+                                u32 stride, int level, bool (*cancel)() = nullptr);
 }  // namespace Common

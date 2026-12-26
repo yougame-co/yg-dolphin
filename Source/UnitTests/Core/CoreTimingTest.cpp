@@ -5,6 +5,8 @@
 
 #include <array>
 #include <bitset>
+#include <chrono>
+#include <memory>
 #include <string>
 
 #include "Common/Config/Config.h"
@@ -87,6 +89,47 @@ static void AdvanceAndCheck(Core::System& system, const u32 idx, const int downc
 
   EXPECT_EQ(decltype(s_callbacks_ran_flags)().set(idx), s_callbacks_ran_flags);
   EXPECT_EQ(downcount, ppc_state.downcount);
+}
+
+TEST(CoreTiming, EarlyRollbackReadsOnceAndRespectsSessionLifetime)
+{
+  auto& system = Core::System::GetInstance();
+  ScopeInit guard(system);
+  ASSERT_TRUE(guard.UserDirectoryExists());
+  auto& timing = system.GetCoreTiming();
+  auto owner = std::make_shared<int>();
+  int reads = 0;
+  timing.SetEarlyPoll([] { return true; }, owner);
+  timing.SetThrottleReference({0, Clock::now() + std::chrono::milliseconds{50}});
+  timing.Throttle(0);
+  ASSERT_TRUE(timing.EarlyDue());
+
+  // A blocking save must wait for the read, and the next CPU slice must not repeat it.
+  const auto due = *timing.EarlyDue();
+  timing.SetEarlySample([&] {
+    EXPECT_GE(Clock::now(), due);
+    ++reads;
+  });
+  timing.CheckEarlySample(DT::max());
+  EXPECT_EQ(reads, 1);
+  timing.Advance();
+  EXPECT_EQ(reads, 1);
+
+  // A long re-run reaches the host deadline before its next frame boundary.
+  timing.SetEarlySample([&] { ++reads; });
+  timing.Advance();
+  timing.Advance();
+  EXPECT_EQ(reads, 2);
+
+  // A completed burst or an expired session must never deliver a stale read.
+  timing.SetEarlySample([&] { ++reads; });
+  timing.SetEarlyPoll([] { return true; }, owner);
+  timing.Advance();
+  EXPECT_EQ(reads, 2);
+  timing.SetEarlySample([&] { ++reads; });
+  owner.reset();
+  timing.Advance();
+  EXPECT_EQ(reads, 2);
 }
 
 TEST(CoreTiming, BasicOrder)
