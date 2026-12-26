@@ -3,17 +3,23 @@
 
 #pragma once
 
+#include "Common/CommonTypes.h"
 #include "Common/Flag.h"
 #include "Common/MathUtil.h"
 
 #include "VideoCommon/OnScreenUIKeyMap.h"
+#include "VideoCommon/PresentLayout.h"
+#include "VideoCommon/PresentPacing.h"
 #include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/VideoCommon.h"
+#include "VideoCommon/VideoEvents.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <tuple>
 
 class AbstractTexture;
@@ -37,11 +43,31 @@ public:
 
   void ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
               TimePoint presentation_time);
-  void ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height);
+  // Orca: `redisplay` is a state load showing its frame again, due at once.
+  void ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+                     bool redisplay = false);
+  // Orca, next-gen dual core: while on, a frame whose time hasn't come waits in the presenter, so
+  // the video thread goes on with the commands behind it and the CPU thread isn't held up.
+  void SetDefersPresents(bool defers) { m_defers_presents.store(defers); }
+  // Shows the pending frame if its time has come, or at its time if `now`. Video thread.
+  void PresentPending(bool now = false);
 
   void SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time);
 
-  void Present(PresentInfo* present_info = nullptr);
+  void Present(PresentInfo* present_info = nullptr, bool window_requested = true);
+#ifdef ORCA_BRAWL_ONLINE
+  // Brawl's frame-end picture has no XFB address in guest memory.
+  void ImmediateSwapEntry(RcTcacheEntry entry, const MathUtil::Rectangle<int>& rect, u32 fb_width,
+                          u32 fb_height);
+  // Brawl Online core API surface, inert until the online port wires it.
+  void RedrawLastFrame(bool = true) {}
+#endif
+  // Orca: presents the last frame again, so the online overlay keeps updating during a stall.
+  // Doesn't fetch, dump frames or fire present events.
+  void RepresentLast();
+  // Orca: presents a black picture with the on-screen messages, never a game frame, for a launch
+  // joiner that waits before its game shows. Doesn't fetch, dump frames or fire present events.
+  void RepresentWaiting();
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();
@@ -72,6 +98,9 @@ public:
 
   // Returns the target aspect ratio the XFB output should be drawn with.
   float CalculateDrawAspectRatio(bool allow_stretch = true) const;
+  // Force 4:3's aspect ratio, whatever the setting: the shape Brawl Online's plugin draws Brawl's
+  // Options > Screen > Standard picture for (her Online::GameBridge::PutAspect, BO 0.2.63).
+  float CalculateStandardAspectRatio() const;
 
   // Crops the target rectangle to the framebuffer dimensions, reducing the size of the source
   // rectangle if it is greater. Works even if the source and target rectangles don't have a
@@ -81,6 +110,17 @@ public:
                                    int fb_height);
 
   void ReleaseXFBContentLock();
+
+  std::atomic<bool> m_defers_presents = false;
+  // Video thread only.
+  struct PendingPresent
+  {
+    PresentInfo info;
+    TimePoint time;
+    u64 ticks;
+  };
+  std::optional<PendingPresent> m_pending_present;
+  std::optional<TimePoint> m_pending_present_time;
 
   // Draws the specified XFB buffer to the screen, performing any post-processing.
   // Assumes that the backbuffer has already been bound and cleared.
@@ -96,6 +136,25 @@ public:
   bool SurfaceResizedTestAndClear() { return m_surface_resized.TestAndClear(); }
   bool SurfaceChangedTestAndClear() { return m_surface_changed.TestAndClear(); }
   void* GetNewSurfaceHandle();
+
+  // Orca: whether the render surface is visible at all. The frontend clears it (from any thread)
+  // while the window is minimized or fully covered. Metal then skips taking a drawable, since
+  // nextDrawable can block for up to a second on a hidden layer and stall the game. Host only:
+  // nothing the game sees changes.
+  static void SetSurfaceVisible(bool visible);
+  static bool IsSurfaceVisible();
+  // Orca: refresh rate of the screen showing the render surface (0 if unknown), set by the
+  // frontend. Below 59 Hz the Metal backend never waits for a drawable, so a slow screen can't slow
+  // a 59.94 Hz game; frames without a drawable are just not shown. Host only.
+  static void SetSurfaceRefreshRate(int hz);
+  static int SurfaceRefreshRate();
+  // Orca: sets the box the picture is laid out in, relative to the window (nullopt: the whole
+  // window, as in Dolphin). See PresentLayout.h. Callable from any thread; applies at the next
+  // present. Host only: the emulated frame and internal resolution don't change.
+  static void SetLayoutHint(std::optional<LayoutHint> hint);
+  // Orca tests (ORCA_TEST_PRESENT): resizes the headless test image at the next present.
+  // Callable from any thread.
+  static void RequestTestPresentSize(int width, int height);
 
   void SetKeyMap(const DolphinKeyMap& key_map);
 
@@ -113,8 +172,12 @@ private:
   // Fetches the XFB texture from the texture cache.
   // Returns true the contents have changed since last time
   bool FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks);
+  void PresentImmediate(u32 fb_width, u32 fb_height, u64 ticks, TimePoint due, bool redisplay,
+                        bool after_sync = false);
 
   void ProcessFrameDumping(u64 ticks) const;
+  // Orca tests: applies a pending RequestTestPresentSize.
+  void ApplyTestPresentSize();
 
   void OnBackBufferSizeChanged();
 
@@ -148,6 +211,12 @@ private:
   // Width and height correspond to the final output resolution.
   // Offsets imply black borders (if the window aspect ratio doesn't match the game's one).
   MathUtil::Rectangle<int> m_target_rectangle = {};
+  // Orca: the box the picture is fitted and centred in, in backbuffer pixels. The whole
+  // backbuffer unless an embed `view` sets one (SetLayoutHint).
+  LayoutBox m_layout_box = {};
+  // The layout hint last used (nullopt: the window), kept until the backbuffer catches up with a
+  // newer one.
+  std::optional<LayoutHint> m_layout_applied;
 
   u32 m_auto_resolution_scale = 1;
 
@@ -164,6 +233,10 @@ private:
 
   std::unique_ptr<VideoCommon::PostProcessing> m_post_processor;
   std::unique_ptr<VideoCommon::OnScreenUI> m_onscreen_ui;
+  // Orca tests (ORCA_TEST_PRESENT=WxH, headless only): presents render here, OSD and overlay
+  // included, and screenshots and frame dumps use this image instead of the bare XFB.
+  std::unique_ptr<AbstractTexture> m_test_target;
+  std::unique_ptr<AbstractFramebuffer> m_test_framebuffer;
 
   u64 m_frame_count = 0;
   u64 m_present_count = 0;
@@ -186,6 +259,8 @@ private:
 
   // Used by the SmoothEarlyPresentation setting.
   DT m_presentation_time_offset{};
+  // Orca: SmoothEarlyPresentation's rule for Immediate XFB frames.
+  PresentPacer m_present_pacer;
 
   // Calculated from the previous swap time and current refresh rate.
   // Can be used for presentation of ImmediateXFB swaps which don't have timing information.
