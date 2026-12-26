@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/HW/SI/SI_DeviceGCController.h"
+#include "Core/Rollback/Rollback.h"
 
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+#include "BrawlOnline/Rollback/GameplayRollback.h"
+#include "Core/Rollback/Harness.h"
+#endif
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
@@ -16,6 +21,11 @@
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Omc/Hooks.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/Profile.h"
 #include "Core/System.h"
 #include "InputCommon/GCPadStatus.h"
 
@@ -138,6 +148,37 @@ void CSIDevice_GCController::HandleMoviePadStatus(Movie::MovieManager& movie, in
   }
 }
 
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+bool CSIDevice_GCController::ReadBoPad(GCPadStatus* status)
+{
+  if (!Orca::BoMode::Enabled())
+    return false;
+  const bool scheduled = Gprb::HostPadsScheduled();
+  if (scheduled && !m_system.GetCoreTiming().InPacedSession())
+    return false;
+  if (!scheduled && Orca::SessionActive())
+    return false;  // Orca's own rollback session supplies its inputs.
+  // A scripted pad plays this port: the core must not read the real one again over it.
+  if (Rollback::Harness::InputOverride(m_device_number))
+    return false;
+
+  if (scheduled)
+  {
+    // The core needs the calibration to decode a fresh read after PaceLoopTop. The game may
+    // already have asked for the origin before the session started.
+    Gprb::HostPadOriginReported(m_device_number, m_origin.origin_stick_x, m_origin.origin_stick_y,
+                                m_origin.substick_x, m_origin.substick_y, m_origin.trigger_left,
+                                m_origin.trigger_right);
+  }
+  // Unscheduled reads also go through the core. It selects the nearest SI poll for offline
+  // delay and clears that history when the delay is off, including during matchmaking.
+  const auto source = m_device_type == SIDEVICE_WIIU_ADAPTER ? Gprb::HostPadSource::Adapter :
+                                                             Gprb::HostPadSource::Mapped;
+  *status = Gprb::ReadHostPad(m_system, m_device_number, source);
+  return true;
+}
+#endif
+
 GCPadStatus CSIDevice_GCController::GetPadStatus()
 {
   GCPadStatus pad_status = {};
@@ -146,10 +187,17 @@ GCPadStatus CSIDevice_GCController::GetPadStatus()
   // the remote controllers receive their status there as well
   if (!NetPlay::IsNetPlayRunning())
   {
-    pad_status = Pad::GetStatus(m_device_number);
+#ifdef ORCA_BO_SERVERS_HERS_FULL
+    if (!ReadBoPad(&pad_status))
+#endif
+      pad_status = Pad::GetStatus(m_device_number);
   }
 
   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
+
+  // Rollback: the session (remote players) or the test harness supplies this port's input.
+  if (const auto pad = Rollback::InputOverride(m_device_number))
+    pad_status = *pad;
 
   // Our GCAdapter code sets PAD_GET_ORIGIN when a new device has been connected.
   // Watch for this to calibrate real controllers on connection.
@@ -169,13 +217,35 @@ DataResponse CSIDevice_GCController::GetData(u32& hi, u32& low)
 {
   GCPadStatus pad_status = GetPadStatus();
 
+  // Only a new player's first start, on the boot scene: the other ports are quiet meanwhile.
+  if (const auto confirm = Omc::Hooks::FirstSaveInput())
+  {
+    pad_status = {};
+    if (m_device_number == 0 && *confirm)
+      pad_status.button = PAD_BUTTON_A;
+  }
+
   if (!pad_status.isConnected)
     return DataResponse::ErrorNoResponse;
+
+  if ((pad_status.button & PAD_BUTTON_Y) && Omc::Hooks::BlockStageMusic(m_system))
+    pad_status.button &= ~PAD_BUTTON_Y;
 
   if (HandleButtonCombos(pad_status) == COMBO_ORIGIN)
     pad_status.button |= PAD_GET_ORIGIN;
 
   hi = MapPadStatus(pad_status);
+
+#ifdef ORCA_BRAWL_ONLINE
+  // Once, after focus, panel capture and any input override, without logging the button.
+  static bool reported = false;
+  if (!reported && m_device_number == 0 && (pad_status.button & (PAD_BUTTON_A | PAD_BUTTON_START)) &&
+      Orca::BoMode::Enabled())
+  {
+    reported = true;
+    NOTICE_LOG_FMT(BRAWLBACK, "BO mode: GameCube port 1 returned a button press");
+  }
+#endif
 
   // Low bits are packed differently per mode
   if (m_mode == 0 || m_mode == 5 || m_mode == 6 || m_mode == 7)
@@ -301,7 +371,10 @@ void CSIDevice_GCController::SendCommand(u32 command, u8 poll)
     // get the correct pad number that should rumble locally when using netplay
     const int pad_num = NetPlay_InGamePadToLocalPad(m_device_number);
 
-    if (pad_num < 4)
+    // Orca: a session's rumble reaches the player through the app (Orca/UX/Rumble.h), read from
+    // the local port at live frame boundaries. Here it would follow the in-game port, not this
+    // machine's, and fire again on every rollback re-run.
+    if (pad_num < 4 && !Orca::SessionActive())
     {
       const SIDevices device = m_system.GetSerialInterface().GetDeviceType(pad_num);
       if (type == 1)
