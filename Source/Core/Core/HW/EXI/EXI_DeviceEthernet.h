@@ -230,6 +230,8 @@ public:
   void DoState(PointerWrap& p) override;
 
 private:
+  friend class EXIEthernetTest;
+
   struct
   {
     enum

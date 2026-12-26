@@ -7,6 +7,7 @@
 
 #include "Common/Assert.h"
 #include "Common/Logging/Log.h"
+#include "Common/PictureGap.h"
 #include "Common/Thread.h"
 
 #include "Core/Core.h"
@@ -30,6 +31,7 @@ void AsyncShaderCompiler::QueueWorkItem(WorkItemPtr item, u32 priority)
   // If no worker threads are available, compile synchronously.
   if (!HasWorkerThreads())
   {
+    const Common::PictureGap::Scope gap(Common::PictureGap::Work::Compile);
     item->Compile();
     m_completed_work.push_back(std::move(item));
   }
@@ -229,7 +231,10 @@ void AsyncShaderCompiler::WorkerThreadRun()
   std::unique_lock pending_lock(m_pending_work_lock);
   while (!m_exit_flag.IsSet())
   {
-    m_worker_thread_wake.wait(pending_lock);
+    // Orca: don't sleep while work is queued. Work left over when the thread count changed
+    // would otherwise wait until something new is queued.
+    m_worker_thread_wake.wait(pending_lock,
+                              [this] { return !m_pending_work.empty() || m_exit_flag.IsSet(); });
 
     while (!m_pending_work.empty() && !m_exit_flag.IsSet())
     {
@@ -239,7 +244,11 @@ void AsyncShaderCompiler::WorkerThreadRun()
       m_pending_work.erase(iter);
       pending_lock.unlock();
 
-      if (item->Compile())
+      const bool compiled = [&item] {
+        const Common::PictureGap::Scope gap(Common::PictureGap::Work::Background);
+        return item->Compile();
+      }();
+      if (compiled)
       {
         std::lock_guard completed_guard(m_completed_work_lock);
         m_completed_work.push_back(std::move(item));
