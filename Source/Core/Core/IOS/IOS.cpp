@@ -56,6 +56,8 @@
 #include "Core/IOS/VersionInfo.h"
 #include "Core/IOS/WFS/WFSI.h"
 #include "Core/IOS/WFS/WFSSRV.h"
+#include "Core/Orca/BootPhase.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
@@ -624,6 +626,32 @@ void EmulationKernel::AddStaticDevices()
   }
 }
 
+bool SessionAllowsDevice(std::string_view path)
+{
+  if (!path.starts_with("/dev/"))
+    return true;
+  // Sorted for the binary search. What Brawl and Project+ open from boot to a match's results
+  // (IOS + IOS_ES logs), plus the crypto devices and the stub slots IOS always has.
+  static constexpr std::string_view allowed[] = {
+      "/dev/aes",
+      "/dev/di",
+      "/dev/es",
+      "/dev/fs",
+      "/dev/net/kd/request",  // every request refused in a session (NetKDRequest.cpp)
+      "/dev/net/kd/time",
+      "/dev/net/ncd/manage",  // a fixed MAC address under determinism (MACUtils.cpp)
+      "/dev/sdio/slot0",      // a verified read-only image, or no card
+      "/dev/sdio/slot1",
+      "/dev/sha",
+      "/dev/stm/eventhook",
+      "/dev/stm/immediate",
+      "/dev/usb/oh1",
+      "/dev/usb/oh1/57e/305",  // the emulated Bluetooth stack; no Wii Remotes are connected
+  };
+  static_assert(std::ranges::is_sorted(allowed));
+  return std::ranges::binary_search(allowed, path);
+}
+
 s32 EmulationKernel::GetFreeDeviceID()
 {
   for (u32 i = 0; i < IPC_MAX_FDS; i++)
@@ -685,6 +713,14 @@ std::optional<IPCReply> EmulationKernel::OpenDevice(OpenRequest& request)
   else if (request.path.starts_with('/'))
   {
     device = GetDeviceByName("/dev/fs");
+  }
+
+  // Orca: the session device budget, checked after the lookup so an absent device answers exactly
+  // as an unknown one does.
+  if (device && Orca::SessionActive() && !SessionAllowsDevice(request.path))
+  {
+    WARN_LOG_FMT(IOS, "Orca session: {} is not available", request.path);
+    device = nullptr;
   }
 
   if (!device)
@@ -805,6 +841,14 @@ void EmulationKernel::EnqueueIPCReply(const Request& request, const s32 return_v
   memory.Write_U32(request.command, request.address + 8);
   // IOS also overwrites the command type with the reply type.
   memory.Write_U32(IPC_REPLY, request.address);
+  if (CoreTiming::g_rollback_event_trace)  // Orca: rollback diagnostics
+  {
+    const auto& device = request.fd < IPC_MAX_FDS ? m_fdmap[request.fd] : nullptr;
+    CoreTiming::g_rollback_event_trace->push_back(fmt::format(
+        "  reply {} cmd={} ret={} +{} at {} from={}", device ? device->GetDeviceName() : "?",
+        static_cast<u32>(request.command), return_value, cycles_in_future,
+        system.GetCoreTiming().GetTicks(), static_cast<int>(from)));
+  }
   system.GetCoreTiming().ScheduleEvent(cycles_in_future, s_event_enqueue, request.address, from);
 }
 
@@ -869,12 +913,18 @@ void EmulationKernel::DoState(PointerWrap& p)
   p.Do(m_reply_queue);
   p.Do(m_last_reply_time);
   p.Do(m_ipc_paused);
-  p.Do(m_title_id);
+  p.DoSelector(m_title_id, m_title_id != Titles::MIOS);
   p.Do(m_ppc_uid);
   p.Do(m_ppc_gid);
 
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Local))
+    return p.SetMeasureMode();
   m_iosc.DoState(p);
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Local))
+    return p.SetMeasureMode();
   m_fs->DoState(p);
+  if (p.Network() && !p.IsReadMode())
+    return;
 
   if (m_title_id == Titles::MIOS)
     return;
@@ -882,9 +932,34 @@ void EmulationKernel::DoState(PointerWrap& p)
   if (m_socket_manager)
     m_socket_manager->DoState(p);
 
-  for (const auto& entry : m_device_map)
-    entry.second->DoState(p);
+  for (const auto& [path, device] : m_device_map)
+  {
+    // Do not run a peer-driven USB scan, insertion hook or unrelated device
+    // restore. Session policy guarantees these devices are never opened.
+    if (p.Layout() && !SessionAllowsDevice(path))
+    {
+      // WD overrides IsOpened() to request unconditional Update() calls.
+      // Check actual opens and live descriptors, independent of that scheduling hint.
+      p.RequireLocal(!device->Device::IsOpened() &&
+                     std::ranges::find(m_fdmap, device) == m_fdmap.end());
+      if (p.Network())
+        p.SkipInactive();
+      else
+      {
+        const auto start = p.Position();
+        device->DoState(p);
+        p.JoinRange(Common::JoinField::Inactive, start);
+      }
+    }
+    else
+      device->DoState(p);
+    if (p.Network() && !p.IsReadMode())
+      return;
+  }
 
+  if (p.Network() && !p.ExpectJoin(Common::JoinField::Handles))
+    return p.SetMeasureMode();
+  const auto descriptors = p.Position();
   if (p.IsReadMode())
   {
     for (u32 i = 0; i < IPC_MAX_FDS; i++)
@@ -895,12 +970,17 @@ void EmulationKernel::DoState(PointerWrap& p)
       {
         auto device_type = Device::DeviceType::Static;
         p.Do(device_type);
+        if (Orca::SessionActive() && device_type != Device::DeviceType::Static)
+          return p.SetMeasureMode();
         switch (device_type)
         {
         case Device::DeviceType::Static:
         {
           std::string device_name;
           p.Do(device_name);
+          if (Orca::SessionActive() && (!SessionAllowsDevice(device_name) ||
+                                        !GetDeviceByName(device_name)))
+            return p.SetMeasureMode();
           m_fdmap[i] = GetDeviceByName(device_name);
           break;
         }
@@ -909,6 +989,12 @@ void EmulationKernel::DoState(PointerWrap& p)
           m_fdmap[i]->DoState(p);
           break;
         }
+      }
+      else
+      {
+        // A descriptor opened after the state was saved must not survive the load, or the next
+        // open returns a different fd than it did when the state was current.
+        m_fdmap[i].reset();
       }
     }
   }
@@ -925,15 +1011,18 @@ void EmulationKernel::DoState(PointerWrap& p)
         if (device_type == Device::Device::DeviceType::Static)
         {
           std::string device_name = descriptor->GetDeviceName();
+          p.RequireLocal(SessionAllowsDevice(device_name));
           p.Do(device_name);
         }
         else
         {
+          p.RequireLocal(false);
           descriptor->DoState(p);
         }
       }
     }
   }
+  p.JoinRange(Common::JoinField::Handles, descriptors);
 }
 
 IOSC& Kernel::GetIOSC()
@@ -975,7 +1064,11 @@ void Init(Core::System& system)
 
   s_event_finish_ios_boot = core_timing.RegisterEvent(
       "IOSFinishIOSBoot",
-      [](Core::System& system_, u64 ios_title_id, s64) { FinishIOSBoot(system_, ios_title_id); });
+      [](Core::System& system_, u64 ios_title_id, s64) {
+        FinishIOSBoot(system_, ios_title_id);
+        // Only guest-requested, scheduled reloads, not the synchronous initial IOS setup.
+        Orca::BootPhase::Mark(Orca::BootPhase::Phase::IOSReload);
+      });
 
   DIDevice::s_finish_executing_di_command =
       core_timing.RegisterEvent("FinishDICommand", DIDevice::FinishDICommandCallback);
