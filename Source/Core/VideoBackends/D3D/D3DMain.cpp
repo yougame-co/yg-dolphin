@@ -11,6 +11,9 @@
 #include "Common/MsgHandler.h"
 #include "Common/StringUtil.h"
 
+#include "Core/Orca/BootPhase.h"
+#include "Core/Orca/Profile.h"
+
 #include "VideoBackends/D3D/D3DBase.h"
 #include "VideoBackends/D3D/D3DBoundingBox.h"
 #include "VideoBackends/D3D/D3DGfx.h"
@@ -48,7 +51,7 @@ std::optional<std::string> VideoBackend::GetWarningMessage() const
   bool supportsLogicOp = false;
   if (D3DCommon::LoadLibraries())
   {
-    supportsLogicOp = D3D::SupportsLogicOp(g_Config.iAdapter);
+    supportsLogicOp = D3D::SupportsLogicOp(D3DCommon::PickAdapter(g_Config.iAdapter));
     D3DCommon::UnloadLibraries();
   }
 
@@ -75,6 +78,14 @@ void VideoBackend::InitBackendInfo(const WindowSystemInfo& wsi)
 
 void VideoBackend::FillBackendInfo()
 {
+  const int adapter = D3DCommon::PickAdapter(g_Config.iAdapter);
+  // Probe device-dependent caps with temporary devices, as before 0.3.80: in the app, deferring
+  // them to the real device made every warm Play reach the game's first frame ~1 s later
+  // (2026-10-24). ORCA_TEST_D3D_PROBE=deferred (agent A/B runs only) keeps the 0.3.80 path,
+  // where session boots query them once from the real device in Initialize.
+  const bool query_device = D3D::device || !Orca::ShellActive() ||
+                            Orca::GetEnv("ORCA_TEST_D3D_PROBE") != "deferred";
+
   g_backend_info.api_type = APIType::D3D;
   g_backend_info.MaxTextureSize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
   g_backend_info.bUsesLowerLeftOrigin = false;
@@ -111,14 +122,24 @@ void VideoBackend::FillBackendInfo()
   g_backend_info.bSupportsCoarseDerivatives = true;
   g_backend_info.bSupportsTextureQueryLevels = true;
   g_backend_info.bSupportsLodBiasInSampler = true;
-  g_backend_info.bSupportsLogicOp = D3D::SupportsLogicOp(g_Config.iAdapter);
+  g_backend_info.bSupportsLogicOp = query_device && D3D::SupportsLogicOp(adapter);
   g_backend_info.bSupportsSettingObjectNames = true;
   g_backend_info.bSupportsPartialMultisampleResolve = true;
   g_backend_info.bSupportsDynamicVertexLoader = false;
   g_backend_info.bSupportsHDROutput = true;
 
   g_backend_info.Adapters = D3DCommon::GetAdapterNames();
-  g_backend_info.AAModes = D3D::GetAAModes(g_Config.iAdapter);
+  // Orca: name the adapter in use (Perf's info line would otherwise name adapter 0).
+  g_backend_info.AdapterName =
+      adapter >= 0 && adapter < static_cast<int>(g_backend_info.Adapters.size()) ?
+          g_backend_info.Adapters[adapter] :
+          std::string();
+  g_backend_info.DriverVersion = D3DCommon::GetAdapterDriverVersion(adapter);
+  g_backend_info.bAAModesReady = query_device;
+  if (query_device)
+    g_backend_info.AAModes = D3D::GetAAModes(adapter);
+  else
+    g_backend_info.AAModes.clear();
 
   // Override optional features if we are actually booting.
   if (D3D::device)
@@ -141,10 +162,22 @@ void VideoBackend::FillBackendInfo()
 
 bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
 {
-  if (!D3D::Create(g_Config.iAdapter, g_Config.bEnableValidationLayer))
+  // Orca: a hardware adapter picked over a software one can still fail to make a device (Remote
+  // Desktop, VMs): fall back to the configured one rather than fail the boot.
+  const int adapter = D3DCommon::PickAdapter(g_Config.iAdapter);
+  if (!D3D::Create(adapter, g_Config.bEnableValidationLayer) &&
+      (adapter == g_Config.iAdapter ||
+       !D3D::Create(g_Config.iAdapter, g_Config.bEnableValidationLayer)))
+  {
     return false;
+  }
+
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoDevice);
 
   FillBackendInfo();
+  // Validate deferred AA modes before copying the config or creating any renderer resources.
+  if (Orca::ShellActive())
+    g_Config.VerifyValidity();
   UpdateActiveConfig();
 
   std::unique_ptr<SwapChain> swap_chain;
@@ -155,6 +188,9 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
     D3D::Destroy();
     return false;
   }
+
+  if (swap_chain)
+    Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoSwapchain);
 
   auto gfx = std::make_unique<DX11::Gfx>(std::move(swap_chain), wsi.render_surface_scale);
   auto vertex_manager = std::make_unique<VertexManager>();

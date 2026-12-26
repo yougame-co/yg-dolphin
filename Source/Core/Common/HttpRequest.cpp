@@ -9,7 +9,10 @@
 
 #include <curl/curl.h>
 
+#include "Common/CurlTLS.h"
+
 #include "Common/Logging/Log.h"
+#include "Common/Network.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 
@@ -125,6 +128,7 @@ HttpRequest::Impl::Impl(std::chrono::milliseconds timeout_ms, ProgressCallback c
   m_curl.reset(curl_easy_init());
   if (!m_curl)
     return;
+  ConfigureCurlTLS(m_curl.get());
 
   curl_easy_setopt(m_curl.get(), CURLOPT_NOPROGRESS, m_callback == nullptr);
 
@@ -232,6 +236,9 @@ HttpRequest::Response HttpRequest::Impl::Fetch(const std::string& url, Method me
                                                size_t size, AllowedReturnCodes codes,
                                                std::span<Multiform> multiform)
 {
+  if (OfflineReplay())
+    return std::nullopt;
+
   m_response_headers.clear();
   curl_easy_setopt(m_curl.get(), CURLOPT_POST, method == Method::POST);
   curl_easy_setopt(m_curl.get(), CURLOPT_URL, url.c_str());
@@ -280,7 +287,8 @@ HttpRequest::Response HttpRequest::Impl::Fetch(const std::string& url, Method me
   const CURLcode res = curl_easy_perform(m_curl.get());
   if (res != CURLE_OK)
   {
-    ERROR_LOG_FMT(COMMON, "Failed to {} {}: {}", type, url, m_error_string);
+    if (codes != AllowedReturnCodes::Ok_Only_Private)
+      ERROR_LOG_FMT(COMMON, "Failed to {} {}: {}", type, url, m_error_string);
     return {};
   }
 
@@ -291,6 +299,8 @@ HttpRequest::Response HttpRequest::Impl::Fetch(const std::string& url, Method me
   curl_easy_getinfo(m_curl.get(), CURLINFO_RESPONSE_CODE, &response_code);
   if (response_code != 200)
   {
+    if (codes == AllowedReturnCodes::Ok_Only_Private)
+      return {};
     if (buffer.empty())
     {
       ERROR_LOG_FMT(COMMON, "Failed to {} {}: server replied with code {}", type, url,
