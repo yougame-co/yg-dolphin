@@ -1,0 +1,15 @@
+Brawl Online's shared online core (core/), copied unchanged from github.com/sarahkittyy/brawlonline.net.
+Licence: GPL-2.0-or-later (every source file's SPDX line; NOTICE beside this file is the repository's).
+
+commit  41240e3622081c7bf3190ba360336395034ffae8   (release 0.2.77, client.yml run 219)
+tree    1cfe7e1440f5fa8feda3896bdebfbf3aba060d88   (git rev-parse <commit>:core)
+
+Beside core/, from the same commit and also unchanged (MANIFEST.txt lists each file's git blob id):
+  dolphin-side/  files of her dolphin/Source/Core that core/ includes and Orca lacks, plus her
+                 Core/Brawlback headers and GekkoNet (BSD 2-Clause, its LICENSE kept; asio left out, unused
+                 with GEKKONET_NO_ASIO)
+  monocypher/    her dolphin/Externals/monocypher (Monocypher 4.0.2, LICENCE.md kept)
+  enet-ipv6/     her dolphin/Externals/enet/ipv6
+
+Nothing under these folders is edited here. Orca's side (engine, stub headers, backend) lives in
+Source/Core/Core/Orca/BrawlOnline/. Tools/orca/bo-core-check.sh verifies core/ against the tree hash and the rest against MANIFEST.txt.
