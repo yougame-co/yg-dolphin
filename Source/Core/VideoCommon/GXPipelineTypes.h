@@ -66,7 +66,8 @@ struct GXUberPipelineUid
 };
 
 // Disk cache of pipeline UIDs. We can't use the whole UID as a type as it contains pointers.
-// This structure is safe to save to disk, and should be compiler/platform independent.
+// These records use native bit field packing. Only the shipped seeds cross compiler ABIs
+// (see PipelineSeed.h).
 #pragma pack(push, 1)
 struct SerializedGXPipelineUid
 {

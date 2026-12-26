@@ -146,6 +146,14 @@ struct NetTraversalConfig
   {
   }
 
+  static NetTraversalConfig InProcess()
+  {
+    NetTraversalConfig config;
+    config.in_process = true;
+    return config;
+  }
+
+  bool in_process = false;
   bool use_traversal = false;
   std::string traversal_host;
   u16 traversal_port = 0;
@@ -229,7 +237,9 @@ enum class SyncSaveDataID : u8
   RawData = 3,
   GCIData = 4,
   WiiData = 5,
-  GBAData = 6
+  GBAData = 6,
+  // Orca netplay: the state a player joining mid-game boots from (NetPlayServer::SetJoinState).
+  OrcaJoinState = 7
 };
 
 enum class SyncCodeID : u8
@@ -244,6 +254,7 @@ enum class SyncCodeID : u8
 };
 
 constexpr u32 MAX_NAME_LENGTH = 30;
+constexpr u32 MAX_TARGET_PAD_BUFFER_SIZE = 99;
 constexpr size_t CHUNKED_DATA_UNIT_SIZE = 16384;
 constexpr u32 MAX_ENET_MTU = 1392;  // see https://github.com/lsalzman/enet/issues/132
 
