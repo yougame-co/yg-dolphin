@@ -17,7 +17,7 @@
 #include <fmt/format.h>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "Core/Win32Shutdown.h"
 #endif
 
 #include "AudioCommon/AudioCommon.h"
@@ -26,11 +26,13 @@
 #include "Common/CPUDetect.h"
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
+#include "Common/Config/Config.h"
 #include "Common/FatFsUtil.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/OneShotEvent.h"
+#include "Common/PictureGap.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Common/Thread.h"
@@ -52,6 +54,7 @@
 #include "Core/HW/CPU.h"
 #include "Core/HW/DSP.h"
 #include "Core/HW/EXI/EXI.h"
+#include "Core/HW/EXI/EXI_DeviceMemoryCard.h"
 #include "Core/HW/GBAPad.h"
 #include "Core/HW/GCKeyboard.h"
 #include "Core/HW/GCPad.h"
@@ -65,11 +68,31 @@
 #include "Core/Movie.h"
 #include "Core/NetPlayClient.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Omc/Match.h"
+#include "Core/Orca/BootAudit.h"
+#include "Core/Orca/BootMemory.h"
+#include "Core/Orca/BootPhase.h"
+#include "Core/Orca/Branding.h"
+#include "Core/Orca/Bridge.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#include "Core/Orca/BrawlOnline/OrcaEngine.h"
+#include "Core/Orca/BrawlOnline/ProtoBackend.h"
+#endif
+#include "Core/Orca/HiddenStart.h"
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/SoloSave.h"
+#include "Core/Orca/UX/TextEntry.h"
+#include "Core/Orca/UX/UX.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/GDBStub.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
+#include "Core/Rollback/Cow.h"
+#include "Core/Rollback/Harness.h"
+#include "Core/Rollback/LinkSession.h"
+#include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 
@@ -99,7 +122,7 @@ static bool s_wants_determinism;
 static std::thread s_emu_thread;
 static Common::HookableEvent<Core::State> s_state_changed_event;
 
-static bool s_is_throttler_temp_disabled = false;
+static std::atomic<bool> s_is_throttler_temp_disabled{false};
 static bool s_frame_step = false;
 static std::atomic<bool> s_stop_frame_step;
 
@@ -134,7 +157,8 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
 bool GetIsThrottlerTempDisabled()
 {
-  return s_is_throttler_temp_disabled;
+  return s_is_throttler_temp_disabled.load(std::memory_order_relaxed) ||
+         Orca::HiddenStart::Active();
 }
 
 void SetIsThrottlerTempDisabled(bool disable)
@@ -217,7 +241,12 @@ bool WantsDeterminism()
 // BootManager.cpp
 bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const WindowSystemInfo& wsi)
 {
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::CoreInit);
   std::lock_guard lock(s_core_mutex);
+#ifdef ORCA_BRAWL_ONLINE
+  // The Brawl Online core runs through Orca's emulator (BO mode, Core/Orca/BrawlOnline/BoMode.h).
+  Orca::BoMode::RegisterEngine();
+#endif
 
   if (s_emu_thread.joinable())
   {
@@ -239,6 +268,7 @@ bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const Wind
 
   // Manually reactivate the video backend in case a GameINI overrides the video backend setting.
   VideoBackendBase::PopulateBackendInfo(wsi);
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::VideoInfo);
 
   // Issue any API calls which must occur on the main thread for the graphics backend.
   WindowSystemInfo prepared_wsi(wsi);
@@ -272,6 +302,8 @@ void Stop(Core::System& system)  // - Hammertime!
     s_state.store(State::Stopping);
   }
 
+  // Release any CPU-side online start before Stop asks the CPU thread to finish.
+  Orca::BootAudit::CancelSession();
   NotifyStateChanged(State::Stopping);
 
   AchievementManager::GetInstance().CloseGame();
@@ -325,6 +357,8 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
     Common::SetCurrentThreadName("CPU thread");
   else
     Common::SetCurrentThreadName("CPU-GPU thread");
+  // Orca: a session samples and applies the pads in this thread's frame hook (Profile.h).
+  Orca::PrioritizeThread(Orca::LatencyThread::Cpu);
 
   // This needs to be delayed until after the video backend is ready.
   DolphinAnalytics::Instance().ReportGameStart();
@@ -343,7 +377,7 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
 
   if (savestate_path)
   {
-    ::State::LoadAs(system, *savestate_path);
+    ::State::LoadAsAtBoot(system, *savestate_path);
     if (delete_savestate)
       File::Delete(*savestate_path);
   }
@@ -381,13 +415,26 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
     }
   }
 
+  const auto offline_menus = Orca::UX::WatchOfflineMenus(system);
+
   // Enter CPU run loop. When we leave it - we are done.
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::Launcher);
   system.GetCPU().Run();
+
+  // No more guest frames or input waits. Leave while the SDK and transport are still running.
+  Omc::Match::OnEmulationStop();
 
 #ifdef USE_MEMORYWATCHER
   s_memory_watcher.reset();
 #endif
 
+  // A link session's ring is released here, on the CPU thread, while snapshot tracking is on.
+  Rollback::LinkSession::OnEmulationStop();
+#ifdef ORCA_BRAWL_ONLINE
+  Orca::BoProto::Backend::Shutdown();
+#endif
+  // Rollback snapshots' write-protected RAM needs the fault handler: writable again first.
+  Rollback::Cow::StopTracking();
   if (exception_handler)
     EMM::UninstallExceptionHandler();
 
@@ -506,21 +553,9 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
 // Initialize and create emulation thread
 // Call browser: Init():s_emu_thread().
 // See the BootManager.cpp file description for a complete call schedule.
-static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot,
-                      WindowSystemInfo wsi)
+static void EmuThreadBoot(Core::System& system, std::unique_ptr<BootParameters> boot,
+                          WindowSystemInfo wsi)
 {
-  NotifyStateChanged(State::Starting);
-  Common::ScopeGuard flag_guard{[] {
-    {
-      std::lock_guard lock(s_core_mutex);
-      s_state.store(State::Uninitialized);
-    }
-
-    NotifyStateChanged(State::Uninitialized);
-
-    INFO_LOG_FMT(CONSOLE, "Stop\t\t---- Shutdown complete ----");
-  }};
-
   Common::SetCurrentThreadName("Emuthread - Starting");
 
   // This will become the CPU thread.
@@ -575,13 +610,22 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   Common::ScopeGuard movie_guard([&system] { system.GetMovie().Shutdown(); });
 
   AudioCommon::InitSoundStream(system);
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::Audio);
   Common::ScopeGuard audio_guard([&system] { AudioCommon::ShutdownSoundStream(system); });
 
   HW::Init(system,
-           NetPlay::IsNetPlayRunning() ? &(boot_session_data.GetNetplaySettings()->sram) : nullptr);
+           NetPlay::IsNetPlayRunning() ? &(boot_session_data.GetNetplaySettings()->sram) :
+           Orca::SessionActive()      ? Orca::SessionSram() :
+                                        nullptr);
+
+  // HW::Init resets the CPU's state, and with it a Stop that came first: without this, the CPU
+  // thread would never leave its loop.
+  if (s_state.load() == State::Stopping)
+    system.GetCPU().Stop();
 
   Common::ScopeGuard hw_guard{[&system] {
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Shutting down HW"));
+    Rollback::Harness::EndRegionProbe();
     HW::Shutdown(system);
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "HW shutdown"));
 
@@ -595,6 +639,9 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
     CPUThreadGuard guard(system);
     system.GetPowerPC().GetDebugInterface().Clear(guard);
   }};
+
+  // Boot can open a session before we reach CpuThread. Cover early returns as well.
+  Common::ScopeGuard boot_match_guard{[] { Omc::Match::OnEmulationStop(); }};
 
   // In single-core mode: This holds a video backend shutdown function.
   // In dual-core mode: This holds a GPU thread stopping function (which does the backend shutdown).
@@ -640,15 +687,27 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
       return;
   }
 
+  // The app can kill a slow exit. Save dirty user INIs after Wii save copy-out (if any)
+  // and before joining video. Only save the base layer, leaving guest-owned SYSCONF to
+  // RestoreConfig and any later changes to the normal final save.
+  Common::ScopeGuard settings_guard{[] {
+    if (Orca::SessionActive() || Orca::ActiveProfile() || Orca::Bridge::Enabled())
+    {
+      if (const auto base = Config::GetLayer(Config::LayerType::Base))
+        base->Save();
+    }
+  }};
+
   // Initialise Wii filesystem contents.
   // This is done here after Boot and not in BootManager to ensure that we operate
   // with the correct title context since save copying requires title directories to exist.
+  Core::OrcaSessionSave orca_save;
   Common::ScopeGuard wiifs_guard{[&boot_session_data] {
     Core::CleanUpWiiFileSystemContents(boot_session_data);
     boot_session_data.InvokeWiiSyncCleanup();
   }};
   if (system.IsWii())
-    Core::InitializeWiiFileSystemContents(savegame_redirect, boot_session_data);
+    Core::InitializeWiiFileSystemContents(savegame_redirect, boot_session_data, orca_save);
   else
     wiifs_guard.Dismiss();
 
@@ -671,7 +730,35 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   UpdateTitle(system);
 
   // Become the CPU thread.
+  boot_match_guard.Dismiss();
   cpu_thread_func(system, savestate_path, delete_savestate);
+
+  // Same safe boundary as Wii cleanup, before settings, video and HW teardown.
+  const auto* settings = boot_session_data.GetNetplaySettings();
+  if (!system.IsWii() && settings && settings->is_hosting)
+  {
+    if (const auto report = Orca::Netplay::HostQuitReporter())
+      ExpansionInterface::CEXIMemoryCard::FlushHostCard(system, report);
+  }
+}
+
+static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot,
+                      WindowSystemInfo wsi)
+{
+  Orca::BootPhase::Mark(Orca::BootPhase::Phase::EmuThread);
+  NotifyStateChanged(State::Starting);
+  Common::ScopeGuard flag_guard{[] {
+    {
+      std::lock_guard lock(s_core_mutex);
+      s_state.store(State::Uninitialized);
+    }
+
+    NotifyStateChanged(State::Uninitialized);
+
+    INFO_LOG_FMT(CONSOLE, "Stop\t\t---- Shutdown complete ----");
+  }};
+
+  Orca::BootMemory::Run([&] { EmuThreadBoot(system, std::move(boot), wsi); });
 }
 
 // Set or get the running state
@@ -693,6 +780,10 @@ void SetState(Core::System& system, State state, bool report_state_change,
       if (!override_achievement_restrictions && !AchievementManager::GetInstance().CanPause())
         return;
 #endif  // USE_RETRO_ACHIEVEMENTS
+      // Orca: a session pauses only while this player is alone in it. With a friend, the other
+      // game keeps running and the CPU thread may be blocked waiting on the room.
+      if (Orca::SessionActive() && !Rollback::OnlineMatch::BeginPause())
+        return;
       // NOTE: GetState() will return State::Paused immediately, even before anything has
       //   stopped (including the CPU).
       system.GetCPU().SetStepping(true);  // Break
@@ -704,6 +795,8 @@ void SetState(Core::System& system, State state, bool report_state_change,
       break;
     case State::Running:
     {
+      Rollback::OnlineMatch::EndPause();
+      Common::PictureGap::Break();
       system.GetCPU().SetStepping(false);
       Wiimote::Resume();
       break;
@@ -853,6 +946,7 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
 // Called from Renderer::Swap (GPU thread) when a frame is presented to the host screen.
 void Callback_FramePresented(const PresentInfo& present_info)
 {
+  Orca::BootMemory::FirstFrame();
   auto& perf_metrics = Core::System::GetInstance().GetPerfMetrics();
   perf_metrics.CountFrame();
 
@@ -872,6 +966,11 @@ void Callback_FramePresented(const PresentInfo& present_info)
 // Called from VideoInterface::Update (CPU thread) at emulated field boundaries
 void Callback_NewField(Core::System& system)
 {
+  Common::PictureGap::Field();
+#ifdef ORCA_BRAWL_ONLINE
+  // BO mode: the emulation runs, for the Brawl Online core's game-alive.
+  Orca::BoMode::OnNewField();
+#endif
   if (s_frame_step)
   {
     // To ensure that s_stop_frame_step is up to date, wait for the GPU thread queue to empty,
@@ -894,6 +993,13 @@ void Callback_NewField(Core::System& system)
 
 void UpdateTitle(Core::System& system)
 {
+  // Orca: a player in a session sees "Orca — <game> — <room status>", not build details.
+  if (Orca::SessionActive())
+  {
+    Host_UpdateTitle(Orca::WindowTitle());
+    return;
+  }
+
   // Settings are shown the same for both extended and summary info
   const std::string SSettings = fmt::format(
       "{} {} | {} | {}", system.GetPowerPC().GetCPUName(), system.IsDualCoreMode() ? "DC" : "SC",
@@ -912,14 +1018,14 @@ void UpdateTitle(Core::System& system)
 
 void Shutdown(Core::System& system)
 {
-  // During shutdown DXGI expects us to handle some messages on the UI thread.
-  // Therefore we can't immediately block and wait for the emu thread to shut
-  // down, so we join the emu thread as late as possible when the UI has already
-  // shut down.
-  // For more info read "DirectX Graphics Infrastructure (DXGI): Best Practices"
-  // on MSDN.
   if (s_emu_thread.joinable())
+  {
+#ifdef _WIN32
+    JoinWithSentMessages(s_emu_thread);
+#else
     s_emu_thread.join();
+#endif
+  }
 
   // Make sure there's nothing left over in case we're about to exit.
   HostDispatchJobs(system);
@@ -942,7 +1048,8 @@ void UpdateWantDeterminism(Core::System& system, bool initial)
   // For now, this value is not itself configurable.  Instead, individual
   // settings that depend on it, such as GPU determinism mode. should have
   // override options for testing,
-  bool new_want_determinism = system.GetMovie().IsMovieActive() || NetPlay::IsNetPlayRunning();
+  // Offline profiles keep deterministic GPU and clock behavior, but use the player's NAND.
+  const bool new_want_determinism = WantsTemporaryWiiRoot(system) || Orca::ActiveProfile();
   if (new_want_determinism != s_wants_determinism || initial)
   {
     NOTICE_LOG_FMT(COMMON, "Want determinism <- {}", new_want_determinism ? "true" : "false");
@@ -1027,6 +1134,14 @@ void DoFrameStep(Core::System& system)
 
 void UpdateInputGate(bool require_focus, bool require_full_focus)
 {
+  // An Orca screen holding the keyboard closes the gate even with background input on: what is
+  // typed into it reaches no emulated device. Not one that leaves the pads to the game
+  // (TextEntry::SetPadToGame): the game is still played under it.
+  if (Orca::UX::TextEntry::PadCaptured())
+  {
+    ControlReference::SetInputGate(false);
+    return;
+  }
   // If the user accepts background input, controls should pass even if an on screen interface is on
   const bool focus_passes =
       !require_focus ||

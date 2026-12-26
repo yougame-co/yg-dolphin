@@ -7,9 +7,12 @@
 
 #include <cstddef>
 #include <functional>
+#include <span>
 #include <string>
 #include <type_traits>
 
+#include "Common/Buffer.h"
+#include "Common/JoinLayout.h"
 #include "Common/CommonTypes.h"
 
 namespace Core
@@ -19,6 +22,9 @@ class System;
 
 namespace State
 {
+u32 SavestateVersion();
+std::string JoinFormat();
+
 // number of states
 static const u32 NUM_STATES = 10;
 
@@ -95,8 +101,15 @@ u64 GetUnixTimeOfSlot(u32 slot);
 void Save(Core::System& system, u32 slot);
 void Load(Core::System& system, u32 slot);
 
-void SaveAs(Core::System& system, std::string filename);
+// `compress` false: the payload is written uncompressed (Orca netplay's join state, compressed once for sending).
+void SaveAs(Core::System& system, std::string filename, bool compress = true);
 void LoadAs(Core::System& system, std::string filename);
+// The state a game boots from (BootSessionData's savestate path). Unlike LoadAs this is allowed in
+// NetPlay: a boot state there is the one every player received before the start (Orca netplay's
+// join mid-game), so all of them boot from the same state.
+void LoadAsAtBoot(Core::System& system, std::string filename);
+// True once every state save already asked for is written to its file. Never waits.
+bool SavesDone();
 
 void LoadLastSaved(Core::System& system, int i = 1);
 void SaveFirstSaved(Core::System& system);
@@ -106,4 +119,11 @@ void UndoLoadState(Core::System& system);
 // for calling back into UI code without introducing a dependency on it in core
 using AfterLoadCallbackFunc = std::function<void()>;
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback);
+// In-memory save and load for the rollback core (Core/Rollback): no files, no compression, no
+// OSD. Call inside a Rollback::SnapshotScope.
+std::size_t SaveToBufferForRollback(Core::System& system, Common::UniqueBuffer<u8>& buffer,
+                                    Common::JoinLayout* layout = nullptr);
+bool LoadFromBufferForRollback(Core::System& system, std::span<u8> buffer,
+                               Common::JoinLayout* layout = nullptr);
+
 }  // namespace State
