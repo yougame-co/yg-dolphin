@@ -17,6 +17,7 @@
 #include "Core/HW/SystemTimers.h"
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Orca/HiddenStart.h"
 #include "Core/System.h"
 
 namespace IOS::HLE
@@ -29,8 +30,11 @@ static IPCReply GetFSReply(s32 return_value, SystemTimers::TimeBaseTick extra_tb
 }
 
 /// Duration of a superblock write (in timebase ticks).
-constexpr SystemTimers::TimeBaseTick GetSuperblockWriteTbTicks(int ios_version)
+static SystemTimers::TimeBaseTick GetSuperblockWriteTbTicks(int ios_version)
 {
+  if (Orca::HiddenStart::Active())
+    return 0_tbticks;
+
   if (ios_version == 28 || ios_version == 80)
     return 3350000_tbticks;
 
@@ -41,8 +45,11 @@ constexpr SystemTimers::TimeBaseTick GetSuperblockWriteTbTicks(int ios_version)
 }
 
 /// Duration of a file cluster write (in timebase ticks).
-constexpr SystemTimers::TimeBaseTick GetClusterWriteTbTicks(int ios_version)
+static SystemTimers::TimeBaseTick GetClusterWriteTbTicks(int ios_version)
 {
+  if (Orca::HiddenStart::Active())
+    return 0_tbticks;
+
   // Based on the time it takes to write two clusters (0x8000 bytes), divided by two.
   if (ios_version < 28)
     return 370000_tbticks;
@@ -51,8 +58,11 @@ constexpr SystemTimers::TimeBaseTick GetClusterWriteTbTicks(int ios_version)
 }
 
 /// Duration of a file cluster read (in timebase ticks).
-constexpr SystemTimers::TimeBaseTick GetClusterReadTbTicks(int ios_version)
+static SystemTimers::TimeBaseTick GetClusterReadTbTicks(int ios_version)
 {
+  if (Orca::HiddenStart::Active())
+    return 0_tbticks;
+
   if (ios_version == 28 || ios_version == 80)
     return 125000_tbticks;
 

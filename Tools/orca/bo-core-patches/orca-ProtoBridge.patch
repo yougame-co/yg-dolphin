@@ -1,0 +1,200 @@
+--- a/core/src/Online/GameBridge.cpp
++++ b/core/src/Online/GameBridge.cpp
+@@ -49,6 +49,8 @@
+ #include "BrawlOnline/Online/TagCheck.h"
+ #include "Core/Online/SpecialAssets.h"
+ #include "BrawlOnline/Online/User.h"
++#include "Core/Orca/BoProto/Account.h"
++#include "Core/Orca/BrawlOnline/ProtoBackend.h"
+ #include "Core/PowerPC/MMU.h"
+ #include "BrawlOnline/Rollback/GameplayRollback.h"
+ #include "BrawlOnline/Rollback/GameplaySession.h"
+@@ -942,8 +944,9 @@
+   WriteU16Text(r.payload, MS_PEER_CODE, peer_code, CODE_LEN);
+   if (state == Matchmaking::State::ErrorEncountered)
+     WriteU16Text(r.payload, MS_ERROR, error, ERROR_LEN);
+-  r.summary = fmt::format("GET_MATCH_STATE mmState={} ({}) peer='{}' '{}'{}", u8(state),
+-                          Matchmaking::StateName(state), peer_name, peer_code,
++  // The legacy name fields above hold one peer. SESSION carries the full roster.
++  r.summary = fmt::format("GET_MATCH_STATE mmState={} ({}) players={}{}", u8(state),
++                          Matchmaking::StateName(state), ms.match ? ms.match->players.size() : 0,
+                           state == Matchmaking::State::ErrorEncountered ?
+                               fmt::format(" error='{}'", error) :
+                               std::string());
+@@ -970,8 +973,11 @@
+     r.payload[OS_LAST_TAG + 2 * k] = static_cast<u8>(tag[k] >> 8);
+     r.payload[OS_LAST_TAG + 2 * k + 1] = static_cast<u8>(tag[k]);
+   }
+-  r.summary = fmt::format("GET_ONLINE_STATUS state={} name='{}' code='{}' tag='{}'", u8(state),
+-                          info.display_name, info.connect_code, UTF16ToUTF8(tag));
++  if (Orca::BoProto::AppAccount().InMemory())
++    r.summary = fmt::format("GET_ONLINE_STATUS state={}", u8(state));
++  else
++    r.summary = fmt::format("GET_ONLINE_STATUS state={} name='{}' code='{}' tag='{}'", u8(state),
++                            info.display_name, info.connect_code, UTF16ToUTF8(tag));
+   return r;
+ }
+
+@@ -992,7 +998,7 @@
+   if (mode == u8(Matchmaking::Mode::Direct) || mode == u8(Matchmaking::Mode::Teams) ||
+       mode == u8(Matchmaking::Mode::Twos))
+     options.settings.connect_code = code;
+-  if (mode == u8(Matchmaking::Mode::Twos) && s_twos_requeue &&
++  if (Orca::BoProto::PropertiesFor(mode).twos_group && s_twos_requeue &&
+       std::chrono::steady_clock::now() - s_twos_requeue->at < TWOS_REQUEUE_WINDOW)
+   {
+     // The search after its group broke up goes first; the players it could not reach are kept
+@@ -1017,7 +1023,7 @@
+
+   // Slippi logs the code to direct-codes.json / teams-codes.json when the search starts
+   // (EXI_DeviceSlippi.cpp startFindMatch), before anything can fail.
+-  if (!code.empty() &&
++  if (!Orca::BoProto::AppAccount().InMemory() && !code.empty() &&
+       (mode == u8(Matchmaking::Mode::Direct) || mode == u8(Matchmaking::Mode::Teams)))
+   {
+     RecentCodes::Add(mode == u8(Matchmaking::Mode::Teams) ? RecentCodes::Kind::Teams :
+@@ -1123,7 +1129,7 @@
+   int previewed = 0;
+   if (v.active)
+   {
+-    const Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++    const Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+     std::vector<std::pair<int, Gprb::Session::LockIn>> players;
+     for (int port = 0; port < Gprb::Session::MAX_LOBBY_PLAYERS; ++port)
+     {
+@@ -1185,8 +1191,9 @@
+   const auto kind = mode == MODE_TEAMS ? RecentCodes::Kind::Teams : RecentCodes::Kind::Direct;
+   const RecentCodes::Scroll dir =
+       scroll <= 3 ? static_cast<RecentCodes::Scroll>(scroll) : RecentCodes::Scroll::None;
+-  const auto s =
+-      RecentCodes::Suggest(kind, Client::GetUser().GetUserInfo().uid, input, index, dir);
++  const auto uid = Orca::BoProto::AppAccount().InMemory() ? std::string{} :
++                                                           Client::GetUser().GetUserInfo().uid;
++  const auto s = RecentCodes::Suggest(kind, uid, input, index, dir);
+   *request = fmt::format("FETCH_CODE_SUGGESTION mode={} scroll={} input='{}' index={}", mode,
+                          scroll, input, index);
+
+@@ -1546,9 +1553,9 @@
+       // A 2v2 session that ended (docs/design/2v2.md): the connection closes and the game reads
+       // IDLE with the group's end in the error text (the line to show) and in `percent` (1: it
+       // searches again by itself, 2: back to the party's CSS).
+-      if (s_search_mode == MODE_TWOS && ms.handoff == "started")
++      if (Orca::BoProto::PropertiesFor(s_search_mode).twos_group && ms.handoff == "started")
+       {
+-        std::optional<Gprb::Session::TwosEnd> end = Gprb::Session::TakeTwosEnd();
++        std::optional<Gprb::Session::TwosEnd> end = Orca::BoProto::Backend::TakeTwosEnd();
+         const auto d = ms.session.detail.find("disconnected");
+         if (!end && d != ms.session.detail.end() && d->second.is<bool>() && d->second.get<bool>())
+           end = Gprb::Session::TwosEnd{Gprb::Session::TwosEndKind::Search, "The other players left", 0};
+@@ -1639,7 +1646,7 @@
+       {
+         NOTICE_LOG_FMT(NETPLAY, "GameBridge: the opponent is gone ({}); cleaning up",
+                        ms.session.error);
+-        TellRankedPeerGone(Gprb::Session::GetLobby());
++        TellRankedPeerGone(Orca::BoProto::Backend::GetLobby());
+         Client::Cleanup();
+         ms = Client::GetMatchState();
+       }
+@@ -1663,7 +1670,7 @@
+       Chat::LeaveMatchGroup();
+       // (The opponent left first, this frame: their leave, not this player's.)
+       if (PeerGone(Client::GetMatchState()))
+-        TellRankedPeerGone(Gprb::Session::GetLobby());
++        TellRankedPeerGone(Orca::BoProto::Backend::GetLobby());
+       Client::Cleanup();
+       break;
+     case CMD_FETCH_CODE_SUGGESTION:
+@@ -1678,9 +1685,9 @@
+       // completing it is gone; the connection closes and the set ends as if they had left.
+       if (GameSetup::OpponentStalled())
+       {
+-        NOTICE_LOG_FMT(NETPLAY, "GameBridge: the opponent stopped answering the game setup; "
++        NOTICE_LOG_FMT(NETPLAY, "GameBridge: a peer stopped answering the game setup; "
+                                 "cleaning up");
+-        Ranked::OnPeerGone(Gprb::Session::GetLobby().early);
++        Ranked::OnPeerGone(Orca::BoProto::Backend::GetLobby().early);
+         Client::Cleanup();
+       }
+       break;
+@@ -2842,7 +2849,7 @@
+     // the CSS) is the pair room's one match, the session's game 1.
+     if (Client::PairRoomSession() && l.ready)
+       l.game = 1;
+-    Gprb::Session::SetLocalLock(l);
++    Orca::BoProto::Backend::SetLocalLock(l);
+     if (lock_seq != s_lock_seq)
+     {
+       s_lock_seq = lock_seq;
+@@ -2864,7 +2871,7 @@
+     }
+   }
+
+-  Gprb::Session::Lobby lobby = Gprb::Session::GetLobby();
++  Gprb::Session::Lobby lobby = Orca::BoProto::Backend::GetLobby();
+   // Tests (PPR_TEST_LATE_PEER_GONE=1): the opponent's leave is seen here a frame late, as when it
+   // arrives between this read and the frame's Service (bug report #983).
+   static const bool s_test_late_gone = std::getenv("PPR_TEST_LATE_PEER_GONE") != nullptr;
+@@ -2925,30 +2932,14 @@
+     if (ms.match && ms.handoff == "started")
+     {
+       rules = ms.match->rules;
+-      // In-game ports: a 1v1's decider (host) is P1, as in the gameplay session; with more
+-      // players, and in every room game (ports = slots, the room host deciding from any slot),
+-      // each sits on its server port (GameplayOnlineBackend). A room's 2-player game once took
+-      // the decider-first order: after the host left and came back to slot 1, the new host's
+-      // name was under P1 and theirs under P2 (staging, 2026-10-10).
+-      std::vector<const PlayerInfo*> order;
+-      if (ms.match->players.size() > 2 || room.game_active || ms.match->pair_room)
++      std::array<const PlayerInfo*, SESSION_PLAYERS> order{};
++      for (const auto& p : ms.match->players)
+       {
+-        order.assign(SESSION_PLAYERS, nullptr);
+-        for (const auto& p : ms.match->players)
+-        {
+-          if (p.port >= 1 && p.port <= SESSION_PLAYERS)
+-            order[p.port - 1] = &p;
+-        }
+-      }
+-      else
+-      {
+-        for (const auto& p : ms.match->players)
+-        {
+-          if (p.is_local == ms.match->is_host)
+-            order.insert(order.begin(), &p);
+-          else
+-            order.push_back(&p);
+-        }
++        if (p.port < 1 || p.port > SESSION_PLAYERS)
++          continue;
++        const int slot = Orca::BoProto::GameSlot(ms.match->mode, p.port - 1, p.is_local,
++                                                 ms.match->is_host);
++        order[slot] = &p;
+       }
+       for (size_t i = 0; i < order.size() && i < names.size(); ++i)
+       {
+@@ -2979,7 +2970,7 @@
+   // (an older plugin, or a scene where it cannot draw).
+   if (lobby.disconnected && !s_was_disconnected && !lobby.pair_room)
+   {
+-    NOTICE_LOG_FMT(NETPLAY, "GameBridge: the opponent disconnected{}{}",
++    NOTICE_LOG_FMT(NETPLAY, "GameBridge: a peer disconnected{}{}",
+                    s_was_in_match ? " in a match" : "",
+                    lobby.quality_aborted ? " (aborted, the match quality is low)" : "");
+     if (lobby.quality_aborted)
+@@ -3065,7 +3056,7 @@
+       own.y = std::clamp<s16>(static_cast<s16>(local[L_OWN_CURSOR + CUR_Y] << 8 | local[L_OWN_CURSOR + CUR_Y + 1]),
+                               -Gprb::Session::SSS_CURSOR_RANGE, Gprb::Session::SSS_CURSOR_RANGE);
+     }
+-    Gprb::Session::SetLocalSssCursor(own);
++    Orca::BoProto::Backend::SetLocalSssCursor(own);
+     for (int i = 0; i < SESSION_PLAYERS; ++i)
+     {
+       const auto& c = lobby.sss_cursors[i];
+@@ -3322,6 +3313,7 @@
+   if (scene != "scSelctCharacter")
+     return;
+   if (Gprb::Session::IsRunning() || Gprb::Session::InMatchSimulation() || Gprb::Session::IsPlayback() ||
++      Orca::BoProto::Backend::Active() ||
+       Machine::IsArmed() || Machine::KeepsSessionClock() || NetPlay::IsNetPlayRunning() ||
+       Config::Get(Config::MAIN_CUSTOM_RTC_ENABLE) || std::getenv("BRAWL_TEST_SEED") ||
+       std::getenv("PPR_FIXED_SEEDS"))

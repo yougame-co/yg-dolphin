@@ -36,13 +36,15 @@ void Jit64::psq_stXX(UGeckoInstruction inst)
 
   FlushRegistersBeforeSlowAccess();
 
+  const auto pipe = GetGatherPipeStore(a, b, indexed, offset);
   RCX64Reg scratch_guard = gpr.Scratch(RSCRATCH_EXTRA);
   RCOpArg Ra = update ? gpr.Bind(a, RCMode::ReadWrite) : gpr.Use(a, RCMode::Read);
   RCOpArg Rb = indexed ? gpr.Use(b, RCMode::Read) : RCOpArg::Imm32((u32)offset);
   RCOpArg Rs = fpr.Use(s, RCMode::Read);
   RegCache::Realize(scratch_guard, Ra, Rb, Rs);
 
-  MOV_sum(32, RSCRATCH_EXTRA, Ra, Rb);
+  if (pipe != GatherPipeStore::Direct || update || !js.constantGqrValid[i])
+    MOV_sum(32, RSCRATCH_EXTRA, Ra, Rb);
 
   // In memcheck mode, don't update the address until the exception check
   if (update && !jo.memcheck)
@@ -59,14 +61,10 @@ void Jit64::psq_stXX(UGeckoInstruction inst)
     const u32 gqrValue = js.constantGqr[i] & 0xffff;
     int type = gqrValue & 0x7;
 
-    // Paired stores (other than w/type zero) don't yield any real change in
-    // performance right now, but if we can improve fastmem support this might change
-    if (gqrValue == 0)
+    // Inline known FIFO formats so the store can bypass fastmem after quantization.
+    if (gqrValue == 0 || pipe != GatherPipeStore::None)
     {
-      if (w)
-        GenQuantizedStore(true, static_cast<EQuantizeType>(type), (gqrValue & 0x3F00) >> 8);
-      else
-        GenQuantizedStore(false, static_cast<EQuantizeType>(type), (gqrValue & 0x3F00) >> 8);
+      GenQuantizedStore(w != 0, static_cast<EQuantizeType>(type), (gqrValue & 0x3F00) >> 8, pipe);
     }
     else
     {
