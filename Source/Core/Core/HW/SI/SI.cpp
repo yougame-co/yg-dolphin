@@ -18,6 +18,9 @@
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "BrawlOnline/Rollback/GameplayRollback.h"
+#endif
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/CoreTiming.h"
@@ -345,6 +348,9 @@ void SerialInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      auto& si = system.GetSerialInterface();
                      si.m_status_reg.hex &= clear_rdst;
                      si.UpdateInterrupts();
+#ifdef ORCA_BRAWL_ONLINE
+                     Gprb::HostPadTaken(static_cast<int>(i));
+#endif
                      return si.m_channel[i].in_hi.hex;
                    }),
                    MMIO::DirectWrite<u32>(&m_channel[i].in_hi.hex));
@@ -551,6 +557,24 @@ void SerialInterfaceManager::UpdateDevices()
 
   // Polling finished
   NetPlay::SetSIPollBatching(false);
+}
+
+void SerialInterfaceManager::RelatchInputs()
+{
+  // Orca: the game reads each channel's buffer a few ms after the frame hook, when the poll just
+  // before the hook set RDST. Writing the buffer here, without touching status bits or interrupts,
+  // puts this frame's session pads into that read. See ORCA.md, "Input latency".
+  // Verified for Brawl and Project+ only: a new game must be checked to read RDST the same way.
+  for (u32 i = 0; i != MAX_SI_CHANNELS; ++i)
+  {
+    u32 hi = 0, lo = 0;
+    if (m_channel[i].device->GetData(hi, lo) != DataResponse::Success)
+      continue;
+    const u32 errlatch = m_channel[i].in_hi.ERRLATCH.Value();
+    m_channel[i].in_hi.hex = hi;
+    m_channel[i].in_lo.hex = lo;
+    m_channel[i].in_hi.ERRLATCH = errlatch;
+  }
 }
 
 SIDevices SerialInterfaceManager::GetDeviceType(int channel) const
