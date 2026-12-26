@@ -48,6 +48,14 @@ void XFStateManager::DoState(PointerWrap& p)
     // This is called after a savestate is loaded.
     // Any constants that can changed based on settings should be re-calculated
     m_projection_changed = true;
+
+    // The constants come from xfmem, which is loaded too. Take all of it once instead of the parts
+    // the state names.
+    m_minmax_transform_matrices_changed = {0, XFMEM_POSMATRICES_END - XFMEM_POSMATRICES};
+    m_minmax_normal_matrices_changed = {0, XFMEM_NORMALMATRICES_END - XFMEM_NORMALMATRICES};
+    m_minmax_post_transform_matrices_changed = {0, XFMEM_POSTMATRICES_END - XFMEM_POSTMATRICES};
+    m_minmax_lights_changed = {0, XFMEM_LIGHTS_END - XFMEM_LIGHTS};
+    m_materials_changed = BitSet32::AllTrue(NUM_XF_COLOR_CHANNELS * 2);
   }
 }
 
@@ -129,7 +137,7 @@ void XFStateManager::InvalidateXFRange(int start, int end)
 
   if (start < XFMEM_POSTMATRICES_END && end > XFMEM_POSTMATRICES)
   {
-    int _start = start < XFMEM_POSTMATRICES ? XFMEM_POSTMATRICES : start - XFMEM_POSTMATRICES;
+    int _start = start < XFMEM_POSTMATRICES ? 0 : start - XFMEM_POSTMATRICES;
     int _end = end < XFMEM_POSTMATRICES_END ? end - XFMEM_POSTMATRICES :
                                               XFMEM_POSTMATRICES_END - XFMEM_POSTMATRICES;
 
@@ -150,7 +158,7 @@ void XFStateManager::InvalidateXFRange(int start, int end)
 
   if (start < XFMEM_LIGHTS_END && end > XFMEM_LIGHTS)
   {
-    int _start = start < XFMEM_LIGHTS ? XFMEM_LIGHTS : start - XFMEM_LIGHTS;
+    int _start = start < XFMEM_LIGHTS ? 0 : start - XFMEM_LIGHTS;
     int _end = end < XFMEM_LIGHTS_END ? end - XFMEM_LIGHTS : XFMEM_LIGHTS_END - XFMEM_LIGHTS;
 
     if (m_minmax_lights_changed[0] == -1)

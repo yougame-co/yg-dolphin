@@ -60,6 +60,7 @@ public:
   // not already registered first.
   static void Init(CoreTiming::CoreTimingManager& core_timing);
   static void Shutdown();
+  static void FlushHostCard(Core::System& system, void (*report)(const std::string&));
 
   static std::pair<std::string /* path */, bool /* migrate */>
   GetGCIFolderPath(Slot card_slot, AllowMovieFolder allow_movie_folder, Movie::MovieManager& movie);

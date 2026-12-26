@@ -13,9 +13,14 @@
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
+#include "Common/PictureGap.h"
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/BroadcastSink.h"
+#include "Core/CoreTiming.h"
+#include "Core/Orca/HiddenStart.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 static u32 DPL2QualityToFrameBlockSize(AudioCommon::DPL2Quality quality)
@@ -163,6 +168,7 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
 
 std::size_t Mixer::Mix(s16* samples, std::size_t num_samples)
 {
+  Common::PictureGap::Sound();
   if (!samples)
     return 0;
 
@@ -178,6 +184,9 @@ std::size_t Mixer::Mix(s16* samples, std::size_t num_samples)
   m_skylander_portal_mixer.Mix(samples, num_samples);
   for (auto& mixer : m_gba_mixers)
     mixer.Mix(samples, num_samples);
+
+  if (Broadcast::Active())
+    Broadcast::Audio(samples, num_samples, m_output_sample_rate);
 
   return num_samples;
 }
@@ -213,8 +222,20 @@ std::size_t Mixer::MixSurround(float* samples, std::size_t num_samples)
   return num_samples;
 }
 
+// A full rollback regenerates samples already heard on the first run. With Brawl Online's
+// DMA hold, samples that still arrive during a re-run belong to the presented frames.
+// Nothing is heard of a hidden start either (Orca/HiddenStart.h).
+static bool DropsAudio()
+{
+  return Orca::HiddenStart::Active() ||
+         (Rollback::IsResimulating() &&
+          !Core::System::GetInstance().GetCoreTiming().RollbackAudioWaits());
+}
+
 void Mixer::PushSamples(const s16* samples, std::size_t num_samples)
 {
+  if (DropsAudio())
+    return;
   if (IsOutputSampleRateValid())
   {
     // Big-endian RL-orderered stereo samples.
@@ -238,6 +259,8 @@ void Mixer::PushSamples(const s16* samples, std::size_t num_samples)
 
 void Mixer::PushStreamingSamples(const s16* samples, std::size_t num_samples)
 {
+  if (DropsAudio())
+    return;
   if (IsOutputSampleRateValid())
   {
     // Big-endian RL-orderered stereo samples.
@@ -262,8 +285,11 @@ void Mixer::PushStreamingSamples(const s16* samples, std::size_t num_samples)
 void Mixer::PushWiimoteSpeakerSamples(std::size_t wiimote_index, const s16* samples,
                                       std::size_t num_samples, u32 sample_rate_divisor)
 {
-  if (!IsOutputSampleRateValid() || wiimote_index >= m_wiimote_speaker_mixers.size())
+  if (!IsOutputSampleRateValid() || wiimote_index >= m_wiimote_speaker_mixers.size() ||
+      DropsAudio())
+  {
     return;
+  }
 
   // WiimoteEmu produces host-endian mono samples.
 
@@ -577,8 +603,10 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
       const std::size_t gap = std::max<std::size_t>(2, granule_queue_size >> 1) - 1;
       next_tail = (head - gap) & GRANULE_QUEUE_MASK;
 
+      // When dropping re-run audio, fade at once so the last granules don't loop at full
+      // volume until the re-run ends. The next real granule fades back in.
       bool looping = m_queue_looping.load(std::memory_order_relaxed);
-      m_queue_fading.store(looping, std::memory_order_relaxed);
+      m_queue_fading.store(looping || DropsAudio(), std::memory_order_relaxed);
       m_queue_looping.store(true, std::memory_order_relaxed);
     }
     else

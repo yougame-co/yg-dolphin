@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -37,8 +38,12 @@ using namespace std::chrono_literals;
 #include "Core/HW/SI/SI.h"
 #include "Core/HW/SI/SI_Device.h"
 #include "Core/HW/SystemTimers.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
 #include "Core/System.h"
 #include "InputCommon/GCPadStatus.h"
+#include "InputCommon/LocalInput.h"
 
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
 #include "Common/ScopeGuard.h"
@@ -116,6 +121,10 @@ struct PortState
 
   ControllerType controller_type = ControllerType::None;
   bool is_new_connection = false;
+#ifdef ORCA_BRAWL_ONLINE
+  std::optional<Clock::time_point> gone_at;
+  std::optional<Clock::time_point> starting_since;
+#endif
 };
 
 // Only access with s_mutex held!
@@ -167,6 +176,7 @@ static u64 s_last_init = 0;
 static std::optional<Config::ConfigChangedCallbackID> s_config_callback_id = std::nullopt;
 
 static std::atomic_bool s_is_adapter_wanted = false;
+static std::atomic_bool s_always_wanted = false;
 static std::array<std::atomic_bool, SerialInterface::MAX_SI_CHANNELS> s_config_rumble_enabled{};
 
 static std::atomic<double> s_adapter_poll_rate{};
@@ -517,7 +527,7 @@ static void StopScanThread()
 
 static void RefreshConfig()
 {
-  bool is_adapter_wanted = false;
+  bool is_adapter_wanted = s_always_wanted.load(std::memory_order_relaxed);
 
   for (int i = 0; i < SerialInterface::MAX_SI_CHANNELS; ++i)
   {
@@ -535,8 +545,16 @@ static void RefreshConfig()
     StopScanThread();
 }
 
+void AlwaysWant()
+{
+  s_always_wanted.store(true, std::memory_order_relaxed);
+}
+
 void Init()
 {
+  if (InputCommon::LocalInputDisabled())
+    return;
+
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
   if (s_handle != nullptr)
     return;
@@ -571,6 +589,15 @@ void Init()
   if (!s_config_callback_id)
     s_config_callback_id = Config::AddConfigChangedCallback(RefreshConfig);
   RefreshConfig();
+}
+
+bool IsInitialized()
+{
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  return s_libusb_context != nullptr;
+#elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
+  return s_adapter_class != nullptr;
+#endif
 }
 
 static void Setup()
@@ -858,6 +885,22 @@ GCPadStatus Input(int chan)
   return pad_state.status;
 }
 
+GCPadStatus PeekInput(int chan)
+{
+  if (!s_is_adapter_wanted.load(std::memory_order_relaxed))
+    return {};
+#if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
+  if (s_handle == nullptr || s_status != AdapterStatus::Detected)
+    return {};
+#elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
+  if (!s_detected || !s_fd)
+    return {};
+#endif
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  return pad_state.is_new_connection ? pad_state.origin : pad_state.status;
+}
+
 // Get ControllerType from first byte in input payload.
 static ControllerType IdentifyControllerType(u8 data)
 {
@@ -870,7 +913,102 @@ static ControllerType IdentifyControllerType(u8 data)
   return ControllerType::None;
 }
 
+// One port's 9 bytes of the 0x21 report (status, two button bytes, sticks, triggers) as a pad, for
+// a port with a controller in it. Orca's YouGame controller source decodes the desktop app's raw
+// adapter bytes through this too, so both paths give the game the same pad for the same bytes.
+GCPadStatus DecodeChannel(const u8* channel_data)
+{
+  GCPadStatus pad = {};
+  const u8 b1 = channel_data[1];
+  const u8 b2 = channel_data[2];
+
+  if (Common::ExtractBit<0>(b1))
+    pad.button |= PAD_BUTTON_A;
+  if (Common::ExtractBit<1>(b1))
+    pad.button |= PAD_BUTTON_B;
+  if (Common::ExtractBit<2>(b1))
+    pad.button |= PAD_BUTTON_X;
+  if (Common::ExtractBit<3>(b1))
+    pad.button |= PAD_BUTTON_Y;
+
+  if (Common::ExtractBit<4>(b1))
+    pad.button |= PAD_BUTTON_LEFT;
+  if (Common::ExtractBit<5>(b1))
+    pad.button |= PAD_BUTTON_RIGHT;
+  if (Common::ExtractBit<6>(b1))
+    pad.button |= PAD_BUTTON_DOWN;
+  if (Common::ExtractBit<7>(b1))
+    pad.button |= PAD_BUTTON_UP;
+
+  if (Common::ExtractBit<0>(b2))
+    pad.button |= PAD_BUTTON_START;
+  if (Common::ExtractBit<1>(b2))
+    pad.button |= PAD_TRIGGER_Z;
+  if (Common::ExtractBit<2>(b2))
+    pad.button |= PAD_TRIGGER_R;
+  if (Common::ExtractBit<3>(b2))
+    pad.button |= PAD_TRIGGER_L;
+
+  pad.stickX = channel_data[3];
+  pad.stickY = channel_data[4];
+  pad.substickX = channel_data[5];
+  pad.substickY = channel_data[6];
+  pad.triggerLeft = channel_data[7];
+  pad.triggerRight = channel_data[8];
+  return pad;
+}
+
+#ifdef ORCA_BRAWL_ONLINE
+// Match the stock adapter's origin on a loose cable, including its first report after a drop.
+// A controller still starting up reports four zero axes. Wait up to 500 ms for a usable origin.
+static bool ReadyForOrigin(PortState& port, const GCPadStatus& pad, Clock::time_point now)
+{
+  if (!pad.stickX && !pad.stickY && !pad.substickX && !pad.substickY)
+  {
+    if (!port.starting_since)
+      port.starting_since = now;
+    if (now - *port.starting_since < 500ms)
+      return false;
+  }
+  port.starting_since.reset();
+  return true;
+}
+
+static GCPadStatus BoOrigin(PortState& port, GCPadStatus pad, Clock::time_point now)
+{
+  const auto gone = std::exchange(port.gone_at, std::nullopt);
+  if (gone && now >= *gone && now - *gone <= 1s)
+  {
+    // Keep both sticks and triggers at their old rest, but report the current buttons.
+    GCPadStatus origin = port.origin;
+    origin.button = pad.button;
+    return origin;
+  }
+  // Fresh calibration. A stick more than 32 units off centre is being held.
+  const auto rest = [](u8 axis, u8 center) { return std::abs(axis - center) > 32 ? center : axis; };
+  pad.stickX = rest(pad.stickX, GCPadStatus::MAIN_STICK_CENTER_X);
+  pad.stickY = rest(pad.stickY, GCPadStatus::MAIN_STICK_CENTER_Y);
+  pad.substickX = rest(pad.substickX, GCPadStatus::C_STICK_CENTER_X);
+  pad.substickY = rest(pad.substickY, GCPadStatus::C_STICK_CENTER_Y);
+  return pad;
+}
+
+static void ProcessInputPayloadAt(const u8* data, std::size_t size, Clock::time_point now);
+
+void ProcessPayloadForTest(const u8* data, std::size_t size, Clock::time_point now)
+{
+  ProcessInputPayloadAt(data, size, now);
+}
+
 void ProcessInputPayload(const u8* data, std::size_t size)
+{
+  ProcessInputPayloadAt(data, size, Clock::now());
+}
+
+static void ProcessInputPayloadAt(const u8* data, std::size_t size, Clock::time_point now)
+#else
+void ProcessInputPayload(const u8* data, std::size_t size)
+#endif
 {
   if (size != CONTROLLER_INPUT_PAYLOAD_EXPECTED_SIZE
 #if GCADAPTER_USE_LIBUSB_IMPLEMENTATION
@@ -884,58 +1022,38 @@ void ProcessInputPayload(const u8* data, std::size_t size)
   }
   else
   {
+#ifdef ORCA_BRAWL_ONLINE
+    const bool bo = Orca::BoMode::Enabled();
+#endif
     std::lock_guard lk(s_read_mutex);
 
     for (int chan = 0; chan != SerialInterface::MAX_SI_CHANNELS; ++chan)
     {
       const u8* const channel_data = &data[1 + (9 * chan)];
 
-      const auto type = IdentifyControllerType(channel_data[0]);
+      auto type = IdentifyControllerType(channel_data[0]);
 
       auto& pad_state = s_port_states[chan];
 
       GCPadStatus pad = {};
 
       if (type != ControllerType::None)
+        pad = DecodeChannel(channel_data);
+#ifdef ORCA_BRAWL_ONLINE
+      if (bo && type == ControllerType::None)
       {
-        const u8 b1 = channel_data[1];
-        const u8 b2 = channel_data[2];
-
-        if (Common::ExtractBit<0>(b1))
-          pad.button |= PAD_BUTTON_A;
-        if (Common::ExtractBit<1>(b1))
-          pad.button |= PAD_BUTTON_B;
-        if (Common::ExtractBit<2>(b1))
-          pad.button |= PAD_BUTTON_X;
-        if (Common::ExtractBit<3>(b1))
-          pad.button |= PAD_BUTTON_Y;
-
-        if (Common::ExtractBit<4>(b1))
-          pad.button |= PAD_BUTTON_LEFT;
-        if (Common::ExtractBit<5>(b1))
-          pad.button |= PAD_BUTTON_RIGHT;
-        if (Common::ExtractBit<6>(b1))
-          pad.button |= PAD_BUTTON_DOWN;
-        if (Common::ExtractBit<7>(b1))
-          pad.button |= PAD_BUTTON_UP;
-
-        if (Common::ExtractBit<0>(b2))
-          pad.button |= PAD_BUTTON_START;
-        if (Common::ExtractBit<1>(b2))
-          pad.button |= PAD_TRIGGER_Z;
-        if (Common::ExtractBit<2>(b2))
-          pad.button |= PAD_TRIGGER_R;
-        if (Common::ExtractBit<3>(b2))
-          pad.button |= PAD_TRIGGER_L;
-
-        pad.stickX = channel_data[3];
-        pad.stickY = channel_data[4];
-        pad.substickX = channel_data[5];
-        pad.substickY = channel_data[6];
-        pad.triggerLeft = channel_data[7];
-        pad.triggerRight = channel_data[8];
+        pad_state.starting_since.reset();
+        if (pad_state.controller_type != ControllerType::None)
+          pad_state.gone_at = now;
       }
-      else if (!Core::WantsDeterminism())
+      else if (bo && pad_state.controller_type == ControllerType::None &&
+               !ReadyForOrigin(pad_state, pad, now))
+      {
+        type = ControllerType::None;
+        pad = {};
+      }
+#endif
+      if (type == ControllerType::None && !Core::WantsDeterminism())
       {
         // This is a hack to prevent a desync due to SI devices
         // being different and returning different values.
@@ -949,6 +1067,10 @@ void ProcessInputPayload(const u8* data, std::size_t size)
                        chan + 1, channel_data[0]);
 
         pad.button |= PAD_GET_ORIGIN;
+#ifdef ORCA_BRAWL_ONLINE
+        if (bo)
+          pad = BoOrigin(pad_state, pad, now);
+#endif
         pad_state.origin = pad;
         pad_state.is_new_connection = true;
       }
@@ -963,6 +1085,15 @@ bool DeviceConnected(int chan)
 {
   std::lock_guard lk(s_read_mutex);
   return s_port_states[chan].controller_type != ControllerType::None;
+}
+
+std::optional<GCPadStatus> Origin(int chan)
+{
+  std::lock_guard lk(s_read_mutex);
+  const auto& pad_state = s_port_states[chan];
+  if (pad_state.controller_type == ControllerType::None)
+    return std::nullopt;
+  return pad_state.origin;
 }
 
 void ResetDeviceType(int chan)

@@ -3,6 +3,7 @@
 // Based on gtest_main.cc
 
 #include "Common/MsgHandler.h"
+#include "Core/Omc/RecordFolder.h"
 
 #include "gtest/gtest.h"
 
@@ -15,6 +16,12 @@ bool TestMsgHandler(const char* caption, const char* text, bool yes_no, Common::
   // Return yes to any question (we don't need Dolphin to break on asserts)
   return true;
 }
+
+// No test may put match records into the folder of this computer's player.
+class RecordFolderListener : public ::testing::EmptyTestEventListener
+{
+  void OnTestStart(const ::testing::TestInfo&) override { Omc::Test::RequireOwnRecordFolder(); }
+};
 }  // namespace
 
 int main(int argc, char** argv)
@@ -23,5 +30,6 @@ int main(int argc, char** argv)
   Common::RegisterMsgAlertHandler(TestMsgHandler);
 
   ::testing::InitGoogleTest(&argc, argv);
+  ::testing::UnitTest::GetInstance()->listeners().Append(new RecordFolderListener);
   return RUN_ALL_TESTS();
 }
