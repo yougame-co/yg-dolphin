@@ -131,6 +131,9 @@ struct TCacheEntry
   u32 memory_stride = 0;
   bool is_efb_copy = false;
   bool is_custom_tex = false;
+  u64 fighter_font_version = 0;  // Local only, also set on a pending tag's blank.
+  // Rebuilt plates have exactly the game's dimensions and level count.
+  bool UsesCustomLod() const { return is_custom_tex && !fighter_font_version; }
   bool may_have_overlapping_textures = true;
   // indicates that the mips in this texture are arbitrary content, aren't just downscaled
   bool has_arbitrary_mips = false;
@@ -242,6 +245,19 @@ struct TCacheEntry
 
 using RcTcacheEntry = std::shared_ptr<TCacheEntry>;
 
+// The bytes of guest RAM an EFB/XFB copy (or its placeholder) may write from its destination:
+// num_blocks_y rows of bytes_per_row, `stride` apart. The guest picks the stride, and one smaller
+// than a row makes the last row end past num_blocks_y * stride; the range checked is the larger of
+// the two, so a copy whose rows fit in RAM is checked exactly as before.
+constexpr u64 EFBCopyCheckedRange(u32 bytes_per_row, u32 num_blocks_y, u32 stride)
+{
+  const u64 covered = u64{num_blocks_y} * stride;
+  if (num_blocks_y == 0)
+    return covered;
+  const u64 written = u64{num_blocks_y - 1} * stride + bytes_per_row;
+  return written > covered ? written : covered;
+}
+
 class TextureCacheBase
 {
 public:
@@ -276,6 +292,10 @@ public:
   void Cleanup(int _frameCount);
 
   void Invalidate();
+  // The CPU supplies immutable copies of messages for missing fighter textures.
+  void NoteSkippedPlate(u32 address);
+  void RefreshFighterTags(bool machine_image);
+  void ForgetBindings();
   void ReleaseToPool(TCacheEntry* entry);
 
   TCacheEntry* Load(u32 stage);
@@ -283,6 +303,19 @@ public:
                            const TextureInfo& texture_info);
   RcTcacheEntry GetXFBTexture(u32 address, u32 width, u32 height, u32 stride,
                               MathUtil::Rectangle<int>* display_rect);
+
+#ifdef ORCA_BRAWL_ONLINE
+  // The last real XFB copy's conversion, applied to the finished picture for display only.
+  struct PresentCopy
+  {
+    MathUtil::Rectangle<int> src_rect;
+    u32 width, height, fb_width;
+    float y_scale, gamma;
+    bool clamp_top, clamp_bottom;
+    CopyFilterCoefficients::Values filter;
+  };
+  RcTcacheEntry CopyEFBForPresent(const PresentCopy& copy, MathUtil::Rectangle<int>* display_rect);
+#endif
 
   virtual void BindTextures(BitSet32 used_textures, const std::array<SamplerState, 8>& samplers);
   void CopyRenderTargetToTexture(u32 dstAddr, EFBCopyFormat dstFormat, u32 width, u32 height,
@@ -428,6 +461,16 @@ private:
   // m_bound_textures are actually active in the current draw
   // It's valid for textures to be in here after they've been invalidated
   std::array<RcTcacheEntry, 8> m_bound_textures{};
+
+  struct FighterTag
+  {
+    std::string name;
+    u64 key = 0;
+    bool operator==(const FighterTag&) const = default;
+  };
+  // Never share a map between threads. Updates travel with the commands they describe.
+  std::map<u32, FighterTag> m_cpu_tags;
+  std::map<u32, FighterTag> m_video_tags;
 
   TexPool m_texture_pool;
   u64 m_last_entry_id = 0;

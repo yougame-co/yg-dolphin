@@ -13,6 +13,7 @@
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/ControllerInterface/Quartz/Quartz.h"
+#include "InputCommon/MenuClick.h"
 
 /// Helper class to get window position data from threads other than the main thread
 @interface DolWindowPositionObserver : NSObject
@@ -301,7 +302,10 @@ ControlState KeyboardAndMouse::Cursor::GetState() const
 
 ControlState KeyboardAndMouse::Button::GetState() const
 {
-  return CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, m_button) != 0;
+  // Up while the page's menu is open, and a press from then until it is let go (MenuClick.h).
+  return InputCommon::MenuClick::Devices().Pass(
+      static_cast<std::size_t>(m_button),
+      CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, m_button) != 0);
 }
 
 std::string KeyboardAndMouse::Cursor::GetName() const
