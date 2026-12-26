@@ -25,6 +25,7 @@
 #include "Common/ScopeGuard.h"
 #include "Common/Swap.h"
 #include "Core/IOS/Device.h"
+#include "Core/Orca/Profile.h"
 #include "Core/IOS/ES/Formats.h"
 
 namespace
@@ -205,10 +206,12 @@ static size_t GetSizeForType(IOSC::ObjectType type, IOSC::ObjectSubType subtype)
   return iterator != s_type_to_size_map.end() ? iterator->second : 0;
 }
 
-IOSC::IOSC(ConsoleType console_type) : m_console_type(console_type)
+IOSC::IOSC(ConsoleType console_type, bool load_console_keys)
+    : m_synthetic(!load_console_keys || Orca::SessionActive()), m_console_type(console_type)
 {
   LoadDefaultEntries();
-  LoadEntries();
+  if (!m_synthetic)
+    LoadEntries();
 }
 
 IOSC::~IOSC() = default;
@@ -704,12 +707,17 @@ bool IOSC::IsDefaultHandle(Handle handle) const
 
 void IOSC::DoState(PointerWrap& p)
 {
+  const auto start = p.Position();
+  if (p.Layout() && p.IsWriteMode())
+    p.Layout()->synthetic = m_synthetic;
+  p.RequireLocal(m_synthetic);
   for (auto& entry : m_key_entries)
     entry.DoState(p);
   p.Do(m_console_signature);
   p.Do(m_ms_id);
   p.Do(m_ca_id);
   p.Do(m_console_key_id);
+  p.JoinRange(Common::JoinField::Local, start);
 }
 
 void IOSC::KeyEntry::DoState(PointerWrap& p)

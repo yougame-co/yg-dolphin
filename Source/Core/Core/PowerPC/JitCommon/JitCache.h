@@ -108,6 +108,10 @@ struct JitBlock : public JitBlockData
   std::vector<std::pair<u32, UGeckoInstruction>> original_buffer;
 
   std::unique_ptr<ProfileData> profile_data;
+
+  // Orca: a hash of the RAM this block was compiled from, for the crash dump's stale-code check
+  // (Orca/PanicDiag.h CodeHash); 0 when it couldn't be taken. Host-only.
+  u64 orca_code_hash = 0;
 };
 
 typedef void (*CompiledCode)();
@@ -125,10 +129,15 @@ public:
     // RAM in most of this space.
     VALID_BLOCK_MASK_SIZE = (1ULL << 32) / 32,
     // The number of elements in the allocated array. Each u32 contains 32 bits.
-    VALID_BLOCK_ALLOC_ELEMENTS = VALID_BLOCK_MASK_SIZE / 32
+    VALID_BLOCK_ALLOC_ELEMENTS = VALID_BLOCK_MASK_SIZE / 32,
+    // Coarse 4 KB page summary covering MEM1 + MEM2 (physical 0..0x18000000 = 98,304 pages = 12 KB)
+    // so rollback restores can skip JIT code checks on non-code pages in one L1-hot bit test.
+    VALID_PAGE_LIMIT = 0x18000000U,
+    VALID_PAGE_WORDS = (VALID_PAGE_LIMIT / 4096) / 64,
   };
   // Directly accessed by Jit64.
   std::unique_ptr<u32[]> m_valid_block;
+  std::array<u64, VALID_PAGE_WORDS> m_valid_page{};
 
   ValidBlockBitSet()
   {
@@ -136,10 +145,38 @@ public:
     ClearAll();
   }
 
-  void Set(u32 bit) { m_valid_block[bit / 32] |= 1u << (bit % 32); }
+  void Set(u32 bit)
+  {
+    m_valid_block[bit / 32] |= 1u << (bit % 32);
+    // bit is physical_address / 32, so bit >> 7 is physical_address / 4096.
+    const u32 page = bit >> 7;
+    if (page < VALID_PAGE_LIMIT / 4096)
+      m_valid_page[page >> 6] |= u64{1} << (page & 63);
+  }
   void Clear(u32 bit) { m_valid_block[bit / 32] &= ~(1u << (bit % 32)); }
-  void ClearAll() { memset(m_valid_block.get(), 0, sizeof(u32) * VALID_BLOCK_ALLOC_ELEMENTS); }
+  void ClearAll()
+  {
+    memset(m_valid_block.get(), 0, sizeof(u32) * VALID_BLOCK_ALLOC_ELEMENTS);
+    m_valid_page.fill(0);
+  }
   bool Test(u32 bit) const { return (m_valid_block[bit / 32] & (1u << (bit % 32))) != 0; }
+  // Whether any page of [physical_address, physical_address + length) had a bit set since the last
+  // ClearAll. Clear leaves the summary alone, so it can say yes where nothing is left.
+  bool TestPageRange(u32 physical_address, u32 length) const
+  {
+    if (length == 0)
+      return false;
+    const u32 first_page = physical_address >> 12;
+    const u32 last_page = static_cast<u32>((u64{physical_address} + length - 1) >> 12);
+    if (last_page >= VALID_PAGE_LIMIT / 4096)
+      return true;
+    for (u32 p = first_page; p <= last_page; ++p)
+    {
+      if ((m_valid_page[p >> 6] & (u64{1} << (p & 63))) != 0)
+        return true;
+    }
+    return false;
+  }
 };
 
 class JitBaseBlockCache
@@ -186,8 +223,28 @@ public:
   void InvalidateICacheLine(u32 address);
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);
+  // Orca: forgets a block AllocateBlock made whose code generation failed (never finalized: it is
+  // in no lookup table, link list or range map), so no lookup can find its unfinished code.
+  void DiscardUnfinalizedBlock(const JitBlock& block);
 
   u32* GetBlockBitSet() const;
+
+  // Orca: whether a live block was compiled from any word of [physical_address,
+  // physical_address + length). Exact, and cheap for ranges with no code.
+  bool HasCode(u32 physical_address, u32 length) const;
+  // Orca: false only if HasCode is false for the whole range. One bit test per 4 KB page.
+  bool MayHaveCodeInPageRange(u32 physical_address, u32 length) const
+  {
+    return valid_block.TestPageRange(physical_address, length);
+  }
+  // Orca: a count that moves whenever compiled code or a learned fact (JitBase::js's exception
+  // check addresses) is dropped or added by anything but a new compile: a block destroyed, the
+  // cache cleared, a fact learned or forgotten. Process-wide, so a new JIT never repeats a value.
+  // Rollback compares it with the value saved in a snapshot (Rollback.cpp).
+  static u64 CodeGeneration();
+  static void NoteCodeChanged();
+  // Orca: blocks compiled so far, process-wide (YG_SNAPTIME re-run counts).
+  static u64 BlocksCompiled();
 
 protected:
   virtual void DestroyBlock(JitBlock& block);

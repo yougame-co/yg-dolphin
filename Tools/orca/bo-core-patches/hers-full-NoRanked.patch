@@ -1,0 +1,21 @@
+--- a/core/src/Online/Matchmaking.cpp
++++ b/core/src/Online/Matchmaking.cpp
+@@ -526,6 +526,18 @@
+   m_error_source = ErrorSource::None;
+   m_ticket_count = 0;
+   m_connect_attempts = 0;
++#ifdef ORCA_BO_SERVERS_HERS_FULL
++  // Orca's the vendored core test build (Orca, 2026-12-12): no Ranked queue yet. Until its results count
++  // like her client's, an Orca in the Ranked queue would cost a real player a ranked match, so the
++  // search ends here, before any ticket, with the game's own error line.
++  if (settings.mode == Mode::Ranked)
++  {
++    SetError(ErrorSource::Client, "Ranked is not in this test build yet");
++    m_state = State::ErrorEncountered;
++    WARN_LOG_FMT(NETPLAY, "[Matchmaking] Ranked refused: not in Orca's hers-full test build yet");
++    return;
++  }
++#endif
+   m_state = State::Initializing;
+   m_matchmake_thread = std::thread(&Matchmaking::MatchmakeThread, this);
+ }

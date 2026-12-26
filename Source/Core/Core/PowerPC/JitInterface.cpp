@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/PowerPC/JitInterface.h"
+#include "Core/Rollback/Rollback.h"
 
 #include <string>
 #include <unordered_set>
@@ -40,7 +41,8 @@ void JitInterface::SetJit(std::unique_ptr<JitBase> jit)
 
 void JitInterface::DoState(PointerWrap& p)
 {
-  if (m_jit && p.IsReadMode())
+  // A rollback load invalidates only the code pages whose RAM it changed (Core/Rollback).
+  if (m_jit && p.IsReadMode() && !Rollback::InSnapshotDoState())
     m_jit->ClearCache();
 }
 
@@ -208,6 +210,21 @@ std::size_t JitInterface::GetBlockCount() const
   return 0;
 }
 
+bool JitInterface::HasCompiledCode(u32 physical_address, u32 length) const
+{
+  return m_jit && m_jit->GetBlockCache()->HasCode(physical_address, length);
+}
+
+bool JitInterface::MayHaveCompiledCodeInPageRange(u32 physical_address, u32 length) const
+{
+  return m_jit && m_jit->GetBlockCache()->MayHaveCodeInPageRange(physical_address, length);
+}
+
+u64 JitInterface::CodeGeneration()
+{
+  return JitBaseBlockCache::CodeGeneration();
+}
+
 bool JitInterface::HandleFault(uintptr_t access_address, SContext* ctx)
 {
   // Prevent nullptr dereference on a crash with no JIT present
@@ -342,6 +359,7 @@ void JitInterface::CompileExceptionCheck(ExceptionType type)
         return;
     }
     exception_addresses->insert(ppc_state.pc);
+    JitBaseBlockCache::NoteCodeChanged();
 
     // Invalidate the JIT block so that it gets recompiled with the external exception check
     // included.
