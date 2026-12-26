@@ -12,6 +12,8 @@ struct WindowSystemInfo;
 
 namespace UICommon
 {
+// Report the agent input mode once, after logging is initialized.
+void ReportInputMode();
 void Init();
 void Shutdown();
 
@@ -29,7 +31,7 @@ void InhibitScreenSaver(bool inhibit);
 void SetLocale(std::string locale_name);
 
 void CreateDirectories();
-void SetUserDirectory(std::string custom_path);
+bool SetUserDirectory(std::string custom_path);
 
 bool TriggerSTMPowerEvent();
 

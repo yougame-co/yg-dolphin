@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <clocale>
 #include <cmath>
+#include <cstdio>
 #include <locale>
 #include <memory>
 #ifdef _WIN32
@@ -23,6 +24,7 @@
 #include "Common/Logging/LogManager.h"
 #include "Common/MathUtil.h"
 #include "Common/MsgHandler.h"
+#include "Common/Network.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
@@ -37,11 +39,19 @@
 #include "Core/HotkeyManager.h"
 #include "Core/IOS/IOS.h"
 #include "Core/IOS/STM/STM.h"
+#include "Core/Omc/LocalPad.h"
+#ifdef ORCA_BRAWL_ONLINE
+#include "Core/Orca/Bridge.h"
+#include "Core/Orca/BrawlOnline/BoMode.h"
+#endif
+#include "Core/Orca/Profile.h"
+#include "Core/Orca/Sandbox.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/GCAdapter.h"
+#include "InputCommon/LocalInput.h"
 
 #include "UICommon/DiscordPresence.h"
 
@@ -99,9 +109,13 @@ static void CreateWFSPath(const std::string& path)
     File::SetUserPath(D_WFSROOT_IDX, path + '/');
 }
 
+// Bound at user selection, before crash recovery. Never reconsider it on a config change.
+static bool s_private_wii_root = false;
+
 static void InitCustomPaths()
 {
-  File::SetUserPath(D_WIIROOT_IDX, Config::Get(Config::MAIN_FS_PATH));
+  if (!s_private_wii_root)
+    File::SetUserPath(D_WIIROOT_IDX, Config::Get(Config::MAIN_FS_PATH));
   CreateLoadPath(Config::Get(Config::MAIN_LOAD_PATH));
   CreateDumpPath(Config::Get(Config::MAIN_DUMP_PATH));
   CreateResourcePackPath(Config::Get(Config::MAIN_RESOURCEPACK_PATH));
@@ -123,6 +137,18 @@ static void RefreshConfig()
   Common::SetAbortOnPanicAlert(Config::Get(Config::MAIN_ABORT_ON_PANIC_ALERT));
 }
 
+void ReportInputMode()
+{
+  static bool reported = false;
+  if (InputCommon::VirtualPadOnly() && !reported)
+  {
+    reported = true;
+    std::fputs("orca input virtual-pad-only\n", stdout);
+    std::fflush(stdout);
+    NOTICE_LOG_FMT(COMMON, "orca input virtual-pad-only");
+  }
+}
+
 void Init()
 {
   Core::RestoreWiiSettings(Core::RestoreReason::CrashRecovery);
@@ -138,6 +164,11 @@ void Init()
   g_Config.Init();
   Discord::Init();
   Common::Log::LogManager::Init();
+  ReportInputMode();
+  if (InputCommon::LocalInputDisabled() && !InputCommon::VirtualPadOnly())
+    NOTICE_LOG_FMT(COMMON, "local input off (ORCA_NO_LOCAL_INPUT)");
+  if (Common::OfflineReplay())
+    NOTICE_LOG_FMT(COMMON, "replay offline (file source): network off");
   VideoBackendBase::ActivateBackend(Config::Get(Config::MAIN_GFX_BACKEND));
   Statistics::Init();
 
@@ -183,7 +214,23 @@ void InitControllers(const WindowSystemInfo& wsi)
                                       "mappings intended for the default device may not work.");
   }
 
-  GCAdapter::Init();
+  // Orca: in a session the app's helper owns the GameCube adapter (Orca/Sandbox.h). A contract match
+  // reads it itself when the player's ports are set to it.
+  bool app_owns_adapter = Orca::ShellActive();
+  bool direct_bo = false;
+#ifdef ORCA_BRAWL_ONLINE
+  // Standalone BO still polls physical adapters. With the app bridge it uses mapped P1.
+  const bool bo = Orca::BoMode::Enabled();
+  direct_bo = bo && !Orca::SessionActive();
+  if (direct_bo)
+    app_owns_adapter = app_owns_adapter && Orca::Bridge::Enabled();
+  const bool match_adapter = !bo && Omc::WantsAdapter();
+#else
+  const bool match_adapter = Omc::WantsAdapter();
+#endif
+  if (match_adapter)
+    GCAdapter::AlwaysWant();
+  GCAdapter::Init(GCAdapter::SelectAccess(app_owns_adapter, direct_bo, match_adapter));
   Pad::Initialize();
   Pad::InitializeGBA();
   Keyboard::Initialize();
@@ -301,7 +348,7 @@ void CreateDirectories()
 #endif
 }
 
-void SetUserDirectory(std::string custom_path)
+static void SetBaseUserDirectory(std::string custom_path)
 {
   if (!custom_path.empty())
   {
@@ -482,8 +529,24 @@ void SetUserDirectory(std::string custom_path)
   File::SetUserPath(D_USER_IDX, std::move(user_path));
 }
 
+bool SetUserDirectory(std::string custom_path)
+{
+  SetBaseUserDirectory(std::move(custom_path));
+#ifdef ORCA_BRAWL_ONLINE
+  s_private_wii_root = Orca::BoMode::Enabled() &&
+                       !Orca::BoMode::OwnListingFolder(File::GetUserPath(D_USER_IDX));
+  if (s_private_wii_root)
+    return Orca::BoMode::PreparePrivateWiiRoot();
+#endif
+  return true;
+}
+
 bool TriggerSTMPowerEvent()
 {
+  // Orca: the power button would reach only this player's game; callers stop the core instead.
+  if (Orca::ShellActive())
+    return false;
+
   const auto ios = Core::System::GetInstance().GetIOS();
   if (!ios)
     return false;

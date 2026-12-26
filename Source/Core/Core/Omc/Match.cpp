@@ -1,0 +1,301 @@
+// Copyright 2026 YouGame
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "Core/Omc/Match.h"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+
+#include "Common/FileUtil.h"
+#include "Common/Logging/Log.h"
+#include "Core/Core.h"
+#include "Core/Omc/Guest.h"
+#include "Core/Omc/LoadWait.h"
+#include "Core/Omc/YouGameMatch.h"
+#include "Core/Orca/UX/Overlay.h"
+#include "Core/Rollback/Harness.h"
+#include "Core/Rollback/RegionFile.h"
+#include "Core/Rollback/Rollback.h"
+#include "Core/Rollback/WriteMarks.h"
+#include "Core/System.h"
+#include "VideoCommon/Fifo.h"
+#include "omc/fingerprint.h"
+
+namespace Omc
+{
+namespace
+{
+// Diagnostic only. The first successful barrier is shared by live matches and offline replays.
+void DumpRegionsOnce(Core::System& system)
+{
+  static bool attempted = false;
+  const std::string path = EnvVar("YG_REGION_DUMP");
+  if (path.empty() || std::exchange(attempted, true))
+    return;
+  std::string error, dump;
+  if (!Rollback::RegionFile::ResolveActive(system, &error, &dump))
+    ERROR_LOG_FMT(ROLLBACK, "YG_REGION_DUMP: {}", error);
+  else if (!File::WriteStringToFile(path, dump))
+    ERROR_LOG_FMT(ROLLBACK, "YG_REGION_DUMP: could not write {}", path);
+}
+
+// No match: one file, and the emulator closes.
+class FolderFingerprint final : public Match
+{
+public:
+  FolderFingerprint(const std::string& folder, const std::string& out)
+  {
+    std::array<u8, 32> print;
+    if (omc_fp_folder(OMC_BPP0_PROFILE, omc_bpp0_fp_rules, folder.c_str(), nullptr, nullptr,
+                      print.data()) == 0)
+    {
+      File::WriteStringToFile(out, fmt::format("{:02x}", fmt::join(print, "")));
+    }
+    m_finished = true;
+  }
+
+private:
+  bool Prepare(Core::System&, const Guest&, u32) override { return false; }
+  bool AtStart(Core::System&, const Guest&) override { return false; }
+  void NextFrame(Core::System&, const Guest&) override {}
+  void Left() override {}
+};
+}  // namespace
+
+std::unique_ptr<Match> MakeFolderFingerprint(const std::string& folder, const std::string& out)
+{
+  return std::make_unique<FolderFingerprint>(folder, out);
+}
+
+Orca::Perf::Boundary SpeedBoundary(const SpeedFacts& facts)
+{
+  Orca::Perf::Boundary boundary;
+  // An omc rollback re-runs its frames with Rollback::IsResimulating (RingPort), and omc has no
+  // catch-up: every other frame runs for the first time in real time.
+  boundary.first_run = !facts.resimulating;
+  // Frames that are not this machine's frame rate: before the first input (the start and the
+  // countdown), after the match, a replay's playback, and frames run unthrottled.
+  boundary.excluded = !facts.live || !facts.running || facts.over || facts.finished ||
+                      facts.unthrottled;
+  boundary.hidden = facts.hidden;
+  boundary.held = facts.held;
+  boundary.held_frames = facts.held_frames;
+  boundary.peers = facts.peers;
+  boundary.rerun_total = facts.rerun_total;
+  // paused_total stays 0: an omc match has no pause of its own (the pause screen is a game frame
+  // like any other, and Orca's solo pause is OnlineMatch's), so nothing keeps a paused total.
+  return boundary;
+}
+
+std::string EnvVar(const char* name)
+{
+  const char* value = std::getenv(name);
+  return value ? value : "";
+}
+
+namespace
+{
+std::string s_replay_in, s_replay_out;
+}
+
+void UseReplay(std::string in, std::string out)
+{
+  s_replay_in = std::move(in);
+  s_replay_out = std::move(out);
+}
+
+bool ReplayAsked()
+{
+  return !s_replay_in.empty() || !EnvVar("OMC_REPLAY").empty();
+}
+
+Match* Match::Active()
+{
+  // Lives as long as the process.
+  static Match* const match = []() -> Match* {
+    if (!s_replay_in.empty())
+      return MakeReplay(s_replay_in, s_replay_out).release();
+    if (const std::string in = EnvVar("OMC_REPLAY"); !in.empty())
+      return MakeReplay(in, EnvVar("OMC_OUT")).release();
+    if (!EnvVar("OMC_JOIN").empty() || !EnvVar("OMC_HOST").empty() ||
+        !EnvVar("OMC_SECRET").empty() || !EnvVar("OMC_MENU").empty())
+    {
+      return MakeLive().release();
+    }
+    if (const std::string folder = EnvVar("OMC_FP"); !folder.empty())
+      return MakeFolderFingerprint(folder, EnvVar("OMC_OUT")).release();
+    // A build that declares the shared pool, however it was started: the menu, armed and closed.
+    if (YouGame::ArmedByBuild())
+      return MakeLive().release();
+    return nullptr;
+  }();
+  return match;
+}
+
+u32 Match::OnMatchSetup(Core::System& system, const Guest& g, u32 stage_kind)
+{
+  if (m_phase != Phase::Waiting || !Prepare(system, g, stage_kind))
+    return stage_kind;
+  // Rollback write marks: compile them in now, before the match loads, so JIT warm-up compiles the
+  // match with them and arming at the start recompiles nothing (Rollback/WriteMarks.h).
+  Rollback::WriteMarks::EnableForSystem(system);
+  for (omc_bpp0_port& port : m_setup.ports)
+  {
+    const u8 loadable = LoadableCostume(g, port.character, port.costume);
+    // A costume this game doesn't list loads a different file than the other game does; say so.
+    if (loadable != port.costume)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "omc: costume {} of character {:#x} isn't in this game's list; loading {}",
+                     port.costume, port.character, loadable);
+    }
+    port.costume = loadable;
+  }
+  m_own_players = ReadSelectedPlayers(g);
+  if (!m_own_rules)
+    m_own_rules = ReadOwnRules(g);
+  m_results_shown = false;
+  WriteMatchSetup(g, m_setup);
+  m_phase = Phase::SetUp;
+  NOTICE_LOG_FMT(ROLLBACK, "omc: match set up (stage {:#x}, the game's own {:#x})",
+                 StageKind(m_setup), stage_kind);
+  return StageKind(m_setup);
+}
+
+void Match::OnStageFile(const Guest& g)
+{
+  if (m_phase == Phase::SetUp || m_phase == Phase::Started)
+    PinSubstage(g, m_setup, true);
+}
+
+void Match::OnStageCreate(const Guest& g)
+{
+  if (m_phase == Phase::SetUp)
+  {
+    WriteMatchStart(g, m_setup);
+    m_phase = Phase::Started;
+  }
+  else if (m_phase == Phase::Started)
+  {
+    SeedMatch(g, m_setup);
+    PinSubstage(g, m_setup, false);
+  }
+}
+
+bool Match::OnLoopTop(Core::System& system, const Guest& g)
+{
+  if (m_phase == Phase::Waiting)
+  {
+    // Back to the player's own picks, after the results screen and before the character screen.
+    if (!m_own_players && !m_own_rules)
+      return false;
+    if (CurrentScene(g, "scVsResult"))
+    {
+      m_results_shown = true;
+    }
+    else if (m_results_shown || CurrentScene(g, "scSelctCharacter"))
+    {
+      if (m_own_players)
+        WriteSelectedPlayers(g, *std::exchange(m_own_players, std::nullopt));
+      if (m_own_rules)
+      {
+        const OwnRules own = *std::exchange(m_own_rules, std::nullopt);
+        WriteOwnRules(g, own);
+        NOTICE_LOG_FMT(ROLLBACK, "omc: own rules back ({} stocks, {} min, items {}, hazards {})",
+                       own.rule[0x04], own.rule[0x08], own.items, own.hazards_off ? "off" : "on");
+      }
+    }
+    return false;
+  }
+  const bool in_match = InMatchScene(g);
+  if (m_phase == Phase::SetUp)
+  {
+    if (!in_match && !MatchScenePending(g))
+      return false;
+    WriteMatchStart(g, m_setup);
+    m_phase = Phase::Started;
+  }
+  if (!in_match)
+  {
+    if (DrivesPacing())
+    {
+      End();
+      Left();
+    }
+    return false;
+  }
+  if (m_phase == Phase::Started)
+  {
+    if (!AtBarrier(g))
+      return false;
+    if (!AtStart(system, g))
+    {
+      End();
+      return false;
+    }
+    DumpRegionsOnce(system);
+    for (u32 port = 0; port < 4; ++port)
+      std::memcpy(m_pads[port].data(), m_setup.countdown_pad[port], OMC_BPP0_PAD_BYTES);
+    m_phase = Phase::Countdown;
+    m_feeds_gpu = FeedsGpuEveryFrame(m_setup);
+  }
+  // Files the last frame asked for are there before the next one runs, on every build.
+  if (m_phase == Phase::Running && LoadWait::Wait(system, g))
+    return true;
+  WritePads(g, m_pads);
+  StopPadQueue(g);
+  return false;
+}
+
+void Match::OnPadThread(Core::System& system, const Guest& g)
+{
+  if (DrivesPacing())
+    WritePads(g, m_pads);
+  if (m_phase != Phase::Running)
+    Idle(system, g, false);
+}
+
+void Match::OnBoundary(Core::System& system, const Guest& g)
+{
+  // This machine's speed: the frame that just ended, before anything steps (as OnlineMatch does).
+  SpeedFacts facts = Speed();
+  facts.running = m_phase == Phase::Running;
+  facts.finished = m_finished;
+  facts.resimulating = Rollback::IsResimulating();
+  facts.unthrottled = Core::GetIsThrottlerTempDisabled();
+  facts.hidden = !Orca::UX::HostVisible();
+  facts.held = Rollback::LastFrameHeldMs() > 0;
+  facts.held_frames = Rollback::LastFrameHeldFrames();
+  Orca::Perf::OnBoundary(SpeedBoundary(facts));
+  // Before the state is saved, re-run frames too.
+  if (m_feeds_gpu && DrivesPacing())
+    system.GetFifo().RunGpuAtFrameBoundary();
+  if (m_phase == Phase::Countdown && GameFrame(g) + 1 >= m_setup.start_frame)
+  {
+    // Nobody plays these ports: unplugged.
+    for (auto& pad : m_pads)
+    {
+      pad.fill(0);
+      pad[0x38] = 0xFF;
+    }
+    m_phase = Phase::Running;
+    NOTICE_LOG_FMT(ROLLBACK, "omc: game frame {}, first input (harness frame {})", GameFrame(g),
+                   Rollback::Harness::ShownFrame());
+  }
+  if (m_phase == Phase::Running)
+    NextFrame(system, g);
+  else
+    Idle(system, g, true);
+}
+
+u64 Match::ReadL1(const Guest& g, omc_bpp0_l1* l1) const
+{
+  if (omc_bpp0_l1_from_ram(l1, &m_setup, Guest::ReadFn, const_cast<Guest*>(&g)) != 0)
+    ERROR_LOG_FMT(ROLLBACK, "omc: the game's state could not be read at {}", GameFrame(g));
+  return omc_bpp0_l1_hash(l1);
+}
+}  // namespace Omc
